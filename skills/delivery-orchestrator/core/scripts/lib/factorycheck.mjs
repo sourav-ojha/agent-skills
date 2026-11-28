@@ -6,7 +6,7 @@ const VERIFIED = 'factory/verified';
 const port = (u) => { try { return portOf(u); } catch { return null; } };
 
 // The keys `config edit --profile factory` walks, in order (readiness is the opt-in switch for readiness.min_level).
-export const FACTORY_KEYS = ['verification.required', 'readiness.min_level', 'local_checks', 'checks.required', 'app.setup', 'app.start', 'app.cli', 'app.stop', 'app.seed', 'app.base_url', 'app.ready', 'app.logs_dir', 'app.env_example', 'tests.setup', 'tests.all', 'tests.timeout_s', 'autonomy.level'];
+export const FACTORY_KEYS = ['verification.required', 'readiness.min_level', 'local_checks', 'checks.required', 'app.setup', 'app.start', 'app.cli', 'app.ui', 'app.stop', 'app.seed', 'app.base_url', 'app.ready', 'app.logs_dir', 'app.env_example', 'tests.setup', 'tests.all', 'tests.timeout_s', 'autonomy.level'];
 
 // policy = the parsed config (parseConfig(doc).config) -> [{ id, why, fix }]
 export function fileProblems(policy) {

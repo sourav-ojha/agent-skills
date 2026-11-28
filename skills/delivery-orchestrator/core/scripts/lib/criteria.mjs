@@ -27,8 +27,24 @@ const TITLES = {
   'failure scenarios': 'er',
   'http contract': 'contract',
   'cli contract': 'cli',
+  'ui contract': 'ui',
 };
 const MAX_CLI_PATTERNS = 500;
+const MAX_UI_PATTERNS = 500;
+const UI_PATH_CHARS = 256; // this file is copied byte for byte into feature-intake, so it cannot import evaluator.mjs; a test pins it to UI_LIMITS.pathChars
+
+// A page path the browser may be sent to: starts with "/", printable ASCII without spaces, at most 256. Refuses an
+// empty segment ("//"), "." and ".." segments, a query, a fragment, a backslash, encoded dots/slashes/backslashes and any scheme.
+export function validUiPath(p) {
+  if (typeof p !== 'string' || !p.startsWith('/') || p.length > UI_PATH_CHARS) return false;
+  if (!/^[\x21-\x7e]+$/.test(p)) return false;
+  if (/[?#\\]/.test(p) || /%(?:2e|2f|5c)/i.test(p)) return false;
+  const segs = p.split('/').slice(1);
+  if (segs.length > 1 && segs.slice(0, -1).includes('')) return false; // "//"
+  if (segs.some((g) => g === '.' || g === '..' || /^[a-z][a-z0-9+.-]*:/i.test(g))) return false;
+  return true;
+}
+
 const METHODS = 'GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS';
 
 const norm = (s) => String(s).replace(/\s+/g, ' ').trim();
@@ -260,7 +276,7 @@ const UNDERLINE = /^ {0,3}(=+|-+)\s*$/;
 
 function splitSections(text, errors) {
   const lines = String(text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n');
-  const found = { ac: [], ec: [], er: [], contract: [], cli: [] };
+  const found = { ac: [], ec: [], er: [], contract: [], cli: [], ui: [] };
   const order = [];
   let fence = null; let inComment = false; let cur = null; let longLine = false;
   for (let i = 0; i < lines.length; i++) {
@@ -387,11 +403,28 @@ export function extractCriteria(specText) {
     if (!cliContract.length && !capped) errors.push('CLI contract section has no backticked command patterns');
   }
 
+  // UI contract: one backticked page path per bullet. A "<name>" segment stands for one value; such an entry is never a start page.
+  const uiContract = [];
+  if (found.ui.length) {
+    let capped = false;
+    for (const line of vis('ui')) {
+      if (!/^\s*[-*+]\s/.test(line)) continue;
+      if (line.includes('{{')) { errors.push(`UI contract line has a template placeholder: ${norm(line).slice(0, 200)}`); continue; }
+      const m = /`([^`]+)`/.exec(line);
+      const p = m ? m[1].trim() : '';
+      if (!validUiPath(p)) { errors.push(`UI contract line does not parse as a backticked page path such as \`/projects\`: ${norm(line).slice(0, 200)}`); continue; }
+      const segs = p.split('/').slice(1);
+      if (uiContract.length < MAX_UI_PATTERNS) uiContract.push({ segs, params: segs.some((g) => /<[^<>]*>/.test(g)) });
+      else if (!capped) { capped = true; errors.push(`UI contract has more than ${MAX_UI_PATTERNS} paths`); }
+    }
+    if (!uiContract.length && !capped && !errors.some((e) => e.startsWith('UI contract line'))) errors.push('UI contract section has no backticked page paths');
+  }
+
   if (!found.ac.length) errors.push('missing "Acceptance criteria" section');
   else if (!ac.length) errors.push('Acceptance criteria section has no parseable AC-<n> rows');
 
   const sections = canonicalSpec(specText);
-  return { ac, ec, er, contract, cliContract, sections, errors, ok: errors.length === 0 };
+  return { ac, ec, er, contract, cliContract, uiContract, sections, errors, ok: errors.length === 0 };
 }
 
 // Does `args` match one CLI contract pattern, word for word? `<name>` matches exactly one non-empty argument; a final `...`
@@ -405,6 +438,13 @@ export function matchCliContract(cliContract, args) {
     if (open ? args.length < fixed.length : args.length !== fixed.length) return false;
     return fixed.every((w, i) => (PLACEHOLDER.test(w) ? typeof args[i] === 'string' && args[i] !== '' : args[i] === w));
   });
+}
+
+// Is `p` exactly one fixed (parameter-free) UI contract path? Entries with a "<name>" segment never match a start page.
+export function matchUiStart(uiContract, p) {
+  if (!Array.isArray(uiContract) || !validUiPath(p)) return false;
+  const segs = p.split('/').slice(1);
+  return uiContract.some((e) => e && e.params === false && e.segs.length === segs.length && e.segs.every((g, i) => g === segs[i]));
 }
 
 export const criteriaHash = (sections) => `sha256:${createHash('sha256').update(String(sections)).digest('hex')}`;
