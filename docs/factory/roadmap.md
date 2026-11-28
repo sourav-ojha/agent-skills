@@ -34,7 +34,7 @@ Order follows dependencies: nothing relies on a later phase. Autonomy levels are
 |---|---|---|---|
 | 0 | Foundations | Detailed | Everything |
 | 1a | Verification gate: driver, isolation, API checks | Detailed | Trustworthy merges for API work; gates `--merge-t3` |
-| 1b | Verification gate: UI evaluator | Detailed | Trustworthy merges for UI work |
+| 1b | Verification gate: UI evaluator ([spec](specs/phase-1b-ui-evaluator.md), [plan](../superpowers/plans/2026-11-28-ui-evaluator.md); not built) | Detailed | Trustworthy merges for UI work |
 | 2 | Run control (minimal) | Detailed | Long unattended runs (L0, L1) |
 | 3 | Lean test gate | Outline | Fewer, stronger tests |
 | 4 | Efficiency | Outline | Lower tokens per merged PR |
@@ -52,7 +52,7 @@ Exit: see the spec (same level and check results on repeat runs, at least 90% of
 
 ### Phase 1 — Verification gate (1a and 1b)
 
-Spec: [specs/phase-1-verification-gate.md](specs/phase-1-verification-gate.md).
+Spec: [specs/phase-1-verification-gate.md](specs/phase-1-verification-gate.md). 1b detail: [specs/phase-1b-ui-evaluator.md](specs/phase-1b-ui-evaluator.md) and its plan [../superpowers/plans/2026-11-28-ui-evaluator.md](../superpowers/plans/2026-11-28-ui-evaluator.md).
 
 A non-LLM factory driver runs builder, scenario author and evaluator as separate sessions under an explicit trust model. Hidden scenarios live outside the repo. API scenarios run as executable checks by the driver (1a); a fresh-context LLM evaluator drives UI scenarios (1b). Anti-gaming checks on the diff, verdicts bound to the merged commit and enforced by a `factory/verified` status, and a seeded benchmark (fixture app; stub, wrong-behaviour, edge, test-edit and isolation cases).
 Exit: the spec's 1a and 1b criteria (1a requires every held-out API bad case caught; 1b at least 90% for UI).
