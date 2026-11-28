@@ -335,3 +335,6 @@ The 1b detail spec, [phase-1b-ui-evaluator.md](phase-1b-ui-evaluator.md), depart
 4. **The second session controls judgement variance, not prompt injection.** Both sessions see the same page. The injection barriers are listed in the 1b security model (U22, U40).
 5. **Criterion 9 counts the author's tokens as verification tokens.** Tokens are `in + out + cache_create` (U49).
 6. **The evaluator does not read the scenario from a file in its working directory.** The prompt is sent on stdin and the cwd is empty. A per-role config dir is used only if subscription auth survives it (U44, U51).
+7. **The evaluator's turn limit defaults to 60, not the 80 shown in the Config block above** (U11).
+8. **Evaluator and author tokens count toward their own per-feature cap,** `budgets.feature.verify_tokens` (default 2,000,000), not toward the builder's feature token cap (U48).
+9. **Each run gets its own token in place of the canary.** The driver substitutes a fresh token for the canary in every run. A scenario with setup must show that token after a browser restart, and an absence expectation must not find it. The PNGs are an audit trail only (U40, U56).

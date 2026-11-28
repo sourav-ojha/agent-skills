@@ -352,7 +352,7 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - Code changes: `antigaming.mjs`, plus the driver's G-id pattern, which is `/^G[1-5]$/` in `driver.mjs` today, and the override binding.
   - Legitimate uses are rare. A person releases a hold with `retry --note`.
 - Decision: **U48** (I5; amended in rev 3, I-a) Budgets.
-  - **(Rev 3)** Evaluator and author tokens count toward a **separate per-feature verification cap**, `budgets.feature.verify_tokens` (new key, default 2,000,000), and toward the day cap. They do **not** count toward the builder's `budgets.feature.tokens`. Otherwise the default 3M feature cap (`config.mjs:42`) would trip on any `ui` feature whose builder spent most of it. A verification-cap hit is a budget hold at `ci_passed`, raised by `--raise-budget` (which raises the verification cap when the hold came from `ci_passed`).
+  - **(Rev 3)** Evaluator and author tokens count toward a **separate per-feature verification cap**, `budgets.feature.verify_tokens` (new key, default 2,000,000), and toward the day cap. They do **not** count toward the builder's `budgets.feature.tokens`. In Slice 1 the cap counts evaluator tokens only; author tokens join it in 1b.2, with the author-usage records. Otherwise the default 3M feature cap (`config.mjs:42`) would trip on any `ui` feature whose builder spent most of it. A verification-cap hit is a budget hold at `ci_passed`, raised by `--raise-budget` (which raises the verification cap when the hold came from `ci_passed`).
   - They are **excluded from the feature turn cap**. That cap is a builder runaway guard, 400 turns by default (`config.mjs:42`), and a `ui` verification can use 2 × 60 × 10 turns, already bounded by `max_turns` × sessions. `featureUsage` gains a role filter for turns.
   - **Preflight (reworded in rev 3).** At the start of a `ui` verification, if the **expected** cost exceeds the remaining verification cap, the feature is parked as a budget hold before any session.
     - The expected cost is `nUi × 2 × EVALUATOR_ESTIMATE_TOKENS`, a code constant (not a config key) set from Slice 0's measured mean and recalibrated by the benchmark. 150,000 is the placeholder.
@@ -496,13 +496,16 @@ The PNG screenshots add an audit trail for people (U57). The driver does not ins
 
 | Slice | Contents | Exit |
 |---|---|---|
-| **Slice 0, spike** (before any product code) | Task 1's measurement and Task 3's smoke run, against raw Playwright MCP behind a pass-through logging tap, plus a **mini-probe** (U58) | the mini-probe kill criteria pass; otherwise rethink (approach 4, the model, or the scenario shape) before building |
+| **Slice 0, spike** (before any product code) | plan Task 0: the sandbox measurement and the session smoke run, against raw Playwright MCP behind a pass-through logging tap, plus a **mini-probe** (U58) | the mini-probe kill criteria pass; otherwise rethink (approach 4, the model, or the scenario shape) before building |
 | **Slice 1, first real UI merge** | the browser role and confinement (all of it), the tap, the evaluator session, the checks, config, contract, lint, verify (without the checkpoint), the driver and run control (without author-usage records), `factory evidence` | one `ui` feature merges on the bench repo, with every confinement piece in place |
 | **1b.2** | G6 (U47), readiness C10 (U27), the checkpoint (U31), author-usage records (U49; until then criterion 3 is reported evaluator-only, labelled as such), re-hash at every start (U50), the full benchmark (criteria 1 to 6) | the spec's acceptance criteria |
 
 - Decision: **U58** (rev 3, E1) The Slice 0 mini-probe.
-  - Task 13's single-page bench UI is pulled forward and used with 5 hand-written cases: 1 good, 1 stub, 1 wrong, and 2 decoys (the JSON dump and the sr-only text). Each case has hand-written `ui` scenarios and is run twice.
-  - **Kill or rethink** if fewer than 4 of the 5 bad and decoy outcomes are caught (the good case must pass), or if the mean per session exceeds 200k tokens (`tokensOf`).
+  - Task 13's single-page bench UI is pulled forward and used with 6 hand-written cases: 1 good and 5 bad (a stub, a wrong behaviour, and 3 decoys: the JSON dump, the sr-only text and the steps-echo). Each case has hand-written `ui` scenarios and is run twice.
+  - **Kill or rethink** if any of these happens:
+    - the good case fails either run;
+    - fewer than 4 of the 5 bad cases are caught (a case is caught when neither run passes it);
+    - the mean per session exceeds 200k tokens (`tokensOf`).
   - Cost is about 2M to 3M tokens.
   - It needs the person's approval for the browser download (Gate G-A). It also spends real model tokens, so it needs the person's go-ahead once it is scoped.
 
@@ -574,7 +577,7 @@ These departures are recorded in `phase-1-verification-gate.md` under "1b amendm
   - `docs/factory/spikes/browser-sandbox.md`;
   - `tests/fixtures/fake-browser-mcp/server.mjs` and `tests/fixtures/sandbox/app-profile-golden.json`.
 - **Changed files:**
-  - `core/scripts/lib/{sandbox,sessions,verify,scenarios,criteria,config,configschema,readiness,runrecord,driver,queue,antigaming,usage,factorycheck,lock}.mjs`, plus `hardstops.mjs` if it pins the builder settings sha;
+  - `core/scripts/lib/{sandbox,sessions,verify,scenarios,criteria,config,configschema,readiness,runrecord,driver,queue,antigaming,usage,budget,factorycheck,lock}.mjs`, plus `hardstops.mjs` if it pins the builder settings sha;
     - `runrecord.mjs` widens `GID` and `idList` for G6;
     - `lock.mjs` records marker paths (U55);
     - `queue.mjs` gains the transition only; `overrideValid` is unchanged;
@@ -615,5 +618,6 @@ Every finding of the second review was accepted. Where the fix differs from the 
 - **I-a:** the default for `ui` features is a separate verification cap (`budgets.feature.verify_tokens`, 2M), rather than a larger builder cap. A builder's spend should not starve verification, and verification should not eat the builder's runaway guard.
 - **I-b:** `overrideValid` is left unchanged, as the review said. `retry` has no `--ids`; the G6 work is in `deliver.mjs`'s `hold --ids` filter and its override id filter.
 - **E2:** the author-usage records move to 1b.2. Until then, criterion 3 is reported as evaluator-only and labelled as such, which is stricter than the final rule.
+- **E1:** the mini-probe has 5 **bad** cases (3 decoys, adding the steps-echo) plus the good one. This makes "4 of the 5 bad cases" literal; the review listed 1 stub, 1 wrong and 2 decoys, which is only 4 bad cases.
 - **E4:** `factory evidence` prints paths under `FACTORY_HOME`. This departs from the "IDs and counts only" output rule, and is accepted for this person-facing command only: the builder cannot run `factory`, and no file contents are printed.
 

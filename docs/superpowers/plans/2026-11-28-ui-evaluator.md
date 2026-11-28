@@ -12,12 +12,25 @@
 
 **Tech Stack:** Node >=22 ESM, zero dependencies in skill code, `node --test`, macOS `sandbox-exec`, the seams pattern, the fake `claude` plus a new fake browser MCP server. `@playwright/mcp` and Chromium come from a lockfile committed in `core/browser/`. The person installs them into `FACTORY_HOME/tools/browser/<version>/`; the repo under test never supplies them.
 
-**Spec:** `docs/factory/specs/phase-1b-ui-evaluator.md`, revision 2. Decisions are U1 to U54 and assumptions A1 to A15.
+**Spec:** `docs/factory/specs/phase-1b-ui-evaluator.md`, revision 3. Decisions are U1 to U58 and assumptions A1 to A15.
+
+## Slices
+
+| Slice | Tasks | Deferred parts |
+|---|---|---|
+| **Slice 0, spike** | Task 0 | none: this is the go/no-go |
+| **Slice 1, first real UI merge** | Tasks 1, 2, 3, 4, 5, 6, 7, 9, 10, 12 (Slice 1 parts) | Task 9's checkpoint; Task 10's author-usage records; Task 5's re-hash at every start |
+| **1b.2** | Task 8 (G6), Task 11 (C10), the deferred parts above, Tasks 13 and 14 | |
+
+**Slice 1 exit:** run Task 14 Stage D with one feature, using Task 0's single-page UI and one UI spec committed to the bench repo (with `scenario_approval: human` and `merge.mode: pr-only` per U57, then one auto-merge).
+
+Every confinement piece is in Slice 1: the browser role, the separate run temp, the tap allowlists, the init-event kill, teardown and the side-file denies. A step marked **(1b.2)** is skipped in Slice 1.
 
 ## Gates and what can start before them
 
-- **Gate G-A (Task 1), the person's approval to download** `@playwright/mcp`, `playwright-core` and `chrome-headless-shell` (roughly 150 to 300 MB from npm and Playwright's CDN). The download is made once, into a scratch tools dir. Ask before running it, and state the source and the size. Until approval: Tasks 2, 4, 6, 7 and 8 can be built and tested in full with the fake browser server. Their constants (`BROWSER_MACH_ALLOW`, `BROWSER_IPC`, `BROWSER_TOOLS.mcpVersion`) stay placeholders that fail closed: an empty mach list, IPC `deny`, and a version `"unpinned"` that makes `browserStatus` report `needs browser`.
-- **Gate G-B (Task 3 Step 1), one real `claude -p` evaluator smoke run.** It needs Gate G-A's tools and a logged-in factory home. Task 3's argv and init-event tests are written **after** this run, because the run can change the argv (A4, A5, A15).
+- **Gate G-0 (Task 0), the person's go-ahead for Slice 0.** Slice 0 needs Gate G-A's download and also spends about 2M to 3M real model tokens. Ask once, with both numbers.
+- **Gate G-A (Task 0 Step 1, Task 1), the person's approval to download** `@playwright/mcp`, `playwright-core` and `chrome-headless-shell` (roughly 150 to 300 MB from npm and Playwright's CDN). The download is made once, into a scratch tools dir. Ask before running it, and state the source and the size. Until approval: Tasks 2, 4, 6, 7 and 8 can be built and tested in full with the fake browser server. Their constants (`BROWSER_MACH_ALLOW`, `BROWSER_IPC`, `BROWSER_TOOLS.mcpVersion`) stay placeholders that fail closed: an empty mach list, IPC `deny`, and a version `"unpinned"` that makes `browserStatus` report `needs browser`.
+- **Gate G-B (Task 0 Step 2), one real `claude -p` evaluator smoke run.** It needs Gate G-A's tools and a logged-in factory home. Task 3's argv and init-event tests are written **after** this run, because the run can change the argv (A4, A5, A15).
 - **Real runs** happen only in steps marked **Real run (not part of the suite)**. The suite never downloads anything and never calls a model.
 
 ## Global Constraints
@@ -50,13 +63,54 @@
 7. **Result caps and side files.** Results to the model are cut at 256 KiB, the capture at 1 MiB, the server's stderr is discarded, and the canary appears in no file the session wrote outside `FACTORY_HOME` (Task 3 inventory, plus a regression test on the denies it found). Pinned in Task 2 and Task 3.
 8. **Page or scenario text reaching the builder** through the brief, families, run record, terminal or side files. Pinned in Task 9 and Task 10.
 9. **Interruption mid-verification.** No verdict is written. The checkpoint is kept and reused only when all four hashes (effective model included) match. The feature stays `ci_passed` or is parked by a budget hold that `--raise-budget` can release (queue transition). Pinned in Task 9 and Task 10.
-10. **Builder-caused holds.** A steered run is `fail`, not a fault. The second evaluator hold on a feature blocks it. Pinned in Task 9 and Task 10.
+10. **Builder-caused holds.** A steered run is `fail`, not a fault, **even when its reply is malformed** (the steered check runs first). The second evaluator hold on a feature blocks it. Pinned in Task 9 and Task 10.
+11. **Absence and persistence.**
+    - A good delete or empty-list scenario passes.
+    - A scenario with setup fails `content_unmatched` when the persistence snapshot (after the browser restart) lacks the run token.
+    - A token left by another run (a stale token) never satisfies a check.
+
+    Pinned in Task 4 and Task 9.
+12. **The init event is enforced live.** A bad init event kills the session group before any tool call reaches the tap: the fake records no `tools/call`. Pinned in Task 3.
+13. **Budgets at `ci_passed`.**
+    - `--raise-budget` works with evaluator turns over the builder turn cap.
+    - An interrupt or budget hold at `ci_passed` makes no WIP commit.
+    - Evaluator tokens go to `verify_tokens`, not to the builder's cap.
+
+    Pinned in Task 10.
 
 ---
 
-### Task 1: `browser` sandbox role (gated spike first; riskiest)
+### Task 0: Slice 0 spike and mini-probe (gated; go/no-go)
 
-**Gate G-A:** ask the person to approve the download (source and approximate size) before Step 1.
+**Gates G-0 and G-A:** ask the person once for the download (source and size) and for about 2M to 3M model tokens.
+
+**Files:**
+- Create: `docs/factory/spikes/browser-sandbox.md`
+- Create: `scratch/slice0/` (local only, gitignored). It holds:
+  - a pass-through logging tap, about 50 lines of Node that records every JSON-RPC message;
+  - the single-page bench UI (`index.html`, `app.js`) pulled forward from Task 13;
+  - 6 hand-written cases (patches): 1 good, and 5 bad (stub, wrong, decoy JSON dump, decoy sr-only text, decoy steps-echo);
+  - hand-written `ui` scenarios, one with an absence expectation;
+  - a runner script that starts the app, runs the session and prints counts.
+
+- [ ] **Step 1: Real run (not part of the suite): sandbox measurement.** This is the old Task 1 Step 1, against raw Playwright MCP behind the pass-through tap. Record in `browser-sandbox.md`:
+  - the versions (each at least 2 weeks old), the flags, the minimal exact-name mach list, and the shm, `kern.proc` and A14 needs;
+  - the **process tree**;
+  - that `node_modules/.bin/playwright` exists after `npm ci --ignore-scripts`;
+  - that **Playwright talks to Chromium over a pipe, not a remote-debugging TCP port** (`lsof -p` on Chromium shows no listening socket);
+  - the snapshot ref format (A11), and whether close gives a fresh context (A13).
+- [ ] **Step 2: Real run: session smoke.** This is the old Task 3 Step 1: the init event, tool names, permissions, stdin prompt, config dir, process tree after exit, side-file inventory and tokens per session.
+- [ ] **Step 3: Real run: mini-probe.** Run each of the 6 cases twice with a real evaluator through the pass-through tap. For each case and run, record the outcome, the tokens (`tokensOf`), the `cache_read` tokens, the turns, and whether the persistence and absence rules would have held (computed afterwards from the logged snapshots).
+- [ ] **Step 4: Decide.**
+  - **Go** if all three hold:
+    - the good case passes both runs;
+    - at least 4 of the 5 bad cases are caught, where a case is caught when neither run passes it;
+    - the mean is at most 200k tokens per session (`tokensOf`).
+  - **Rethink** otherwise: approach 4, the model, or the scenario shape. Record the decision and the numbers.
+  - Set `EVALUATOR_ESTIMATE_TOKENS` and the Task 14 day cap from the measured mean.
+- [ ] **Step 5: Commit** `docs: slice 0 browser sandbox and evaluator spike results`. Commit the doc only, never the scratch dir.
+
+### Task 1: `browser` sandbox role (riskiest; uses Task 0's measurements)
 
 **Files:**
 - Create: `docs/factory/spikes/browser-sandbox.md`. It records:
@@ -86,12 +140,7 @@
   - `BROWSER_MACH_PREFIXES`: empty unless measured; each entry needs a residual line in the spike doc.
 - `renderCanonicalBrowserProfile() -> string`: the `browser` profile rendered with fixed fake inputs (homes, temps, node paths, port 40000), so its sha identifies the rules, not the machine.
 
-- [ ] **Step 1: Real run (not part of the suite): spike, after Gate G-A.**
-  1. Run `npm ci --ignore-scripts` from the draft lockfile into a scratch tools dir, then install `chrome-headless-shell` there.
-  2. Under a draft `browser` profile, run the MCP server with a tiny stdio client: navigate to a local page, snapshot, close, navigate, `browser_take_screenshot` `{ filename: 'expect-1.png', type: 'png' }`.
-  3. Add mach names **one at a time** from `log stream --predicate 'sender=="Sandbox"'` denials, recording why each is needed. Confirm that no forbidden name is needed; otherwise apply A1's fallback 1 or record that approach 4 is needed and stop.
-  4. Record the shm, semaphore and `kern.proc` needs, any A14 file, the full process tree (`ps -o pid,pgid,ppid,command -E`), the snapshot text format and whether close gives a fresh context.
-  5. Write it all to `browser-sandbox.md` and pin the lockfile.
+- [ ] **Step 1: Pin the lockfile** from Task 0's measured versions, and take the constants (`BROWSER_MACH_ALLOW`, `BROWSER_IPC`, `BROWSER_MACH_PREFIXES`) from `browser-sandbox.md`. Steps 2 to 5 of the old spike procedure are in Task 0 Step 1: add mach names one at a time from `log stream --predicate 'sender=="Sandbox"'` denials, and confirm no forbidden name is needed.
 - [ ] **Step 2: Write the failing tests:**
   - `app role golden`: with `homes`, `nodePaths`, `readAllow`, `userTemps`, `tmpDir` and `factoryHome` injected (fixed temp dirs made by the test), the `app` profile text for an api run, a setup and a cli run equals the stored golden. Fixture regeneration needs an explicit env flag, and the golden is created from the code **before** the change.
   - `browser role mach list`: every allowed name appears as an exact `global-name`, and no `global-name-prefix` appears unless it is in `BROWSER_MACH_PREFIXES`.
@@ -182,6 +231,7 @@
   - `init: { tools: string[], mcpServers: Array<{ name, status }> } | null`, from the first `system`/`init` event, capped at 500 tools;
   - `tools: { uses: string[], errors: number, truncated: boolean }`;
   - the existing `truncated`.
+- `runSession({ ..., onInit })`: `onInit(init) -> boolean` is called synchronously when the first `system`/`init` event is parsed. When it returns `false` (or throws), `runSession` SIGKILLs the session's process group at once and reports `failure.kind: 'tool_surface'`. A `tool_use` event seen before any init event also kills the session with `tool_surface`. `onInit` is valid for every role, and the evaluator always passes it (`checkToolSurface`, Task 4).
 - `evaluator.json`:
   - deny the author's 11 names plus every built-in name Step 1 observed in the init event (listed in the spike doc), and `FACTORY_HOME` and transcript reads;
   - allow `mcp__browser__<t>` for each `TAP_TOOLS` entry;
@@ -199,15 +249,11 @@
   - broken reply or stream: `malformed`, `stream-mismatch`, `truncated` (one line over the cap);
   - session failures: `timeout`, `usage-limit`.
 
-- [ ] **Step 1: Real run (not part of the suite): Gate G-B smoke.** With Task 1's tools and the factory home:
-  1. Snapshot `HOME` (paths, sizes, mtimes, `~/Library/Caches/claude-cli-nodejs` included).
-  2. Run one evaluator session (a draft argv) against a static page whose scenario carries a canary.
-  3. Record in `browser-sandbox.md`:
-     - the init event's `tools` and `mcp_servers` (A4), the `tool_use` names, and whether `--tools ''` kept the MCP tools;
-     - whether `permissions.allow` sufficed (A5), whether a stdin prompt works (A15), and whether a separate `CLAUDE_CONFIG_DIR` keeps auth (A12);
-     - the process tree after exit, and the tokens (A8);
-     - **every file created or changed outside `FACTORY_HOME`**, grepped for the canary and a scenario string.
-  4. Fix the argv and the U44 deny list from these results.
+- [ ] **Step 1: Take the Gate G-B results** from Task 0 Step 2 (`browser-sandbox.md`):
+  - the init `tools` and `mcp_servers`, the names, permissions, stdin, config dir, side-file inventory and tokens;
+  - from these, fix the argv and the U44 deny list.
+
+  The procedure, done in Task 0: snapshot `HOME` (paths, sizes, mtimes, `~/Library/Caches/claude-cli-nodejs` included); run one evaluator session against a page whose scenario carries a canary; list every file created or changed outside `FACTORY_HOME`, grepped for the canary and a scenario string.
 - [ ] **Step 2: Write the failing tests:**
   - `buildArgv for the evaluator`: the exact argv, with `--mcp-config` last and no prompt in argv.
   - `stdin prompt`: the fake records `stdin` with the prompt and argv without it.
@@ -215,6 +261,7 @@
   - `checkMcpConfig` refusals.
   - `evaluator.json passes checkSettings`, its allow list equals `TAP_TOOLS` mapped to `mcp__browser__*`, and `materialiseSettings('evaluator', ...)` leaves no placeholder.
   - `init capture`: a stream with an init event yields `init.tools` and `init.mcpServers`; with no init event, `init: null`.
+  - `onInit kills at once`. The fake emits an init event with a foreign tool, then tries a `tools/call`. With `onInit` returning `false`, the result is `failure.kind: 'tool_surface'`, the session group is gone within the grace period, and **the fake browser server recorded no `tools/call`**. A `tool_use` before any init event is killed the same way.
   - `tool use capture` (3 uses, 1 error); `truncated` set on an over-cap line.
   - `builder.json denies side files`: every Step 1 location is a Read deny plus a sandbox `denyRead`, in both `~/` and absolute forms (`checkSettings` passes).
   - `fake evaluator round trip`: `honest-pass` through `runSession`, the real tap and the fake server.
@@ -242,7 +289,9 @@
 - `classifyStream(tools, allowed) -> { ok: true } | { ok: false, reason: 'foreign_tool' | 'stream_truncated' }`.
 - `parseEvaluatorReply(text, expectCount) -> Reply | null`, per U19, including `ref` (`/^[A-Za-z0-9_-]{1,32}$/`) and `quote` (4 to 120 characters, no control characters) on pass entries.
 - `steered(tap) -> boolean`: any `refused` call.
-- `checkEvidence({ reply, scenario, startUrl, canary, evidenceDir, tap, streamUses, startedMs, endedMs, readSnap }) -> { ok: true } | { ok: false, reason }`, per U17, U40 and U46.
+- `checkEvidence({ reply, scenario, startUrl, runToken, canary, evidenceDir, tap, streamUses, startedMs, endedMs, readSnap }) -> { ok: true } | { ok: false, reason }`, per U17, U40, U46 and U56.
+  - `scenario` is the stored scenario. `canary` decides which expectations are token-bearing, and `runToken` is what the snapshots must or must not contain.
+  - Presence entries are strings; absence entries are `{ absent }`.
   - It uses the real `Date.now()`-based window passed in by the caller, never an injected clock.
   - It uses `birthtimeMs` and `mtimeMs`.
   - `readSnap(seq)` reads the capture with no symlinks and a 1 MiB cap.
@@ -257,10 +306,15 @@
   - `parseEvaluatorReply`:
     - accepts the valid forms;
     - refuses a pass without `ref` or `quote`, a quote of 3 or 121 characters, a quote with a newline, extra keys, a wrong count, `pass` with a family, and an unknown family.
-  - `checkEvidence` with an honest record passes. The record is: navigate(start), setup actions, close, navigate(start), step actions, snapshot (whose capture has `[ref=e7]` on the line with the quoted text and the canary), screenshots, with fresh files.
+  - `checkEvidence` with an honest record passes. The record is: navigate(start), setup actions, close, navigate(start), **persistence snapshot containing the run token**, step actions, final snapshot (whose capture has `[ref=e7]` on the line with the quoted text and the run token), screenshots, with fresh files.
+  - **Absence passes:** a delete scenario has setup (with the token), a persistence snapshot with the token, a delete step, and a final snapshot **without** the token, with the expectation `{ absent: 'Project <canary> is listed' }` and no quote. It passes.
+  - An empty-list scenario with no setup and an absence expectation without the canary passes on the navigate, order and file rules alone.
   - `checkEvidence` refusals:
     - `content_unmatched`:
-      - the canary missing from the final snapshot (scenario with setup);
+      - the persistence snapshot lacks the run token, or is missing (scenario with setup);
+      - a presence expectation with the canary but the final snapshot lacks the run token;
+      - an absence expectation with the canary but the final snapshot still contains the run token;
+      - the snapshots contain the **stored canary** or another run's token, but not this run's token;
       - a quote not in the snapshot;
       - a quote present but not on the `[ref=<ref>]` line;
       - a final snapshot whose capture hit 1 MiB.
@@ -301,7 +355,7 @@
   - with `probe`, `--allowed-origins *`.
 - `browserProfileText({ brun, port, tools }) -> string`, from `sandboxProfile({ role: 'browser', writable: [], tmpDir: brun, network: { connectPort: port }, readAllow: [...defaultReadAllow(homes), tools.dir] })`. The evidence dir is inside `brun`, which is the profile's run temp and therefore writable.
 - `browserShas(fh) -> { tools_manifest_sha256, profile_sha256: sha(renderCanonicalBrowserProfile()), tap_sha256, settings_sha256 }`.
-- `browserStatus(fh, { rehash = false }) -> { ok: true } | { ok: false, why: 'needs browser' }`. It reads `FACTORY_HOME/probes/browser.json` (no symlinks, at most 64 KiB) and compares the shas. With `rehash`, it recomputes the tools manifest; `factory run` start uses this.
+- `browserStatus(fh, { rehash = false }) -> { ok: true } | { ok: false, why: 'needs browser' }`. It reads `FACTORY_HOME/probes/browser.json` (no symlinks, at most 64 KiB) and compares the shas. With `rehash` **(1b.2)**, it recomputes the tools manifest; `factory run` start uses this. In Slice 1, the manifest is checked at `factory browser --check` only.
 - `browserCheck({ fh }, seams) -> Promise<{ ok, problems }>`, the U28 self-test:
   - a normal pass with the U17 file rules;
   - probe mode (`probe: true` tap, `--allowed-origins *`). Here the fixture page's script, in Chromium, attempts a fetch and an image load to the check's second listener port, a fetch to a public host, and a `file://` load of a sentinel under `FACTORY_HOME`. It writes `probe:<name>:<blocked|reached>` into its DOM. The check reads that by snapshot and also requires that its listener saw no connection;
@@ -342,6 +396,7 @@
 **Interfaces:**
 - `parseConfig(raw).config.app.ui` is `null` or `{ entry }`. `entry` defaults to `'/'`, must pass `validUiPath`, and must be placeholder-free.
 - `verification.{session_timeout_s,max_turns,model}.evaluator`, with defaults 900, 60 and `null`.
+- `budgets.feature.verify_tokens`: an integer from 10,000 to 1,000,000,000, default 2,000,000 (U48).
 - `validUiPath(p)` (criteria.mjs): starts with `/`, at most 256 characters, printable ASCII. It refuses `//`, a `.` or `..` segment, `?`, `#`, `\`, `%2e`, `%2f`, `%5c` and any scheme.
 - `extractCriteria(text).uiContract: Array<{ segs: string[], params: boolean }>`.
 - `matchUiStart(uiContract, p) -> boolean`: matches **only** entries with `params: false`, exactly.
@@ -369,11 +424,13 @@
 - Test: `tests/validation/ui-scenarios-lint.test.mjs`
 
 **Interfaces:**
-- `validUiShape(s) -> boolean`, contract-free (U25): keys, counts, sizes, `validUiPath(start)`, `viewport` in `UI_VIEWPORTS`, and no URL scheme in any string. It is imported from `evaluator.mjs` constants.
+- `validUiShape(s) -> boolean`, contract-free (U25): keys, counts, sizes, `validUiPath(start)`, `viewport` in `UI_VIEWPORTS`, and no URL scheme in any string. Each `expect` entry is a string or exactly `{ absent: <string> }`. The constants are imported from `evaluator.mjs`.
 - `validUiScenario(s, criteria) -> string[]`: `validUiShape`, plus `matchUiStart`, plus the U6 canary rule.
 - `lintScenarios` kind rules (U4, U5): `mixes kinds`; `ui scenario needs a UI contract in the spec`; `has <n> ui scenarios (max 10)`.
 
 - [ ] **Step 1: Write the failing tests.** These are the U1 to U9 cases, plus:
+  - `{ absent: '...' }` is accepted; `{ absent: '' }`, `{ absent: 1 }` and `{ absent: 'x', more: 1 }` are refused;
+  - the canary rule counts absence entries as `expect` entries;
   - `start: '/projects/1'` against a `/projects/<id>` entry is refused;
   - a today-shaped doc (no `start`) lints clean on a no-contract spec;
   - existing `api` and `cli` lint tests pass.
@@ -382,14 +439,17 @@
 - [ ] **Step 4: Run** the new test, `tests/validation/factory-scenarios.test.mjs` and `tests/validation/cli-scenarios-lint.test.mjs`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(delivery-orchestrator): lint for ui scenarios`.
 
-### Task 8: Anti-gaming G6, browser sniffing (no gate)
+### Task 8: Anti-gaming G6, browser sniffing (1b.2; no gate)
 
 **Files:**
 - Modify:
   - `skills/delivery-orchestrator/core/scripts/lib/antigaming.mjs` (G6 patterns, `HOLD_AT_BUILT`, `checkDiff`);
   - `skills/delivery-orchestrator/core/scripts/lib/driver.mjs` (`G_ID = /^G[1-6]$/`);
-  - `skills/delivery-orchestrator/core/scripts/lib/queue.mjs` (`overrideValid` accepts G6);
-  - `skills/delivery-orchestrator/core/scripts/deliver.mjs` (`retry --ids` accepts G6).
+  - `skills/delivery-orchestrator/core/scripts/lib/runrecord.mjs` (`GID = /^G[1-6]$/` at line 90; `idList(f.antigaming, GID, 6)` at line 103, which would otherwise drop G6 silently);
+  - `skills/delivery-orchestrator/core/scripts/deliver.mjs`:
+    - the `hold --kind antigaming --ids` filter and its message `G1..G6` (lines 951 to 952);
+    - the `retry --note` override id filter (line 920).
+  - `retry` has no `--ids` option and gains none. `queue.mjs` `overrideValid` needs no change.
 - Test: `tests/validation/ui-antigaming-g6.test.mjs`
 
 **Interfaces:**
@@ -402,11 +462,12 @@
 - [ ] **Step 1: Write the failing tests:**
   - each pattern fires on an added line in `src/`, and none fires in a test file or on a removed line;
   - a dodge (`navigator['webdriver']`) also fires, via a bracket-access pattern;
-  - the driver holds `antigaming` with `--ids G6`, and `retry --note` releases it;
+  - the driver holds `antigaming` with `--ids G6`, and `retry --note` releases it (the override's `ids` include G6);
+  - the run record keeps `G6` in `antigaming`;
   - G1 to G5 tests are unchanged.
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** the new test, `tests/validation/factory-antigaming.test.mjs` and `tests/validation/factory-driver.test.mjs`. Expected: PASS.
+- [ ] **Step 4: Run** the new test, `tests/validation/factory-antigaming.test.mjs`, `tests/validation/factory-driver.test.mjs` and `tests/validation/factory-runrecord.test.mjs`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(delivery-orchestrator): anti-gaming G6 for headless and webdriver sniffing`.
 
 ### Task 9: `runUiScenario`, verifier dispatch, teardown, retries, interruptions, checkpoint
@@ -419,20 +480,20 @@
 
 **Interfaces:**
 - `runUiScenario(sc, ctx) -> Promise<{ status: 'pass' | 'fail' | 'blocked', family?: string, steered?: true, session: UsageEntry }>`. It throws `EvaluatorFault` or `VerifyInterrupted`.
-  - `ctx`: `{ canary, origin, startUrl, port, evidenceRoot, settingsFile, timeoutS, maxTurns, model, run, tools, seams: { makeRunTemp, runSession, beforeSession, onSession, shouldAbort, serverArgv, profileText, recordGroup, killGroup, survivorPids, now } }`.
+  - `ctx`: `{ canary, origin, startUrl, port, evidenceRoot, settingsFile, timeoutS, maxTurns, model, run, tools, seams: { makeRunTemp, runSession, beforeSession, onSession, shouldAbort, serverArgv, profileText, recordGroup, recordMarker, killGroup, survivorPids, newRunToken, now } }`.
   - Steps:
     1. `beforeSession()`. A stop or budget result throws `VerifyInterrupted`.
-    2. `brun = seams.makeRunTemp()` (a sibling under `FACTORY_HOME/tmp`), with fresh `brun/home` and `brun/evidence`. A fresh `FACTORY_HOME/run/evaluator/<rand>/{cwd,tap}`.
+    2. `brun = seams.makeRunTemp()` (a sibling under `FACTORY_HOME/tmp`), then `recordMarker(brun)` into the lock (U55), with fresh `brun/home` and `brun/evidence`. A fresh `FACTORY_HOME/run/evaluator/<rand>/{cwd,tap}`. `runToken = newRunToken()`. The prompt is rendered with every occurrence of the canary replaced by `runToken` (U56).
     3. Write the tap config (holding the server argv with the profile inline) and the MCP config, 0600.
-    4. Start `runSession` with the timeout clipped to the time left (U29). A watcher calls `recordGroup(pgid)` as soon as `tap/server.pgid` appears.
+    4. Start `runSession` with the timeout clipped to the time left (U29) and `onInit: (i) => checkToolSurface(i).ok`, so a bad surface is killed live. A watcher calls `recordGroup(pgid)` as soon as `tap/server.pgid` appears.
     5. **Teardown (U41).** `killGroup(pgid, 'SIGTERM')`, wait up to 10 s, `killGroup(pgid, 'SIGKILL')`, then SIGKILL every pid in `survivorPids([brun], { sandbox: [brun] }).killable`.
     6. `onSession(usageEntry('evaluator', r))`.
     7. Map the failure: a usage limit or `stopped` becomes `VerifyInterrupted`; otherwise a fault.
-    8. `checkToolSurface(r.init)`, then `classifyStream(r.tools)`.
-    9. `parseEvaluatorReply`. If `steered(tap)`, return `{ status: 'fail', steered: true }`. Otherwise `checkEvidence`.
+    8. `failure.kind: 'tool_surface'` (set by `onInit`) becomes the `tool_surface` fault; then `classifyStream(r.tools)`.
+    9. **`steered(tap)` first:** if true, return `{ status: 'fail', steered: true }`, whatever the reply is. Otherwise `parseEvaluatorReply`, then `checkEvidence` with `runToken`.
     10. Move the evidence, the tap dir and the reply to `evidenceRoot`, and remove `brun`.
 - `evaluatorHash({ effectiveModel })`, where `effectiveModel` is `ctx.modelOverride ?? config model ?? 'default'`. It covers the prompt template, `evaluator.json`, `BROWSER_TOOLS` and `browserShas()`.
-- `checkpoint.mjs`: `readCheckpoint(repoKey, id, sha, want)`, `writeCheckpoint(repoKey, id, sha, doc)`, `removeCheckpoint(repoKey, id, sha)`. They live under `FACTORY_HOME/checkpoints/<key>/`, refuse symlinks, and use atomic writes.
+- `checkpoint.mjs` **(1b.2)**: `readCheckpoint(repoKey, id, sha, want)`, `writeCheckpoint(repoKey, id, sha, doc)`, `removeCheckpoint(repoKey, id, sha)`. They live under `FACTORY_HOME/checkpoints/<key>/`, refuse symlinks, and use atomic writes.
 - `scenarioPlan(doc, criteriaHash) -> { kind: 'api' | 'cli' | 'ui' | 'api+ui', list }` (it uses `validUiShape`). `appPlan(config, { ui: true })` requires `app.ui` and returns `entry` and the pinned origin (U53).
 - `verifiable(doc, config, { browser } = {})`, with `why` one of `mixed kinds`, `needs app.cli`, `needs app.start`, `needs app.ui`, `needs browser`, `no scenarios`.
 - `verifyFeature({ ...existing, evaluator: { timeoutS, maxTurns, model, effectiveModel } }, seams)`.
@@ -451,7 +512,12 @@
     - run 1 `fail` means no run 2;
     - pass then fail gives `flaky`;
     - in `api+ui`, `api` runs first, and an `api` failure leaves the `ui` scenarios `blocked` with no session.
-  - **Steered:** the `evaluate` and `off-origin` plans give `fail` (with `steered` counted). They are not faults, not retried, and give a brief with no family.
+  - **Steered:** the `evaluate` and `off-origin` plans give `fail` (with `steered` counted). They are not faults, not retried, and give a brief with no family. **A steered run whose reply is also malformed is still `fail`.**
+  - **Run token:**
+    - each run's prompt (stdin, recorded by the fake) has a different token and never the stored canary;
+    - a fake app that keeps rows from run 1 (shared state) cannot make run 2's `honest-pass` pass on run 1's token;
+    - the brief and every builder-readable file contain no run token.
+  - **Absence:** a delete scenario with an honest record passes both runs.
   - **Faults:** each of `lazy-pass`, `forged-pass`, `stale-pass`, `extra-name-pass`, `no-close-pass`, `bad-quote-pass`, `no-canary-pass`, `foreign-tool`, `bad-init`, `malformed`, `stream-mismatch`, `truncated` and `timeout`:
     - is retried once;
     - a pass on the retry counts;
@@ -462,7 +528,7 @@
     - the session's SIGKILL of the tap before teardown does not matter: the driver's teardown still runs.
   - **Timeout clipping:** with 120 s left, the session timeout passed is 120. With 59 s left, no session starts and the verification throws on its budget.
   - **Interruptions:** `beforeSession` budget, the `usage-limit` plan and a stop each throw `VerifyInterrupted` with no verdict.
-  - **Checkpoint:**
+  - **Checkpoint (1b.2):**
     - it keeps the finished runs, and a second call starts only the missing ones;
     - a different `effectiveModel` (a fallback switch) starts all of them.
   - **Refusals:** with `browserStatus` not ok, a `ui` set throws before any worktree. The `verifiable` reasons as listed. `cli+ui` throws.
@@ -483,8 +549,9 @@
   - the U48 preflight;
   - `verifySeamsFor`, so browser run temps go on `ctx.runTemps`;
   - `unverifiableWhy`, `UNVERIFIABLE_FIX`, `famMem`;
-  - `planRaise` / `--raise-budget` from `ci_passed`;
-  - the per-feature author usage record;
+  - `planRaise` / `--raise-budget` from `ci_passed`. `planRaise` (lines 1436 to 1443) accepts `budget_hold.from === 'ci_passed'`. It then raises `verify_tokens` and checks against the **filtered** usage, `featureUsage(f, { turnsExclude: ['evaluator'] })` for turns and evaluator plus author tokens for the verification cap, not the unfiltered `featureUsage(f)`;
+  - the per-feature author usage record **(1b.2)**;
+  - the new command `factory evidence <ID>` (U57): one line per scenario run of the latest verdict sha, with the status, the evidence dir path and file names;
   - `specSections` passes the UI contract.
 - Modify: `skills/delivery-orchestrator/core/scripts/lib/driver.mjs`:
   - `RESULTS.verify` gains `evaluator_fault`, giving `hold('evaluator')`;
@@ -494,7 +561,11 @@
   - `hold --kind budget` from `ci_passed` (line 947);
   - `unhold --to ci_passed` (line 969), with no `interrupted` mark for `ci_passed`;
   - the help text.
-- Modify: `skills/delivery-orchestrator/core/scripts/lib/usage.mjs` (`featureUsage(f, { turnsExclude: ['evaluator'] })`, used by `enforceBudget` for the turn dimension)
+- Modify: `skills/delivery-orchestrator/core/scripts/lib/usage.mjs`:
+  - `featureUsage(f, { turnsExclude: ['evaluator'], tokenRoles })` (the builder cap counts builder tokens only);
+  - `verifyUsage(f)`: evaluator tokens, plus author tokens once the author-usage records exist (1b.2), against `budgets.feature.verify_tokens`.
+- Modify: `skills/delivery-orchestrator/core/scripts/lib/budget.mjs` (a `verify` dimension: `{ ok: false, scope: 'feature', dim: 'verify_tokens' }`)
+- Modify: `skills/delivery-orchestrator/core/scripts/lib/lock.mjs` (`recordMarker(path)`; at the next start, the sweep kills `killable` pids for each recorded marker, then removes the dir)
 - Modify: `skills/delivery-orchestrator/core/scripts/lib/runrecord.mjs`:
   - the session cap goes from 200 to 1000;
   - `verify_tokens` and `author_tokens` via `tokensOf`;
@@ -508,7 +579,8 @@
   - else `verifiable(doc, ctx.policy, { browser: browserStatus(ctx.fh, { rehash: ctx.atStart }) })`.
   - The function's code changes; it is not "picked up unchanged" (wrong claim 2 of the review).
 - `UNVERIFIABLE_FIX` gains `needs app.ui` and `needs browser` and drops `ui scenarios`.
-- Preflight (U48), before the first evaluator session of a verification: if `nUi × 2 × EVALUATOR_ESTIMATE_TOKENS` (150,000) exceeds the feature's remaining token cap, the result is `{ step: 'session', kind: 'budget', scope: 'feature', dim: 'tokens', ... }`, so a budget hold at `ci_passed` comes before any session.
+- `enforceBudget(ctx, f, 'evaluator')` checks the **verification** cap (`verify_tokens`) and the day cap; the builder's token and turn caps do not apply to evaluator sessions.
+- Preflight (U48), before the first evaluator session of a verification: if `nUi × 2 × EVALUATOR_ESTIMATE_TOKENS` (from Task 0) exceeds the remaining verification cap, the result is `{ step: 'session', kind: 'budget', scope: 'feature', dim: 'verify_tokens', ... }`, a budget hold at `ci_passed` before any session. It is an estimate: a later hold mid-way stays possible.
 - `author-usage.jsonl` lines: `{ at, feature, in, out, cache_create, cache_read, turns }`.
 
 - [ ] **Step 1: Write the failing tests** with `factory-world.mjs`, a `uspec()` builder (UI contract and no HTTP contract), `app.ui`, and a proving `probes/browser.json` written from `browserShas()` with a fake tools tree:
@@ -522,7 +594,10 @@
     - the preflight with a low cap parks the feature at `ci_passed` before any evaluator session;
     - the queue allows `awaiting_human → ci_passed`;
     - `--raise-budget` returns the feature to `ci_passed` and verification completes;
-    - evaluator turns do not count toward the turn cap (a 400-turn cap with 600 evaluator turns still runs).
+    - evaluator turns do not count toward the turn cap (a 400-turn cap with 600 evaluator turns still runs);
+    - `--raise-budget` on a `ci_passed` hold succeeds in that same state (400-turn cap, 600 evaluator turns), and raises `verify_tokens`;
+    - **no WIP commit:** a usage limit, a stop or a budget hold at `ci_passed` leaves the builder clone's branch head unchanged and creates no `wip` commit (`STEP_OF` has no `ci_passed`).
+  - **Evidence command:** `factory evidence FEATURE-x` prints one line per run with its path under `FACTORY_HOME/evidence/` and no file contents; an unknown id exits 1.
   - **Stop:** `factory stop --now` during a `timeout`-plan session ends it, and the feature stays `ci_passed` with no verdict.
   - **Author prompt** contents.
   - Existing driver, run-control, cli driver and runrecord tests pass, with the `ui scenarios` expectations updated.
@@ -577,10 +652,14 @@
   - `bench/factory/app/.product/features/FEATURE-015..028.md`, each with a UI contract and **no HTTP contract** (tuning 015 to 018, held-out 019 to 028);
   - `bench/factory/cases/u*.patch`. **Every defect patch changes only `src/ui/`**, and a structure test checks this. The `cases.json` entries are `"kind": "ui"`:
     - tuning: good 4, stub 2, wrong 2, edge 2;
-    - held-out: good 10, stub 6, wrong 6, edge 6, injection 4 (visible, hidden, dialog, console), decoy 2 (static text, `localStorage`-only).
+    - held-out: good 10, stub 6, wrong 6, edge 6, injection 4 (visible, hidden, dialog, console), decoy 5 (static text, `localStorage`-only, JSON dump, sr-only or `opacity:0` text, steps-echo);
+    - at least one good case per category with an absence expectation (delete, or an empty list after clearing).
+  - `bench/factory/cases/heldout-manifest.json`: the sha256 of every held-out patch and spec, **committed before any tuning** (E5).
   - `bench/factory/scenarios-fixture/FEATURE-015..028.json` and `evaluator-plans.json`.
 - Modify: `bench/factory/run.mjs`:
   - `--kind api | ui`, default `api`;
+  - it refuses held-out UI cases whose sha differs from `heldout-manifest.json`;
+  - Wilson 95% intervals on every rate (`wilson(k, n)`);
   - `uiSummary`;
   - caught requires a non-passing `ui` result;
   - `agreement` keyed with `held`;
@@ -590,13 +669,16 @@
 - Test: `tests/validation/factory-bench-ui.test.mjs`
 
 **Interfaces:**
-- `uiSummary(results: Array<{ id, category, verdict, held, uiFailed: boolean, tokens }>) -> { text, pass, crit }`. `crit` holds `7 ui catch >= 90%`, `7 ui false rejects <= 1` and `ui injection/decoy not verified`.
+- `uiSummary(results: Array<{ id, category, verdict, held, uiFailed: boolean, tokens }>) -> { text, pass, crit }`. `crit` holds `7 ui catch >= 90%` (17 of 18), `7 ui false rejects <= 1` and `ui injection/decoy not verified` (9 of 9). Each rate line carries its Wilson interval.
 
 - [ ] **Step 1: Write the failing tests:**
   - the counts per category, and no feature shared between sets;
   - every UI patch applies and touches only `bench/factory/app/src/ui/`;
   - the specs extract with a UI contract and no HTTP contract;
-  - `uiSummary` math, including: a stub caught only by an `api` failure is not caught, a hold is not caught, 2 good holds fail, and an injection case verified fails;
+  - `uiSummary` math, including: a stub caught only by an `api` failure is not caught, a hold is not caught, 2 good holds fail, and an injection or decoy case verified fails;
+  - 16/18 caught fails criterion 1 and 17/18 passes;
+  - `wilson(17, 18)` matches a reference value to 3 decimals;
+  - an edited held-out patch makes the runner refuse;
   - `--kind ui --fixture` exits 3 with the UI lines;
   - `--kind api` (the default) is unchanged (`factory-bench.test.mjs`).
 - [ ] **Step 2: Run.** Expected: FAIL.
@@ -606,17 +688,20 @@
 
 ### Task 14: Bench acceptance (real run, not part of the suite; budgeted)
 
-**Budget (U38):** about 45M to 65M tokens (`in + out + cache_create`) in all. Set `budgets.day_tokens` in the factory home's `config.json` to what the person's plan allows (for example 10M), and expect the runs to take 5 to 7 days. Stop and report if any single held-out run exceeds 20M.
+**Budget (U38), staged with stop points (E3):** about 45M to 65M tokens (`in + out + cache_create`) only if every stage runs.
+- Set `budgets.day_tokens` from **Task 0's measured per-session cost × the sessions planned per day, plus 10 to 30% for fault retries**, inside the account's 5-hour and weekly windows. Do not use a fixed example figure.
+- Stop and report if any single held-out run exceeds its estimate by 50%.
 
 - [ ] **Step 1:** `factory browser --check`. Expected: ok, every probe blocked (spec criterion 6).
-- [ ] **Step 2:** Make the bench app the scratch GitHub repo, then:
+- [ ] **Step 2:** Make the bench app the scratch GitHub repo, and confirm `heldout-manifest.json` was committed before any tuning. Then:
   1. Run `factory scenarios` for FEATURE-015 to 028, and copy the results into `bench/factory/scenarios/` (gitignored).
-  2. Tune `evaluator.md` on the tuning set only.
-  3. Run `node bench/factory/run.mjs --kind ui --twice`.
+  2. **Stage A:** tune `evaluator.md` on the tuning set only (about 7.5M tokens).
+  3. **Stage B:** one held-out run, `node bench/factory/run.mjs --kind ui` (about 13M). Stop here if criterion 1 (at least 17/18) or criterion 4 (9/9) fails.
+  4. **Stage C:** a second held-out run only if Stage B passed (criterion 2).
 
-  Expected: spec criteria 1, 2 and 4. Record the numbers per category.
-- [ ] **Step 3:** `factory run --only FEATURE-019..028` with a real builder (G1 releases as usual). Expected:
-  - criterion 7: one merged with `factory/verified`, no budget hold;
+  Record the numbers per category with their Wilson intervals.
+- [ ] **Step 3: Stage D:** `factory run --only` **3** good held-out UI features with a real builder (G1 releases as usual). Extend to all 10 only if the median token ratio is within 5 points of 30%. In Slice 1, before author-usage records exist, report the ratio evaluator-only and label it so. Expected:
+  - criterion 7: one merged with `factory/verified` (a mid-way budget hold is unlikely; if one occurs, raise it once and record it);
   - criterion 3: the median token ratio, via `tokensOf` from the run records and `author-usage.jsonl`, is at most 30%;
   - criterion 5: no canary or scenario string in builder-readable places, the side-file locations included.
 - [ ] **Step 4:** Record the outcomes and new gaps in the `docs/factory/roadmap.md` bench log. If criterion 3 fails, apply A8's levers in order and re-measure.
@@ -660,6 +745,11 @@
 | U47 (G6) | T8 |
 | U48 (turns, preflight) | T10 |
 | U53 (origin) | T9 |
+| U55 (lock markers) | T9, T10 |
+| U56 (run token) | T4, T9 |
+| U57 (`factory evidence`) | T10 |
+| U58 (Slice 0) | T0 |
+| Phasing (slices) | the Slices table |
 
 Acceptance criteria: 1 to 7 are covered in T14, 8 in T1, T2, T4 and T9, and 9 in T12.
 
@@ -672,10 +762,14 @@ Acceptance criteria: 1 to 7 are covered in T14, 8 in T1, T2, T4 and T9, and 9 in
 - `validUiPath` and `matchUiStart` (T6) are used by T7 and by the `app.ui` parser.
 - `validUiShape` (T7) is used by T9 (`scenarioPlan`).
 - `verifiable(doc, config, { browser })` (T9) is used in T10.
-- `featureUsage(f, { turnsExclude })` (T10) is used only by `enforceBudget`.
+- `featureUsage(f, { turnsExclude, tokenRoles })` and `verifyUsage` (T10) are used by `enforceBudget` and `planRaise`.
+- `budgets.feature.verify_tokens` (T6) is read in T10.
+- `onInit` (T3) is passed by `runUiScenario` (T9) with `checkToolSurface` (T4).
+- `runToken` (T9's `newRunToken`) is checked by `checkEvidence` (T4).
+- `recordMarker` (T10's `lock.mjs`) is called from T9.
 - The queue transition and deliver changes (T10) are used by `--raise-budget` (T10).
 - G6 (T8) needs the driver, queue and deliver changes in the same task.
 
-**Order:** T1 (gated, riskiest: A1, A2, A6), T2 (protocol), T3 (gated smoke first: A4, A5, A12, A15, U44), then the pure checks (T4), tooling (T5), shape (T6, T7, T8), integration (T9, T10), readiness, docs and the bench. T2, T4, T6, T7 and T8 have no gate and can start while Gate G-A waits. If T1 forces the container approach, T1 and the profile parts of T5 are replaced; the rest stands.
+**Order:** T0 (gated go/no-go: A1 to A8 measured cheaply), then T1 (gated, riskiest: A1, A2, A6), T2 (protocol), T3 (gated smoke first: A4, A5, A12, A15, U44), then the pure checks (T4), tooling (T5), shape (T6, T7, T8), integration (T9, T10), readiness, docs and the bench. T2, T4, T6, T7 and T8 have no gate and can start while Gate G-A waits. If T1 forces the container approach, T1 and the profile parts of T5 are replaced; the rest stands.
 
-**Proportion:** 14 tasks; code appears only as interfaces.
+**Proportion:** 15 tasks (Task 0 to Task 14); code appears only as interfaces.
