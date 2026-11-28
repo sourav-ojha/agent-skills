@@ -238,7 +238,7 @@ test('teardown: a detached grandchild in its own group carrying the browser TMPD
 test('exit cleanup (final review I1): the server group is killed by a registered cleanup on a signal mid-session; the lock is held until teardown', async (t) => {
   const a = await app(t);
   const cleanups = new Set(); const holds = { open: 0, taken: 0 };
-  let fired = null;
+  let fired = null; let sig = null;
   const seams = {
     registerCleanup: (fn) => { cleanups.add(fn); return () => cleanups.delete(fn); },
     holdLock: () => { holds.taken++; holds.open++; let done = false; return () => { if (!done) { done = true; holds.open--; } }; },
@@ -248,7 +248,7 @@ test('exit cleanup (final review I1): the server group is killed by a registered
   seams.runSession = (o) => {
     const p = base(o);
     // the driver is signalled while the session runs: proc's killAll runs every registered cleanup
-    (async () => {
+    sig = (async () => {
       for (let i = 0; i < 100 && cleanups.size === 0; i++) await sleep(20);
       const tapDir = path.join(path.dirname(o.cwd), 'tap');
       const pgid = JSON.parse(fs.readFileSync(path.join(tapDir, 'server.pgid'), 'utf8')).pgid;
@@ -260,6 +260,7 @@ test('exit cleanup (final review I1): the server group is killed by a registered
     return p;
   };
   await runFault(r, plain, r.ctx());
+  await sig;
   assert.ok(fired, 'the cleanup was registered during the session');
   assert.equal(fired.registered, 1); assert.equal(fired.openHolds, 1, 'the lock is held while the session runs');
   assert.equal(fired.aliveBefore, true); assert.equal(fired.aliveAfter, false, 'the cleanup SIGKILLed the browser server group');
