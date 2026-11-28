@@ -1,0 +1,247 @@
+// UI evaluator: constants, errors and the pure checks that decide whether a browser session earned its verdict.
+// Everything here works on driver-owned records (the tap log, the captured snapshots, the evidence files, the stream's tool names),
+// never on what the model says it did. No browser, no model calls, no network. Zero dependencies.
+import fs from 'node:fs';
+import path from 'node:path';
+import { STATE_TOOLS, TAP_TOOLS, EVIDENCE_NAME } from './tap.mjs';
+
+const MIB = 1048576;
+
+export const UI_FAMILIES = Object.freeze(['setup', 'navigate', 'action', 'content', 'error']);
+export const UI_VIEWPORTS = Object.freeze({ desktop: Object.freeze([1280, 800]), mobile: Object.freeze([390, 844]) });
+export const REQUIRED_TOOLS = Object.freeze(['browser_navigate', 'browser_snapshot', 'browser_take_screenshot', 'browser_close']);
+
+// One place for every size and count the UI path enforces (Tasks 5 and 7 import these).
+export const UI_LIMITS = Object.freeze({
+  setupMin: 0, setupMax: 20, stepsMin: 1, stepsMax: 20, expectMin: 1, expectMax: 10,
+  entryChars: 500, scenarioBytes: 8192, scenariosPerFeature: 10, pathChars: 256,
+  replyBytes: 64 * 1024, quoteMin: 4, quoteMax: 120,
+  clientMsg: MIB, serverResult: 8 * MIB, toModel: 256 * 1024, capture: MIB, logCalls: 10000,
+  pngBytes: 10 * MIB, pngMinPx: 1, pngMaxPx: 8192,
+});
+
+export const EVALUATOR_FAULTS = Object.freeze([
+  'session_failed', 'timeout', 'max_turns', 'no_result',
+  'malformed_reply', 'no_navigation',
+  'tool_surface', 'foreign_tool', 'stream_mismatch', 'stream_truncated',
+  'evidence_missing', 'evidence_untracked', 'evidence_bad_file', 'content_unmatched',
+]);
+
+export class EvaluatorFault extends Error {
+  constructor(reason) { super(`evaluator fault: ${reason}`); this.name = 'EvaluatorFault'; this.reason = reason; }
+}
+export class VerifyInterrupted extends Error {
+  constructor({ kind, limit, resetAt, scope, dim, used, cap } = {}) {
+    super(`verification interrupted: ${kind}`);
+    this.name = 'VerifyInterrupted';
+    Object.assign(this, { kind, limit, resetAt, scope, dim, used, cap });
+  }
+}
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+// The host's spelling of a browser tool name (for example a server prefix) is an adapter concern: callers pass `prefix`,
+// default '' (bare tool names). This module never names a host.
+export const allowedToolNames = (prefix = '') => TAP_TOOLS.map((t) => prefix + t);
+
+// U42: the init event must show exactly the browser server and a subset of its allowlisted tools.
+export function checkToolSurface(init, prefix = '') {
+  const ALLOWED_FULL = allowedToolNames(prefix);
+  const bad = { ok: false, reason: 'tool_surface' };
+  if (!isObj(init)) return bad;
+  const servers = init.mcpServers ?? init.mcp_servers;
+  if (!Array.isArray(servers) || servers.length !== 1) return bad;
+  const s = servers[0];
+  const name = typeof s === 'string' ? s : s?.name;
+  if (name !== 'browser') return bad;
+  if (isObj(s) && s.status !== 'connected') return bad;
+  if (!Array.isArray(init.tools) || init.tools.length === 0) return bad;
+  if (!init.tools.every((t) => typeof t === 'string' && ALLOWED_FULL.includes(t))) return bad;
+  if (!REQUIRED_TOOLS.every((t) => init.tools.includes(prefix + t))) return bad;
+  return { ok: true };
+}
+
+// tools: { uses: [tool_use names], truncated } or just the array of names.
+export function classifyStream(tools, allowed = allowedToolNames()) {
+  const uses = Array.isArray(tools) ? tools : Array.isArray(tools?.uses) ? tools.uses : [];
+  if (uses.some((n) => typeof n !== 'string' || !allowed.includes(n))) return { ok: false, reason: 'foreign_tool' };
+  if (!Array.isArray(tools) && tools?.truncated) return { ok: false, reason: 'stream_truncated' };
+  return { ok: true };
+}
+
+const REF = /^[A-Za-z0-9_-]{1,32}$/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const validQuote = (q) => { if (typeof q !== 'string' || CONTROL.test(q)) return false; const n = [...q].length; return n >= UI_LIMITS.quoteMin && n <= UI_LIMITS.quoteMax; };
+const ENTRY_KEYS = ['n', 'status', 'evidence', 'ref', 'quote'];
+
+// U19. expectCount: the scenario's expectation count. kinds (optional): per-expectation 'presence' | 'absent', which makes the
+// ref/quote rule exact (presence needs both, absence neither); without it a pass entry carries both or neither.
+export function parseEvaluatorReply(text, expectCount, kinds) {
+  if (typeof text !== 'string' || Buffer.byteLength(text) > UI_LIMITS.replyBytes) return null;
+  let body = text.trim();
+  const fence = /^```(?:json)?[ \t]*\n([\s\S]*?)\n?```$/.exec(body);
+  if (fence) body = fence[1].trim();
+  let r;
+  try { r = JSON.parse(body); } catch { return null; }
+  if (!isObj(r) || Object.keys(r).sort().join() !== 'expect,family,status' || !Array.isArray(r.expect)) return null;
+  if (r.status === 'blocked') return (r.family === 'setup' || r.family === 'navigate') && r.expect.length === 0 ? r : null;
+  if (r.status !== 'pass' && r.status !== 'fail') return null;
+  if (r.status === 'pass' ? r.family !== null : !UI_FAMILIES.includes(r.family)) return null;
+  if (!Number.isInteger(expectCount) || r.expect.length !== expectCount) return null;
+  let anyFail = false;
+  for (let i = 0; i < r.expect.length; i++) {
+    const e = r.expect[i];
+    if (!isObj(e) || !Object.keys(e).every((k) => ENTRY_KEYS.includes(k))) return null;
+    if (e.n !== i + 1 || (e.status !== 'pass' && e.status !== 'fail') || !Array.isArray(e.evidence)) return null;
+    const file = `expect-${e.n}.png`;
+    if (e.evidence.some((f) => f !== file) || e.evidence.length > 1) return null;
+    if (e.ref !== undefined && (typeof e.ref !== 'string' || !REF.test(e.ref))) return null;
+    if (e.quote !== undefined && !validQuote(e.quote)) return null;
+    if (e.status === 'fail') { anyFail = true; continue; }
+    if (r.status === 'pass' && e.evidence.length !== 1) return null;
+    const hasRef = e.ref !== undefined, hasQuote = e.quote !== undefined;
+    if (r.status === 'pass') {
+      const kind = Array.isArray(kinds) ? kinds[i] : undefined;
+      if (kind === 'absent' ? hasRef || hasQuote : kind === 'presence' ? !(hasRef && hasQuote) : hasRef !== hasQuote) return null;
+    }
+  }
+  if (r.status === 'fail' && !anyFail) return null;
+  if (r.status === 'pass' && anyFail) return null;
+  return r;
+}
+
+const callsOf = (tap) => (Array.isArray(tap) ? tap : Array.isArray(tap?.calls) ? tap.calls : []);
+export const steered = (tap) => callsOf(tap).some((c) => c?.refused === true);
+
+// Reads snap-<seq>.txt from the tap dir: no symlinks, regular file only, at most the 1 MiB capture cap. null when unreadable.
+export function readSnapFile(dir) {
+  return (seq) => {
+    if (!Number.isInteger(seq) || seq < 1) return null;
+    const p = path.join(dir, `snap-${seq}.txt`);
+    let fd;
+    try {
+      fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const a = fs.fstatSync(fd), b = fs.lstatSync(p);
+      if (!a.isFile() || a.dev !== b.dev || a.ino !== b.ino) return null;
+      const len = Math.min(a.size, UI_LIMITS.capture);
+      const buf = Buffer.alloc(len);
+      let off = 0;
+      while (off < len) { const n = fs.readSync(fd, buf, off, len - off, off); if (n <= 0) break; off += n; }
+      return buf.subarray(0, off).toString('utf8');
+    } catch { return null; } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
+  };
+}
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SLACK_MS = 1000;
+// null when the file is an honest evidence PNG born inside the session window, else 'missing' | 'bad'.
+function checkPng(dir, name, startedMs, endedMs) {
+  const p = path.join(dir, name);
+  let fd;
+  try {
+    let l;
+    try { l = fs.lstatSync(p); } catch (e) { return e.code === 'ENOENT' ? 'missing' : 'bad'; }
+    if (!l.isFile() || l.nlink !== 1) return 'bad';
+    fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const s = fs.fstatSync(fd);
+    if (!s.isFile() || s.dev !== l.dev || s.ino !== l.ino || s.nlink !== 1) return 'bad';
+    if (s.size > UI_LIMITS.pngBytes || s.size < 33) return 'bad';
+    for (const t of [s.birthtimeMs, s.mtimeMs]) if (!(t >= startedMs - SLACK_MS && t <= endedMs + SLACK_MS)) return 'bad';
+    const h = Buffer.alloc(33);
+    if (fs.readSync(fd, h, 0, 33, 0) !== 33) return 'bad';
+    if (!h.subarray(0, 8).equals(PNG_SIG) || h.readUInt32BE(8) !== 13 || h.toString('latin1', 12, 16) !== 'IHDR') return 'bad';
+    for (const px of [h.readUInt32BE(16), h.readUInt32BE(20)]) if (px < UI_LIMITS.pngMinPx || px > UI_LIMITS.pngMaxPx) return 'bad';
+    return null;
+  } catch { return 'bad'; } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
+}
+
+const norm = (s) => s.replace(/\s+/g, ' ').trim();
+const sameUrl = (a, b) => { if (typeof a !== 'string') return false; try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
+const absentText = (e) => (isObj(e) && typeof e.absent === 'string' ? e.absent : null);
+
+// U17 + U40 + U46 + U56. Returns { ok: true } or { ok: false, reason } with reason in EVALUATOR_FAULTS.
+// Timestamps are real Date.now() values from the caller (never an injected clock).
+export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken, canary, evidenceDir, tap, streamUses, startedMs, endedMs, readSnap }) {
+  const no = (reason) => ({ ok: false, reason });
+  const calls = callsOf(tap);
+  const succ = (c) => c.ok === true && c.refused !== true;
+  if (!calls.some((c) => c.tool === 'browser_navigate' && succ(c) && sameUrl(c.url, startUrl))) return no('no_navigation');
+
+  // The stream's browser tool uses must equal the tap's tool calls, as a multiset. Entries holding a '/' are protocol methods, not tools.
+  const tally = (names) => { const m = new Map(); for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); return m; };
+  const fromTap = tally(calls.filter((c) => typeof c.tool === 'string' && !c.tool.includes('/')).map((c) => c.tool));
+  const fromStream = tally((Array.isArray(streamUses) ? streamUses : []).map((n) => (typeof n === 'string' && prefix && n.startsWith(prefix) ? n.slice(prefix.length) : n)));
+  if (fromTap.size !== fromStream.size || [...fromTap].some(([k, v]) => fromStream.get(k) !== v)) return no('stream_mismatch');
+
+  if (reply?.status !== 'pass') return { ok: true };
+
+  const setup = Array.isArray(scenario?.setup) ? scenario.setup : [];
+  const steps = Array.isArray(scenario?.steps) ? scenario.steps : [];
+  const expect = Array.isArray(scenario?.expect) ? scenario.expect : [];
+
+  // The reply must fit the scenario: one passing entry per expectation, presence with ref and quote, absence with neither.
+  if (!Array.isArray(reply.expect) || reply.expect.length !== expect.length) return no('malformed_reply');
+  for (let i = 0; i < expect.length; i++) {
+    const e = reply.expect[i], absent = absentText(expect[i]) !== null;
+    if (!isObj(e) || e.n !== i + 1 || e.status !== 'pass' || !Array.isArray(e.evidence) || e.evidence.length !== 1 || e.evidence[0] !== `expect-${i + 1}.png`) return no('malformed_reply');
+    if (absent ? e.ref !== undefined || e.quote !== undefined : typeof e.ref !== 'string' || !REF.test(e.ref) || !validQuote(e.quote)) return no('malformed_reply');
+  }
+
+  // Order (U17, U46).
+  const idx = calls.map((c, i) => i).filter((i) => succ(calls[i]));
+  const isState = (i) => STATE_TOOLS.includes(calls[i].tool);
+  const isStartNav = (i) => calls[i].tool === 'browser_navigate' && sameUrl(calls[i].url, startUrl);
+  const isAction = (i) => isState(i) && calls[i].tool !== 'browser_close' && !isStartNav(i);
+  const states = idx.filter(isState);
+  if (!states.length) return no('evidence_missing');
+  const last = states.at(-1);
+  let from = -1, firstStep = Infinity, persist = null;
+  if (setup.length) {
+    const closeAt = idx.find((i) => calls[i].tool === 'browser_close' && idx.filter((j) => j < i && isAction(j)).length >= setup.length);
+    if (closeAt === undefined) return no('evidence_missing');
+    const renav = states.find((i) => i > closeAt);
+    if (renav === undefined || !isStartNav(renav)) return no('evidence_missing');
+    from = renav;
+    firstStep = idx.find((i) => i > renav && isAction(i)) ?? Infinity;
+    persist = idx.find((i) => i > renav && i < firstStep && calls[i].tool === 'browser_snapshot') ?? null;
+  }
+  if (idx.filter((i) => i > from && isAction(i)).length < steps.length) return no('evidence_missing');
+  const finalAt = idx.filter((i) => calls[i].tool === 'browser_snapshot').at(-1);
+  if (finalAt === undefined || finalAt < last) return no('evidence_missing');
+  const shotName = (i) => calls[i].filename;
+  for (let n = 1; n <= expect.length; n++) {
+    if (!idx.some((i) => i > last && calls[i].tool === 'browser_take_screenshot' && shotName(i) === `expect-${n}.png`)) return no('evidence_missing');
+  }
+
+  // Files.
+  let listing;
+  try { listing = fs.readdirSync(evidenceDir); } catch { return no('evidence_missing'); }
+  for (let n = 1; n <= expect.length; n++) if (!listing.includes(`expect-${n}.png`)) return no('evidence_missing');
+  const tracked = new Set(idx.filter((i) => calls[i].tool === 'browser_take_screenshot').map(shotName));
+  if (listing.some((f) => EVIDENCE_NAME.test(f) && !tracked.has(f))) return no('evidence_untracked');
+  for (let n = 1; n <= expect.length; n++) {
+    const r = checkPng(evidenceDir, `expect-${n}.png`, startedMs, endedMs);
+    if (r === 'missing') return no('evidence_missing');
+    if (r) return no('evidence_bad_file');
+  }
+
+  // Page content (U40).
+  const snapText = (i) => { const t = readSnap?.(calls[i].seq); return typeof t === 'string' && Buffer.byteLength(t) < UI_LIMITS.capture ? t : null; };
+  if (setup.length) {
+    if (persist === null) return no('content_unmatched');
+    const t = snapText(persist);
+    if (t === null || !t.includes(runToken)) return no('content_unmatched');
+  }
+  const fin = snapText(finalAt);
+  if (fin === null) return no('content_unmatched');
+  const finLines = fin.split('\n');
+  for (let i = 0; i < expect.length; i++) {
+    const a = absentText(expect[i]);
+    const text = a ?? (typeof expect[i] === 'string' ? expect[i] : '');
+    const bearing = typeof canary === 'string' && canary !== '' && text.includes(canary);
+    if (a !== null) { if (bearing && fin.includes(runToken)) return no('content_unmatched'); continue; }
+    if (bearing && !fin.includes(runToken)) return no('content_unmatched');
+    const e = reply.expect[i], q = norm(e.quote), marker = `[ref=${e.ref}]`;
+    if (!finLines.some((l) => l.includes(marker) && norm(l).includes(q))) return no('content_unmatched');
+  }
+  return { ok: true };
+}

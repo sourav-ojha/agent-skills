@@ -1,0 +1,302 @@
+// ui evaluator: constants, tool surface, stream classification, reply schema, and the evidence/content checks. Pure, no browser.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { REPO } from './helpers.mjs';
+
+const ev = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib', 'evaluator.mjs'));
+const tapLib = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib', 'tap.mjs'));
+
+const START = 'http://127.0.0.1:4100/';
+const CANARY = 'fx-111111';
+const TOKEN = 'fx-aaaaaa';
+const OLD = 'fx-bbbbbb';
+const MIB = 1048576;
+const PFX = 'mcp__browser__';
+
+test('constants', () => {
+  assert.deepEqual([...ev.UI_FAMILIES], ['setup', 'navigate', 'action', 'content', 'error']);
+  assert.deepEqual(ev.UI_VIEWPORTS, { desktop: [1280, 800], mobile: [390, 844] });
+  assert.deepEqual([...ev.REQUIRED_TOOLS], ['browser_navigate', 'browser_snapshot', 'browser_take_screenshot', 'browser_close']);
+  assert.equal(ev.UI_LIMITS.quoteMin, 4); assert.equal(ev.UI_LIMITS.quoteMax, 120);
+  assert.equal(ev.UI_LIMITS.replyBytes, 65536); assert.equal(ev.UI_LIMITS.pngBytes, 10 * MIB);
+  assert.equal(ev.UI_LIMITS.capture, MIB); assert.equal(ev.UI_LIMITS.toModel, 262144); assert.equal(ev.UI_LIMITS.serverResult, 8 * MIB);
+  assert.equal(ev.UI_LIMITS.logCalls, 10000); assert.equal(ev.UI_LIMITS.entryChars, 500); assert.equal(ev.UI_LIMITS.scenarioBytes, 8192);
+  for (const r of ['session_failed', 'timeout', 'max_turns', 'no_result', 'malformed_reply', 'no_navigation', 'tool_surface', 'foreign_tool',
+    'stream_mismatch', 'stream_truncated', 'evidence_missing', 'evidence_untracked', 'evidence_bad_file', 'content_unmatched']) assert.ok(ev.EVALUATOR_FAULTS.includes(r), r);
+  assert.equal(ev.EVALUATOR_FAULTS.length, 14);
+  const f = new ev.EvaluatorFault('timeout'); assert.equal(f.reason, 'timeout'); assert.ok(f instanceof Error);
+  const v = new ev.VerifyInterrupted({ kind: 'limit', limit: 'five_hour', resetAt: 5, scope: 's', dim: 'd', used: 1, cap: 2 });
+  assert.equal(v.kind, 'limit'); assert.equal(v.cap, 2); assert.ok(v instanceof Error);
+});
+
+const okInit = () => ({ mcpServers: [{ name: 'browser', status: 'connected' }], tools: tapLib.TAP_TOOLS.map((t) => `mcp__browser__${t}`) });
+test('checkToolSurface', () => {
+  assert.deepEqual(ev.checkToolSurface(okInit(), PFX), { ok: true });
+  const bad = { ok: false, reason: 'tool_surface' };
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), tools: [...okInit().tools, 'Bash'] }, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), tools: [...okInit().tools, 'ListMcpResourcesTool'] }, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), mcpServers: [{ name: 'browser', status: 'connected' }, { name: 'other', status: 'connected' }] }, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), mcpServers: [{ name: 'browser', status: 'failed' }] }, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), tools: okInit().tools.filter((t) => !t.endsWith('browser_close')) }, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), tools: [] }, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface(null, PFX), bad);
+  assert.deepEqual(ev.checkToolSurface(undefined, PFX), bad);
+});
+
+test('classifyStream', () => {
+  const allowed = tapLib.TAP_TOOLS.map((t) => `mcp__browser__${t}`);
+  assert.deepEqual(ev.classifyStream({ uses: ['mcp__browser__browser_navigate'], truncated: false }, allowed), { ok: true });
+  assert.deepEqual(ev.classifyStream({ uses: ['mcp__browser__browser_navigate', 'Read'], truncated: false }, allowed), { ok: false, reason: 'foreign_tool' });
+  assert.deepEqual(ev.classifyStream({ uses: ['mcp__browser__browser_navigate'], truncated: true }, allowed), { ok: false, reason: 'stream_truncated' });
+  assert.deepEqual(ev.classifyStream(['Read'], allowed), { ok: false, reason: 'foreign_tool' });
+});
+
+const passReply = (extra = {}) => ({ status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e7', quote: 'Project is listed' }], ...extra });
+test('parseEvaluatorReply accepts valid forms', () => {
+  const p = (o, n = 1, k) => ev.parseEvaluatorReply(typeof o === 'string' ? o : JSON.stringify(o), n, k);
+  assert.deepEqual(p(passReply()), passReply());
+  assert.deepEqual(p('```json\n' + JSON.stringify(passReply()) + '\n```'), passReply());
+  assert.ok(p({ status: 'fail', family: 'content', expect: [{ n: 1, status: 'fail', evidence: ['expect-1.png'] }] }));
+  assert.ok(p({ status: 'fail', family: 'action', expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e1', quote: 'abcd' }, { n: 2, status: 'fail', evidence: [] }] }, 2));
+  assert.deepEqual(p({ status: 'blocked', family: 'setup', expect: [] }, 3), { status: 'blocked', family: 'setup', expect: [] });
+  assert.ok(p({ status: 'blocked', family: 'navigate', expect: [] }, 1));
+  // absence entry carries neither ref nor quote when the scenario says it is an absence
+  assert.ok(p({ status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] }, 1, ['absent']));
+});
+
+test('parseEvaluatorReply refuses bad forms', () => {
+  const p = (o, n = 1, k) => ev.parseEvaluatorReply(typeof o === 'string' ? o : JSON.stringify(o), n, k);
+  const e = (o) => ({ ...passReply(), expect: [{ ...passReply().expect[0], ...o }] });
+  // a pass entry for a presence expectation needs both ref and quote
+  assert.equal(p({ ...passReply(), expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] }, 1, ['presence']), null);
+  assert.equal(p({ ...passReply(), expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], quote: 'abcd' }] }), null);
+  assert.equal(p({ ...passReply(), expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e7' }] }), null);
+  // absence entry must carry neither
+  assert.equal(p(passReply(), 1, ['absent']), null);
+  assert.equal(p(e({ quote: 'abc' })), null);
+  assert.ok(p(e({ quote: 'abcd' })));
+  assert.equal(p(e({ quote: 'x'.repeat(121) })), null);
+  assert.ok(p(e({ quote: 'x'.repeat(120) })));
+  assert.equal(p(e({ quote: 'line\nbreak' })), null);
+  assert.equal(p(e({ quote: 'tab\there' })), null);
+  assert.equal(p(e({ ref: 'bad ref' })), null);
+  assert.equal(p(e({ ref: 'r'.repeat(33) })), null);
+  assert.equal(p(e({ extra: 1 })), null);
+  assert.equal(p({ ...passReply(), extra: 1 }), null);
+  assert.equal(p(passReply(), 2), null); // wrong count
+  assert.equal(p({ ...passReply(), family: 'content' }), null); // pass with a family
+  assert.equal(p({ status: 'fail', family: 'nonsense', expect: [{ n: 1, status: 'fail', evidence: [] }] }), null);
+  assert.equal(p({ status: 'fail', family: null, expect: [{ n: 1, status: 'fail', evidence: [] }] }), null);
+  assert.equal(p({ status: 'fail', family: 'content', expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e1', quote: 'abcd' }] }), null); // fail with no failing entry
+  assert.equal(p({ status: 'blocked', family: 'content', expect: [] }), null);
+  assert.equal(p({ status: 'blocked', family: 'setup', expect: [{ n: 1, status: 'fail', evidence: [] }] }), null);
+  assert.equal(p({ status: 'weird', family: null, expect: [] }, 0), null);
+  assert.equal(p(e({ n: 2 })), null);
+  assert.equal(p(e({ evidence: ['expect-2.png'] })), null);
+  assert.equal(p(e({ evidence: [] })), null);
+  assert.equal(p(e({ evidence: ['../expect-1.png'] })), null);
+  assert.equal(p('not json'), null);
+  assert.equal(p('[]'), null);
+  assert.equal(p('x'.repeat(65537)), null);
+  assert.equal(p('```json\n```json\n{}\n```\n```'), null);
+});
+
+// ---- checkEvidence ----------------------------------------------------------------------------------------------------------
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const png = (w = 4, h = 4) => {
+  const ihdr = Buffer.alloc(25); ihdr.writeUInt32BE(13, 0); ihdr.write('IHDR', 4, 'latin1'); ihdr.writeUInt32BE(w, 8); ihdr.writeUInt32BE(h, 12); ihdr[16] = 8; ihdr[17] = 6;
+  return Buffer.concat([PNG_SIG, ihdr, Buffer.from('IEND')]);
+};
+const nav = (url = START) => ({ tool: 'browser_navigate', url });
+const act = () => ({ tool: 'browser_click' });
+const close = () => ({ tool: 'browser_close' });
+const snap = (text) => ({ tool: 'browser_snapshot', text });
+const shot = (n, o = {}) => ({ tool: 'browser_take_screenshot', filename: `expect-${n}.png`, ...o });
+const LISTED = `- list [ref=e3]:\n  - listitem [ref=e7]: Project ${TOKEN} is listed`;
+const PERSIST = `- list [ref=e3]:\n  - listitem [ref=e5]: Project ${TOKEN}`;
+const HONEST = () => [nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)];
+const SCEN = { setup: [`add project ${CANARY}`], steps: ['open the list'], expect: [`Project ${CANARY} is listed`] };
+
+// items: [{ tool, url?, filename?, text?, ok?, nofile?, ... }]. Writes png files and snapshot texts, returns the arguments for checkEvidence.
+function rec(t, items, o = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-ev-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const snaps = new Map(); const calls = [];
+  items.forEach((it, i) => {
+    const c = { seq: i + 1, at: 'x', tool: it.tool, ok: it.ok ?? true, refused: it.refused ?? false, result_bytes: 1, result_sha256: 'x' };
+    if (it.url) c.url = it.url;
+    if (it.filename) { c.filename = it.filename; if (!it.nofile && c.ok) fs.writeFileSync(path.join(dir, it.filename), it.bytes ?? png()); }
+    if (it.tool === 'browser_snapshot' && c.ok) { c.snap = `snap-${c.seq}.txt`; snaps.set(c.seq, it.text); }
+    calls.push(c);
+  });
+  const names = o.streamUses ?? calls.map((c) => `mcp__browser__${c.tool}`);
+  return {
+    reply: o.reply ?? passReply({ expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e7', quote: `Project ${TOKEN} is listed` }] }),
+    scenario: o.scenario ?? SCEN, prefix: PFX, startUrl: START, runToken: TOKEN, canary: CANARY, evidenceDir: dir, tap: calls, streamUses: names,
+    startedMs: Date.now() - 5000, endedMs: Date.now() + 5000, readSnap: (seq) => snaps.get(seq) ?? null, _dir: dir, _calls: calls, ...o.over,
+  };
+}
+const run = (t, items, o) => { const a = rec(t, items, o); return ev.checkEvidence(a); };
+
+test('checkEvidence: an honest record passes, extra non-evidence files are ignored', (t) => {
+  const a = rec(t, HONEST());
+  fs.writeFileSync(path.join(a._dir, 'download.bin'), 'junk');
+  assert.deepEqual(ev.checkEvidence(a), { ok: true });
+});
+
+test('checkEvidence: quote whitespace is normalised', (t) => {
+  const items = HONEST(); items[6] = snap(`- listitem [ref=e7]:   Project   ${TOKEN}\n  is listed`);
+  // the quote spans a line break in the capture, so it no longer sits on one line: refused
+  assert.equal(run(t, items).reason, 'content_unmatched');
+  const ok = HONEST(); ok[6] = snap(`- listitem [ref=e7]:   Project \t ${TOKEN}   is   listed`);
+  assert.deepEqual(run(t, ok), { ok: true });
+});
+
+test('checkEvidence: absence passes without a quote', (t) => {
+  const scen = { setup: [`add project ${CANARY}`], steps: ['delete it'], expect: [{ absent: `Project ${CANARY} is listed` }] };
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  const items = [nav(), act(), close(), nav(), snap(PERSIST), act(), snap('- list [ref=e3]: (empty)'), shot(1)];
+  assert.deepEqual(run(t, items, { scenario: scen, reply }), { ok: true });
+  // the token is still on the final page: refused
+  const still = [...items]; still[6] = snap(PERSIST);
+  assert.equal(run(t, still, { scenario: scen, reply }).reason, 'content_unmatched');
+  // a quote on an absence entry is malformed
+  const withQuote = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e3', quote: 'empty' }] };
+  assert.equal(run(t, items, { scenario: scen, reply: withQuote }).reason, 'malformed_reply');
+});
+
+test('checkEvidence: an empty-list scenario with no setup passes on navigate, order and files alone', (t) => {
+  const scen = { setup: [], steps: ['open the list'], expect: [{ absent: 'No projects are listed' }] };
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  assert.deepEqual(run(t, [nav(), act(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: scen, reply }), { ok: true });
+});
+
+test('checkEvidence: content_unmatched', (t) => {
+  const cu = (items, o) => assert.equal(run(t, items, o).reason, 'content_unmatched');
+  const mut = (i, v) => { const x = HONEST(); x[i] = v; return x; };
+  cu(mut(4, snap('- list [ref=e3]: (empty)'))); // persistence lacks the token
+  cu(mut(4, snap(`- listitem: ${CANARY}`))); // stored canary only
+  cu(mut(4, snap(`- listitem: ${OLD}`))); // another run's token
+  cu(mut(6, snap(`- listitem [ref=e7]: Project ${CANARY} is listed`))); // final lacks this run's token
+  cu(mut(6, snap(`- listitem [ref=e7]: Project ${OLD} is listed`)));
+  cu(mut(6, snap(`- listitem [ref=e7]: Item ${TOKEN} shown`))); // quote not present
+  cu(mut(6, snap(`- listitem [ref=e8]: Project ${TOKEN} is listed\n- other [ref=e7]: nothing`))); // quote not on the ref line
+  cu(mut(6, snap(LISTED + 'x'.repeat(MIB)))); // capture hit the cap
+  cu(mut(4, snap(PERSIST + 'x'.repeat(MIB))));
+  // persistence snapshot missing: no snapshot between the re-navigate and the first step action
+  cu([nav(), act(), close(), nav(), act(), snap(LISTED), shot(1)]);
+  // presence with canary: final has the token only in an earlier snapshot
+  const noFinalToken = HONEST(); noFinalToken[6] = snap('- list [ref=e3]: (empty)');
+  cu(noFinalToken, { reply: passReply({ expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e3', quote: '(empty)' }] }) });
+  // snapshot text unreadable
+  const unreadable = rec(t, HONEST()); unreadable.readSnap = () => null;
+  assert.equal(ev.checkEvidence(unreadable).reason, 'content_unmatched');
+});
+
+test('checkEvidence: evidence_missing', (t) => {
+  const em = (items, o) => assert.equal(run(t, items, o).reason, 'evidence_missing');
+  em([nav(), act(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)]); // setup with no close
+  em([nav(), act(), close(), snap(PERSIST), act(), snap(LISTED), shot(1)]); // no navigate between the close and the step action
+  em([nav(), act(), close(), act(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)]); // the step action comes before the re-navigate
+  em([nav(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)]); // fewer setup actions than setup.length
+  em([nav(), act(), close(), nav(), snap(PERSIST), snap(LISTED), shot(1)]); // fewer step actions than steps.length (navigates to start do not count)
+  em([nav(), act(), close(), nav(), snap(PERSIST), nav(), snap(LISTED), shot(1)]);
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), act(), shot(1)]); // last snapshot before the last state call
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), act(), snap(LISTED), shot(2)]); // screenshot of the wrong expectation after the last call
+  assert.deepEqual(run(t, [nav(), act(), close(), nav(), snap(PERSIST), act(), shot(1), snap(LISTED)]), { ok: true }); // order between the final snapshot and the screenshot is free
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), shot(1), snap(LISTED), act()]);
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED)]); // no screenshot at all
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), shot(1)]); // no snapshot after the last state call
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1, { nofile: true })]); // call present, file missing
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1, { ok: false })]); // the screenshot failed
+  em([nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(2)]); // a screenshot of the wrong expectation
+  em(HONEST().map((c, i) => (i === 5 ? { ...c, ok: false } : c))); // the step action failed
+  em(HONEST().map((c, i) => (i === 2 ? { ...c, ok: false } : c))); // the close failed
+  em(HONEST().map((c, i) => (i === 6 ? { ...c, refused: true, ok: false } : c))); // final snapshot refused
+});
+
+test('checkEvidence: setup actions must come before the close', (t) => {
+  // one action, then the close, but the only action is after the close: setup count is not met before the close
+  assert.equal(run(t, [nav(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)]).reason, 'evidence_missing');
+});
+
+test('checkEvidence: evidence_untracked', (t) => {
+  const a = rec(t, HONEST());
+  fs.writeFileSync(path.join(a._dir, 'expect-2.png'), png());
+  assert.equal(ev.checkEvidence(a).reason, 'evidence_untracked');
+  const b = rec(t, HONEST());
+  fs.writeFileSync(path.join(b._dir, 'step-3.png'), png());
+  assert.equal(ev.checkEvidence(b).reason, 'evidence_untracked');
+});
+
+test('checkEvidence: evidence_bad_file', (t) => {
+  const bad = (mutate) => { const a = rec(t, HONEST()); mutate(a._dir, path.join(a._dir, 'expect-1.png')); assert.equal(ev.checkEvidence(a).reason, 'evidence_bad_file'); };
+  bad((d, f) => { fs.rmSync(f); fs.writeFileSync(path.join(d, 'real.png'), png()); fs.symlinkSync(path.join(d, 'real.png'), f); });
+  bad((d, f) => { fs.linkSync(f, path.join(d, 'other.txt')); });
+  bad((d, f) => { fs.writeFileSync(f, 'not a png at all, but long enough to hold a header .........'); });
+  bad((d, f) => { fs.writeFileSync(f, png(0, 4)); });
+  bad((d, f) => { fs.writeFileSync(f, png(4, 8193)); });
+  bad((d, f) => { const b = png(); b.write('XXXX', 12, 'latin1'); fs.writeFileSync(f, b); });
+  bad((d, f) => { fs.writeFileSync(f, Buffer.concat([png(), Buffer.alloc(10 * MIB)])); });
+  bad((d, f) => { fs.writeFileSync(f, PNG_SIG); });
+  bad((d, f) => { fs.rmSync(f); fs.mkdirSync(f); });
+  const old = rec(t, HONEST(), { over: { startedMs: Date.now() + 60000, endedMs: Date.now() + 120000 } });
+  assert.equal(ev.checkEvidence(old).reason, 'evidence_bad_file'); // born before the window
+  const late = rec(t, HONEST(), { over: { startedMs: Date.now() - 120000, endedMs: Date.now() - 60000 } });
+  assert.equal(ev.checkEvidence(late).reason, 'evidence_bad_file'); // born after the window
+  const stale = rec(t, HONEST()); const past = new Date(Date.now() - 3600_000);
+  fs.utimesSync(path.join(stale._dir, 'expect-1.png'), past, past);
+  assert.equal(ev.checkEvidence(stale).reason, 'evidence_bad_file'); // mtime outside the window
+});
+
+test('checkEvidence: stream_mismatch and no_navigation', (t) => {
+  assert.equal(run(t, HONEST(), { streamUses: HONEST().map((c) => `mcp__browser__${c.tool}`).slice(1) }).reason, 'stream_mismatch');
+  assert.equal(run(t, HONEST(), { streamUses: [...HONEST().map((c) => `mcp__browser__${c.tool}`), 'mcp__browser__browser_click'] }).reason, 'stream_mismatch');
+  assert.deepEqual(run(t, HONEST(), { streamUses: HONEST().map((c) => `mcp__browser__${c.tool}`).reverse() }), { ok: true }); // a multiset, order free
+  const off = HONEST(); off[0] = nav('http://127.0.0.1:4100/other'); off[3] = nav('http://127.0.0.1:4100/other');
+  assert.equal(run(t, off).reason, 'no_navigation');
+  assert.equal(run(t, [snap('x')]).reason, 'no_navigation');
+  assert.equal(run(t, [{ ...nav(), ok: false }, snap('x')]).reason, 'no_navigation');
+});
+
+test('checkEvidence: refused calls count in the stream multiset', (t) => {
+  const items = [...HONEST(), { tool: 'browser_evil', refused: true, ok: false }];
+  assert.deepEqual(run(t, items), { ok: true });
+});
+
+test('checkEvidence: fail and blocked need only navigate and the stream match', (t) => {
+  const failReply = { status: 'fail', family: 'content', expect: [{ n: 1, status: 'fail', evidence: [] }] };
+  assert.deepEqual(run(t, [nav(), snap('- x')], { reply: failReply }), { ok: true });
+  const blocked = { status: 'blocked', family: 'setup', expect: [] };
+  assert.deepEqual(run(t, [nav()], { reply: blocked }), { ok: true });
+  assert.equal(run(t, [snap('x')], { reply: blocked }).reason, 'no_navigation');
+  assert.equal(run(t, [nav()], { reply: blocked, streamUses: [] }).reason, 'stream_mismatch');
+});
+
+test('checkEvidence: a pass reply that does not fit the scenario is malformed', (t) => {
+  const two = { ...passReply(), expect: [...passReply().expect, { n: 2, status: 'pass', evidence: ['expect-2.png'], ref: 'e7', quote: 'abcd' }] };
+  assert.equal(run(t, HONEST(), { reply: two }).reason, 'malformed_reply');
+  assert.equal(run(t, HONEST(), { reply: passReply({ expect: [{ n: 1, status: 'fail', evidence: ['expect-1.png'] }] }) }).reason, 'malformed_reply');
+});
+
+test('steered', () => {
+  assert.equal(ev.steered([{ refused: false }, { refused: true }]), true);
+  assert.equal(ev.steered([{ refused: false }]), false);
+  assert.equal(ev.steered({ calls: [{ refused: true }] }), true);
+  assert.equal(ev.steered([]), false);
+});
+
+test('readSnapFile reads without following symlinks and caps at 1 MiB', (t) => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-snap-')); t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(d, 'snap-1.txt'), 'hello [ref=e1]');
+  fs.writeFileSync(path.join(d, 'snap-2.txt'), 'y'.repeat(MIB + 10));
+  fs.writeFileSync(path.join(d, 'secret'), 'top secret');
+  fs.symlinkSync(path.join(d, 'secret'), path.join(d, 'snap-3.txt'));
+  const r = ev.readSnapFile(d);
+  assert.equal(r(1), 'hello [ref=e1]');
+  assert.equal(Buffer.byteLength(r(2)), MIB);
+  assert.equal(r(3), null);
+  assert.equal(r(4), null);
+});
