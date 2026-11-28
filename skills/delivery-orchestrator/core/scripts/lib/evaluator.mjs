@@ -3,7 +3,9 @@
 // never on what the model says it did. No browser, no model calls, no network. Zero dependencies.
 import fs from 'node:fs';
 import path from 'node:path';
-import { STATE_TOOLS, TAP_TOOLS, EVIDENCE_NAME, CALL_REFUSALS, WHY_SERVER_REQUEST, PROTOCOL_WHY } from './tap.mjs';
+import crypto from 'node:crypto';
+import { STATE_TOOLS, TAP_TOOLS, EVIDENCE_NAME, CALL_REFUSALS, WHY_SERVER_REQUEST, PROTOCOL_WHY, PGID_FILE, readTapLog } from './tap.mjs';
+import { renderPrompt, TAP_ENTRY } from './sessions.mjs';
 
 const MIB = 1048576;
 
@@ -305,4 +307,189 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
     if (!quoteOnRefLine(finLines, e.ref, e.quote)) return no('content_unmatched');
   }
   return { ok: true };
+}
+
+// ---- one evaluator run (Task 9) ---------------------------------------------------------------------------------------------------
+// U29: a session needs at least this many seconds of the verification budget left to start.
+export const EVALUATOR_MIN_START_S = 60;
+const TEARDOWN_GRACE_MS = 10000; // U41 step 2
+const SURVIVOR_WAIT_MS = 3000;
+const PGID_POLL_MS = 50;
+// Usage-limit kinds from limits.mjs: a Phase 2 interruption (U30), never a fault.
+const LIMIT_KINDS = Object.freeze(['session', 'weekly', 'model', 'rate']);
+// runSession failure kinds that keep their own fault name (U21); any other failure is session_failed.
+const SESSION_FAULTS = Object.freeze({ timeout: 'timeout', max_turns: 'max_turns', no_result: 'no_result', tool_surface: 'tool_surface' });
+export const TAP_CAPS = Object.freeze({ clientMsg: UI_LIMITS.clientMsg, serverResult: UI_LIMITS.serverResult, toModel: UI_LIMITS.toModel, capture: UI_LIMITS.capture, calls: UI_LIMITS.logCalls });
+
+export const newRunToken = () => `fx-${crypto.randomBytes(3).toString('hex')}`;
+
+// U56: the prompt carries the run token wherever the stored canary appears in setup, steps and expect. The scenario's id, covers and
+// start never reach the prompt (start becomes the Start URL). The scenario data is one JSON line.
+export function renderEvaluatorPrompt({ origin, startUrl, viewport = 'desktop', scenario, canary, runToken }) {
+  const swap = (t) => (typeof t === 'string' && typeof canary === 'string' && canary ? t.split(canary).join(runToken) : t);
+  const setup = Array.isArray(scenario?.setup) ? scenario.setup : [];
+  const data = {
+    ...(setup.length ? { setup: setup.map(swap) } : {}),
+    steps: (scenario?.steps ?? []).map(swap),
+    expect: (scenario?.expect ?? []).map((e) => (typeof e === 'string' ? swap(e) : { absent: swap(e?.absent) })),
+  };
+  return renderPrompt('evaluator', {
+    ORIGIN: origin, START_URL: startUrl, VIEWPORT: viewport, EXPECT_COUNT: String(data.expect.length), SCENARIO: JSON.stringify(data),
+    FAMILIES: UI_FAMILIES.join(', '), HAS_SETUP: setup.length ? 'yes' : 'no',
+  });
+}
+
+// The usage record of one evaluator session (the same shape as the builder's and author's).
+export function usageEntry(role, r) {
+  const cost = r?.costUsd;
+  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null };
+}
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+// A new empty private directory, never through a planted link (mkdir fails on an existing name).
+const freshDir = (d) => {
+  fs.mkdirSync(d, { mode: 0o700 });
+  const st = fs.lstatSync(d);
+  if (st.isSymbolicLink() || !st.isDirectory() || fs.readdirSync(d).length !== 0) throw new Error('could not make a fresh evaluator directory');
+  return d;
+};
+// `root` and each part below it exist as plain directories (made 0700 when missing); returns the leaf. Refuses symlinks.
+function plainDirs(root, ...parts) {
+  let cur = root;
+  for (const p of ['', ...parts]) {
+    cur = p ? path.join(cur, p) : cur;
+    try { fs.mkdirSync(cur, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('refusing: an evaluator directory is a symlink or not a directory');
+  }
+  return cur;
+}
+const writePrivate = (file, text) => fs.writeFileSync(file, text, { mode: 0o600, flag: 'wx' });
+const fault = (reason, session) => { const e = new EvaluatorFault(reason); if (session) e.session = session; return e; };
+
+// U18: the run's evidence dir, tap dir, reply and run token move to `evidenceRoot` (FACTORY_HOME/evidence/...), which is replaced.
+function archive({ evidenceRoot, evidence, tapDir, reply, meta }) {
+  const st = (() => { try { return fs.lstatSync(evidenceRoot); } catch { return null; } })();
+  if (st) fs.rmSync(evidenceRoot, { recursive: true, force: true }); // rm unlinks a planted link, it never follows it
+  fs.mkdirSync(path.dirname(evidenceRoot), { recursive: true, mode: 0o700 });
+  freshDir(evidenceRoot);
+  const move = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code === 'ENOENT') return; fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true }); fs.rmSync(from, { recursive: true, force: true }); } };
+  move(evidence, path.join(evidenceRoot, 'evidence'));
+  move(tapDir, path.join(evidenceRoot, 'tap'));
+  writePrivate(path.join(evidenceRoot, 'reply.txt'), typeof reply === 'string' ? reply : '');
+  writePrivate(path.join(evidenceRoot, 'run.json'), `${JSON.stringify(meta, null, 2)}\n`);
+}
+
+// runUiScenario(sc, ctx) -> { status: 'pass'|'fail'|'blocked', family?, steered?, session }. Throws EvaluatorFault (U21) or
+// VerifyInterrupted (U30); an Error with `escaped: true` when a browser process survived teardown (U41: brun is then kept).
+// ctx: { fh, canary, origin, startUrl, port, viewport, evidenceRoot, settingsFile, timeoutS, maxTurns, model, prefix, seams }
+//   (timeoutS is already clipped to the verification's time left, U29).
+// seams: { makeRunTemp, removeRunTemp, keepRunTemp, runSession, beforeSession, onSession, shouldAbort, serverArgv, profileText,
+//   recordGroup, recordMarker, killGroup, survivorPids, newRunToken, teardownGraceMs }.
+// Order of judgement: interruption (usage limit, stop), tool surface, STEERED (U45: before the reply is even parsed, so a steered run
+// with a malformed reply is still `fail`), other session failures, stream checks, the reply, then the evidence.
+export async function runUiScenario(sc, ctx) {
+  const s = ctx.seams;
+  const prefix = ctx.prefix ?? '';
+  const stop = s.beforeSession ? s.beforeSession() : null;
+  if (stop) throw new VerifyInterrupted(stop);
+
+  const brun = s.makeRunTemp();
+  s.recordMarker(brun); // U55: before anything can start with it as TMPDIR
+  const evidence = freshDir(path.join(brun, 'evidence'));
+  freshDir(path.join(brun, 'home'));
+  const runDir = freshDir(path.join(plainDirs(ctx.fh, 'run', 'evaluator'), crypto.randomBytes(12).toString('hex')));
+  const cwd = freshDir(path.join(runDir, 'cwd'));
+  const tapDir = freshDir(path.join(runDir, 'tap'));
+  let runToken;
+  do { runToken = (s.newRunToken ?? newRunToken)(); } while (runToken === ctx.canary);
+  const prompt = renderEvaluatorPrompt({ origin: ctx.origin, startUrl: ctx.startUrl, viewport: ctx.viewport, scenario: sc, canary: ctx.canary, runToken });
+  const profileText = s.profileText({ brun, port: ctx.port });
+  const server = s.serverArgv({ brun, origin: ctx.origin, viewport: ctx.viewport ?? 'desktop', profileText });
+  const tapConfig = path.join(runDir, 'tap.json');
+  writePrivate(tapConfig, JSON.stringify({ v: 1, server, origin: ctx.origin, probe: false, logDir: tapDir, caps: { ...TAP_CAPS } }));
+  const mcpConfig = path.join(runDir, 'mcp.json');
+  writePrivate(mcpConfig, JSON.stringify({ mcpServers: { browser: { command: process.execPath, args: [TAP_ENTRY, tapConfig] } } }));
+
+  // U41 step 1: the server's group goes into the lock as soon as the tap names it.
+  let pgid = null; let groupError = null;
+  const readPgid = () => {
+    if (pgid) return;
+    let j; try { j = JSON.parse(fs.readFileSync(path.join(tapDir, PGID_FILE), 'utf8')); } catch { return; }
+    if (!Number.isInteger(j?.pgid) || j.pgid <= 1) return;
+    pgid = j.pgid;
+    try { s.recordGroup(pgid); } catch (e) { groupError = e; }
+  };
+  const watch = setInterval(readPgid, PGID_POLL_MS);
+  const startedMs = Date.now();
+  let r = null; let endedMs = startedMs; let escaped = false;
+  try {
+    r = await s.runSession({
+      role: 'evaluator', cwd, prompt, settingsFile: ctx.settingsFile, mcpConfig, stdinPrompt: true, maxTurns: ctx.maxTurns, timeoutS: ctx.timeoutS,
+      ...(ctx.model ? { model: ctx.model } : {}), ...(s.shouldAbort ? { shouldAbort: s.shouldAbort, ...(s.abortPollMs ? { abortPollMs: s.abortPollMs } : {}) } : {}),
+      onInit: (i) => checkToolSurface(i, prefix).ok,
+    });
+  } finally {
+    clearInterval(watch);
+    readPgid();
+    endedMs = Date.now();
+    // U41 steps 2-4: TERM the server group, wait, KILL it, then KILL every killable process carrying brun in TMPDIR/HOME.
+    const kill = s.killGroup;
+    if (pgid) {
+      kill(pgid, 'SIGTERM');
+      const until = Date.now() + (s.teardownGraceMs ?? TEARDOWN_GRACE_MS);
+      while (Date.now() < until && kill(pgid, 0)) await sleepMs(100);
+      kill(pgid, 'SIGKILL');
+    }
+    const until = Date.now() + SURVIVOR_WAIT_MS;
+    for (;;) {
+      const sv = s.survivorPids([brun], { sandbox: [brun] });
+      for (const pid of sv.killable) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+      if (sv.ok && sv.pids.size === 0) break;
+      if (Date.now() >= until) { escaped = true; break; }
+      await sleepMs(200);
+    }
+  }
+  const session = usageEntry('evaluator', r);
+  try { s.onSession?.(session); } catch { /* recording is the caller's; it must not skip the judgement */ }
+  if (escaped) {
+    try { s.keepRunTemp?.(brun); } catch { /* nothing registered */ }
+    const e = new Error('a browser process from the evaluator session is still running after teardown'); e.escaped = true; e.session = session;
+    throw e;
+  }
+
+  let outcome = null; let err = null;
+  try {
+    if (groupError) throw groupError;
+    const f = r?.failure ?? null;
+    if (f && LIMIT_KINDS.includes(f.kind)) throw new VerifyInterrupted({ kind: 'limit', limit: f.kind, resetAt: f.resetAt ?? null });
+    if (f?.kind === 'stopped') throw new VerifyInterrupted({ kind: 'stop' });
+    if (f?.kind === 'tool_surface') throw fault('tool_surface', session);
+    const log = readTapLog(tapDir);
+    const calls = log.ok ? log.calls : [];
+    if (steered(calls)) outcome = { status: 'fail', steered: true };
+    else {
+      if (f || !r?.ok) throw fault(SESSION_FAULTS[f?.kind] ?? 'session_failed', session);
+      if (!r.init || !checkToolSurface(r.init, prefix).ok) throw fault('tool_surface', session);
+      if (r.truncated) throw fault('stream_truncated', session);
+      const cs = classifyStream(r.tools, allowedToolNames(prefix));
+      if (!cs.ok) throw fault(cs.reason, session);
+      if (!log.ok) throw fault('no_navigation', session);
+      const kinds = sc.expect.map((e) => (typeof e === 'string' ? 'presence' : 'absent'));
+      const reply = parseEvaluatorReply(r.result, sc.expect.length, kinds);
+      if (!reply) throw fault('malformed_reply', session);
+      const ev = checkEvidence({ prefix, reply, scenario: sc, startUrl: ctx.startUrl, runToken, canary: ctx.canary, evidenceDir: evidence, tap: calls, streamUses: r.tools?.uses, startedMs, endedMs, readSnap: readSnapFile(tapDir) });
+      if (!ev.ok) throw fault(ev.reason, session);
+      outcome = reply.status === 'pass' ? { status: 'pass' } : { status: reply.status, family: reply.family };
+    }
+  } catch (e) { err = e; }
+
+  // U18: keep the records under FACTORY_HOME/evidence, then drop the run dirs. The run token is stored only there.
+  try {
+    archive({ evidenceRoot: ctx.evidenceRoot, evidence, tapDir, reply: r?.result ?? '', meta: { run_token: runToken, started: new Date(startedMs).toISOString(), ended: new Date(endedMs).toISOString(), outcome: outcome ? { ...outcome } : { error: err instanceof EvaluatorFault ? err.reason : err?.name ?? 'error' } } });
+  } catch (e) { err ??= e; }
+  try { fs.rmSync(runDir, { recursive: true, force: true }); } catch { /* removed with FACTORY_HOME/run later */ }
+  try { s.removeRunTemp(brun); } catch { /* removed on process exit */ }
+  if (err) throw err;
+  return { ...outcome, session };
 }

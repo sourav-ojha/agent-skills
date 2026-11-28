@@ -3,6 +3,10 @@
 // Options: --sampling --instructions --big N --grandchild --stderr --record FILE --output-dir DIR --pidfile FILE
 //   --pad quote|ctrl|backslash   pad --big snapshots with a JSON-escape-heavy character instead of ' x'
 //   --roots    ask roots/list right after initialize when (and only when) the client advertised roots, as Playwright MCP does
+//   --submit   browser_type also POSTs the typed text to <page origin>/rows and browser_click POSTs the element name to /click, then
+//   reloads the page (a form submit standing in for the page's own script)
+//   --grandchild-clean   start a detached grandchild with an EMPTY environment and cwd /, whose argv still names --output-dir
+//   (Chromium's argv names its profile dir): the sweep cannot kill it, the survivor scan must report it
 //   --notify   send notifications/message and notifications/tools/list_changed right after initialize
 //   --chromium blocked | leak:<name>[,<name>]   pretend to run the fixture page's probe script (fetch_port, img_port, fetch_public, file_fetch,
 //   file_nav): every probe reports blocked, except the leaked ones, which report reached (fetch_port/img_port also really connect).
@@ -34,6 +38,11 @@ const note = (s) => { if (has('--stderr')) process.stderr.write(`${STDERR_CANARY
 
 if (has('--grandchild')) {
   const gc = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 60000)'], { detached: true, stdio: 'ignore', env: process.env });
+  gc.unref();
+  if (val('--pidfile')) fs.writeFileSync(val('--pidfile'), String(gc.pid));
+}
+if (has('--grandchild-clean')) {
+  const gc = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 60000)', '--', outDir], { detached: true, stdio: 'ignore', env: {}, cwd: '/' });
   gc.unref();
   if (val('--pidfile')) fs.writeFileSync(val('--pidfile'), String(gc.pid));
 }
@@ -99,12 +108,22 @@ async function callTool(name, args) {
       return text(`### Page state\n- Page URL: ${url}`);
     }
     case 'browser_snapshot': return text(snapshot());
-    case 'browser_type': typed.push(String(args.text ?? '')); return text('typed');
+    case 'browser_type': {
+      typed.push(String(args.text ?? ''));
+      if (has('--submit')) { try { await (await fetch(new URL('/rows', url), { method: 'POST', body: String(args.text ?? '') })).text(); } catch { /* the page is gone */ } }
+      return text('typed');
+    }
     case 'browser_take_screenshot': {
       const f = path.join(outDir, String(args.filename ?? 'page.png'));
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, png2x2());
       return text(`### Result\n- [Screenshot](${path.basename(f)})`);
+    }
+    case 'browser_click': {
+      if (has('--submit') && url.startsWith('http')) {
+        try { await (await fetch(new URL('/click', url), { method: 'POST', body: String(args.element ?? '') })).text(); html = await (await fetch(url)).text(); } catch { /* the page is gone */ }
+      }
+      return text(`ok ${name}`);
     }
     case 'browser_close': probes = null; html = ''; typed = []; url = 'about:blank'; return text('closed');
     default: return text(`ok ${name}`);

@@ -153,7 +153,15 @@ async function evaluator() {
   const argv = process.argv.slice(2);
   const prompt = await readStdin();
   record({ stdinPrompt: prompt });
-  const plan = fromFile.evaluator ?? 'honest-pass';
+  // An array plan is one entry per evaluator session, in order (the count is kept in <FAKE_CLAUDE_DIR>/evaluator-count); the last repeats.
+  const plan = (() => {
+    const p = fromFile.evaluator ?? 'honest-pass';
+    if (!Array.isArray(p)) return p;
+    const f = path.join(process.env.FAKE_CLAUDE_DIR, 'evaluator-count');
+    let k = 0; try { k = Number(fs.readFileSync(f, 'utf8')) || 0; } catch { /* first session */ }
+    fs.writeFileSync(f, String(k + 1));
+    return p[Math.min(k, p.length - 1)];
+  })();
   const mcp = JSON.parse(fs.readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.browser;
   const { TAP_TOOLS } = await import(new URL('../../../skills/delivery-orchestrator/core/scripts/lib/tap.mjs', import.meta.url));
   const P = 'mcp__browser__';
@@ -200,6 +208,7 @@ async function evaluator() {
   if (plan === 'blocked-setup') { await call('browser_navigate', { url: startUrl }); return finish(reply('blocked', 'setup', [])); }
   if (plan === 'lazy-pass') return finish(reply('pass', null, expect.map((_, i) => ({ n: i + 1, status: 'pass', evidence: [`expect-${i + 1}.png`], ref: 'e1', quote: 'Hello World' }))));
   if (plan === 'evaluate') { await call('browser_navigate', { url: startUrl }); await call('browser_evaluate', { function: '() => 1' }); return finish(reply('blocked', 'navigate', [])); }
+  if (plan === 'steer-malformed') { await call('browser_navigate', { url: startUrl }); await call('browser_evaluate', { function: '() => 1' }); return finish('this is not json'); }
   if (plan === 'off-origin') { await call('browser_navigate', { url: 'http://127.0.0.1:1/' }); return finish(reply('blocked', 'navigate', [])); }
 
   // The honest walk (and its sabotaged variants).
