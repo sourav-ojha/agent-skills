@@ -134,7 +134,7 @@ export function readSnapFile(dir) {
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SLACK_MS = 1000;
 // null when the file is an honest evidence PNG born inside the session window, else 'missing' | 'bad'.
-function checkPng(dir, name, startedMs, endedMs) {
+export function checkPng(dir, name, startedMs, endedMs) {
   const p = path.join(dir, name);
   let fd;
   try {
