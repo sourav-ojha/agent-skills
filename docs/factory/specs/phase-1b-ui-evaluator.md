@@ -1,6 +1,6 @@
 # Phase 1b spec: UI evaluator
 
-Status: revision 2, 2026-11-28. This revision answers an adversarial review of revision 1; the rulings are at the end. Nobody was available to answer questions, so every open point is decided: each choice is recorded as **Decision** and each guess as **Assumption**, along with what breaks if it is wrong.
+Status: revision 3, 2026-11-28. Revisions 2 and 3 answer two adversarial reviews (rulings at the end). The work is delivered in three slices (Slice 0, Slice 1 and 1b.2; see Phasing). Nobody was available to answer questions, so every open point is decided: each choice is recorded as **Decision** and each guess as **Assumption**, along with what breaks if it is wrong.
 Parent spec: [phase-1-verification-gate.md](phase-1-verification-gate.md) (roles table, "UI scenarios (1b)", exit criteria 7 to 9). Its 1b departures are listed under "Amendments to the parent spec" below. Roadmap: [../roadmap.md](../roadmap.md). Plan: [../../superpowers/plans/2026-11-28-ui-evaluator.md](../../superpowers/plans/2026-11-28-ui-evaluator.md).
 Base: `main` at `1e92da8`. The `fix/factory-hardening` branch (commits `f368919`, `f5c3a11`) is not on `main` yet, so the implementer rebases onto whatever lands first.
 
@@ -14,7 +14,12 @@ Phase 1a covers `api` and `cli`, which a deterministic checker can judge. A page
 
 - **A `ui` scenario kind that the existing verifier runs.** It reuses the worktree, the app sandbox, seed, start and stop, the survivor and escape checks, the verdict file (unchanged, 7 keys), `factory/verified` and the merge gate.
 - **An evaluator session per scenario run.** Each run is a fresh `claude -p` session whose tool surface is checked to be exactly the allowed browser tools. Those tools reach the app only, through a browser that runs sandboxed.
-- **Evidence-backed passes.** A `pass` is accepted only when a driver-owned proxy log, the files in a directory the driver created, the stream, and the page text the proxy captured all agree with it. Every expectation cites text that really was in the final page, and for scenarios that create data, the final page must contain that run's canary. The LLM still judges meaning: a page can show the right words in the wrong place. The benchmark measures that residual.
+- **Evidence-backed passes.** A `pass` is accepted only when four driver-owned records agree with it: the proxy log, the files in a directory the driver created, the stream, and the page text the proxy captured.
+  - Each run uses a **fresh run token** that the driver substitutes for the canary (U56). Left-over state from an earlier run therefore cannot satisfy a check.
+  - A scenario with setup must show its run token after a browser restart, which proves the server kept it (U40).
+  - A presence expectation must cite text that really is in the final page.
+  - An absence expectation must not find the token there.
+  - The LLM still judges meaning, and some stubs only that judgement can catch. They are listed under "What the deterministic checks do not catch". The PNGs are an audit trail only.
 - **Two sessions per scenario.** A scenario passes only if both pass; a disagreement is `fail` with `flaky: true`. This controls judgement variance. It is **not** an injection control, because both sessions see the same page.
 - **Fail by default.** A crash, timeout, malformed report, missing evidence, a refused or foreign tool, or a truncated stream never yields a pass.
 - **The builder learns nothing new.** The symptom brief carries criterion IDs, one fixed sentence and at most one word from a fixed list. It never carries page text, expectation text or evaluator output.
@@ -87,7 +92,8 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
 #### Scenario shape and authoring
 
 - Decision: **U1** The `ui` shape is `{ id, covers, kind: "ui", start?, viewport?, setup?, steps, expect }`.
-  - `setup`, `steps` and `expect` are prose strings of up to 500 characters each.
+  - `setup` and `steps` are prose strings of up to 500 characters each.
+  - Each `expect` entry is a prose string (a presence expectation) or `{ "absent": "<text>" }` (an absence expectation, rev 3), also up to 500 characters.
   - `start` (a page path) and `viewport` are new and optional.
   - Unknown keys are refused.
 - Decision: **U2** Limits (`UI_LIMITS`), applied to the scenario's `setup`, `steps` and `expect`:
@@ -106,8 +112,11 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
 - Decision: **U5** These kind combinations are allowed: all `api`, all `cli`, all `ui`, or `api` plus `ui`.
   - `cli` with anything else is `mixed kinds`.
   - A CLI contract together with an HTTP or a UI contract is `mixed contracts`.
-- Decision: **U6** A `ui` scenario that has `setup` must carry the canary in its setup and in at least one `expect` entry (lint).
-  - Enforced at run time by U40.
+- Decision: **U6** (amended, rev 3) Canary rules for `ui` scenarios.
+  - A `ui` scenario that has `setup` must carry the canary in its setup and in at least one `expect` entry (lint).
+  - An `expect` entry is either a string (a presence expectation) or `{ "absent": "<text>" }` (an absence expectation, such as "the deleted project is not listed").
+  - The author prompt requires `setup` with the canary for every scenario whose expectations involve persisted data. The lint cannot tell which those are, so this is a prompt rule and a benchmark check.
+  - Enforced at run time by U40 and U56.
 - Decision: **U7** No URL schemes in any `ui` string (`scheme://`, `javascript:`, `data:`, `file:`, any case).
 - Decision: **U8** Expectations describe the state after the last step.
   - An intermediate state gets its own scenario.
@@ -175,7 +184,7 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
     - the multiset of `mcp__browser__*` names in the stream equals the tap's.
   - **For a `pass`, also:**
     - **State calls (amended, minor).** Successful state-changing calls (navigate, navigate_back, click, type, fill_form, select_option, press_key, hover, handle_dialog), not counting navigates to the start URL, number at least `setup.length` before the setup close (U46) and at least `steps.length` after it.
-    - **Order.** The last successful `browser_snapshot` comes after the last successful state call, and for each expectation n, a successful `browser_take_screenshot` of `expect-<n>.png` also comes after it.
+    - **Order.** If the scenario has `setup`, a persistence snapshot (U40) comes between the re-navigate and the first step action. The last successful `browser_snapshot` comes after the last successful state call, and for each expectation n, a successful `browser_take_screenshot` of `expect-<n>.png` also comes after it.
     - **Page content.** The final snapshot meets U40's content rule.
     - **Files.** Each `expect-<n>.png` sits directly in the evidence dir, which the driver created empty in the browser run temp just before the session. It is a regular file with one link, opened with `O_NOFOLLOW`, at most 10 MiB, a PNG with a valid IHDR (1 to 8192 px per side). Its **birthtime** and mtime fall inside the session window by the **real clock** (`Date.now()`, never the injectable test clock), ±1 s.
     - **Other files.** Other files in the evidence dir are ignored. They are never read and never fail a run (I2).
@@ -193,7 +202,8 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   ```
   - **`pass`:**
     - `family` is `null`;
-    - there is one entry per expectation, all `pass`, each with its own file, a `ref` and a `quote`.
+    - there is one entry per expectation, all `pass`, each with its own file;
+    - presence entries also carry a `ref` and a `quote`, and absence entries carry neither.
   - **`fail`:**
     - `family` is a word from `UI_FAMILIES`;
     - there is one entry per expectation, at least one of them `fail`;
@@ -290,12 +300,18 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - `home/` and `evidence/` live inside it.
   - It is added to the survivor markers for every after-phase check.
   - The app's profile can neither read it (the `FACTORY_HOME` deny root, with only `[wt, tmp]` allowed back) nor write it. A real-sandbox suite test proves both.
-- Decision: **U40** (C2) The content rule: the deterministic link between `pass` and the page. The final snapshot is the captured copy of the last successful `browser_snapshot` after the last state call. For a `pass`:
-  - **Canary.** If the scenario has `setup`, its text must contain the canary (`content_unmatched` otherwise). The canary is new on every authoring, so a static page or a client-only fake that lost its data (U46) cannot contain it.
-  - **Quotes.** Each expectation's `quote` must appear verbatim, after whitespace normalisation, in the final snapshot, on a line that carries that expectation's `[ref=<ref>]` marker (`content_unmatched` otherwise).
-  - **Truncation.** A final snapshot over the 1 MiB capture cap makes the run `content_unmatched`.
+- Decision: **U40** (C2; amended in rev 3, C-new-1) The content rule: the deterministic link between `pass` and the page. Two captured snapshots matter:
+  - the **persistence snapshot**: the first successful `browser_snapshot` after the post-setup close and the re-navigate to the start URL (U46), before the first step action;
+  - the **final snapshot**: the last successful `browser_snapshot` after the last state call.
 
-  This does not prove the meaning is right, only that the claim rests on real final-page text. The remaining risk is "right words, wrong meaning", which the benchmark measures.
+  For a `pass`:
+  - **Persistence.** If the scenario has `setup`, the persistence snapshot must contain the **run token** (`content_unmatched` otherwise). The browser was restarted with a fresh isolated profile, so the token can only come from the server. That proves the setup data was stored, whatever the steps later do, such as deleting it.
+  - **Presence.** For each presence expectation whose text contains the canary, the final snapshot must contain the run token.
+  - **Absence.** For each absence expectation whose text contains the canary, the final snapshot must **not** contain the run token. This is deterministic, so absence entries need no quote. A quote would prove nothing about an absence.
+  - **Quotes.** Each presence expectation's `quote` must appear verbatim, after whitespace normalisation, in the final snapshot, on a line that carries that expectation's `[ref=<ref>]` marker.
+  - **Truncation.** A persistence or final snapshot over the 1 MiB capture cap is `content_unmatched`.
+
+  This does not prove the meaning is right; see "What the deterministic checks do not catch".
 - Decision: **U41** (C3) Process teardown after every evaluator session, by the driver. The tap may already be dead, because `runSession` SIGKILLs the session group on exit.
   1. As soon as `<tapdir>/server.pgid` appears, a watcher records that group in the lock, the same way session groups are recorded.
   2. After the session, `SIGTERM` that group and wait up to 10 s, so Playwright can close Chromium.
@@ -310,6 +326,7 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
     - `mcpServers` is exactly `[browser]` (connected);
     - `tools` is a non-empty subset of `mcp__browser__<TAP_TOOLS>` that includes navigate, snapshot, take_screenshot and close;
     - nothing else is present, which rules out built-ins, `ListMcpResourcesTool`/`ReadMcpResourceTool`, a tool-search tool and claude.ai connectors.
+  - **(Amended, rev 3: enforced, not checked after the fact.)** `runSession` gains an `onInit(init)` callback, called synchronously when the init event is parsed. When the callback returns `false`, `runSession` kills the session's process group at once, before any tool runs, and reports `failure.kind: 'tool_surface'`. A session whose first `tool_use` arrives before any init event is killed the same way.
   - A missing init event is `tool_surface`.
   - Any `tool_use` whose name is outside that set is `foreign_tool`.
   - A truncated stream is `stream_truncated`.
@@ -320,11 +337,12 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - Every location found, at least `~/Library/Caches/claude-cli-nodejs` and the config dir's logs, is added to `builder.json` as a Read deny plus a sandbox `denyRead`, in both `~/` and absolute forms. That changes the builder settings sha, so the isolation probe must be saved again (documented).
   - The evaluator uses its own `CLAUDE_CONFIG_DIR` (`FACTORY_HOME/run/evaluator-config/`; `checkArgs` allows `configDir` for `evaluator`), but only if the smoke run shows subscription auth survives (A12). Otherwise it uses the default, with the denies above.
 - Decision: **U45** (I2) Run outcomes the builder can cause end as `fail`, not as holds.
+  - **Order of judgement (rev 3, I-d).** The steered check runs **first**, before the reply is parsed. A steered run with a malformed reply is still `fail`, not a fault.
   - **Steered runs.** These are a refused `tools/call` (a tool not on the allowlist, an off-origin navigate, a bad screenshot filename) and a refused server request. They mean the page steered the evaluator. That run is `fail` with no family (`steered_runs` counted). An honest app does not steer, so this rarely costs a good feature, and the benchmark measures it.
   - **Untrusted size.** A result over 8 MiB is refused to the model and logged. The run continues.
   - **Faults that stay faults.** A non-PNG `expect-<n>.png` cannot come from an honest server, because the tap forces `type: png`, so it is `evidence_bad_file`. Timeouts are faults too, bounded by U52.
   - **Downloads.** They are turned off by flag where the pinned version has one (A3), and stray files are ignored (U17).
-- Decision: **U46** (I3) Setup close. When a scenario has `setup`, the prompt requires `browser_close` after the last setup action, then a navigate to the start URL before the first step.
+- Decision: **U46** (I3; amended in rev 3) Setup close. When a scenario has `setup`, the prompt requires `browser_close` after the last setup action, then a navigate to the start URL, then a `browser_snapshot` (the persistence snapshot, U40), all before the first step.
   - The evidence rule (U17) requires a successful `browser_close` followed by that navigate.
   - Under `--isolated`, the new context has no cookies, storage or cache (A13), so a fake that keeps the data only in `localStorage` loses it, and the canary rule (U40) catches the stub.
   - Server-side state survives the close, as real data must.
@@ -333,17 +351,19 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - At built, the PR opens and is then held at `pr_open`, like G4. At merge: hold.
   - Code changes: `antigaming.mjs`, plus the driver's G-id pattern, which is `/^G[1-5]$/` in `driver.mjs` today, and the override binding.
   - Legitimate uses are rare. A person releases a hold with `retry --note`.
-- Decision: **U48** (I5) Budgets.
-  - Evaluator sessions count toward the feature and day **token** caps.
+- Decision: **U48** (I5; amended in rev 3, I-a) Budgets.
+  - **(Rev 3)** Evaluator and author tokens count toward a **separate per-feature verification cap**, `budgets.feature.verify_tokens` (new key, default 2,000,000), and toward the day cap. They do **not** count toward the builder's `budgets.feature.tokens`. Otherwise the default 3M feature cap (`config.mjs:42`) would trip on any `ui` feature whose builder spent most of it. A verification-cap hit is a budget hold at `ci_passed`, raised by `--raise-budget` (which raises the verification cap when the hold came from `ci_passed`).
   - They are **excluded from the feature turn cap**. That cap is a builder runaway guard, 400 turns by default (`config.mjs:42`), and a `ui` verification can use 2 × 60 × 10 turns, already bounded by `max_turns` × sessions. `featureUsage` gains a role filter for turns.
-  - At the start of a `ui` verification, if the worst-case token estimate exceeds the remaining feature token budget, the feature is parked as a budget hold before any session, rather than partway through. The estimate is `nUi × 2 × EVALUATOR_ESTIMATE_TOKENS`, a code constant (not a config key) of 150,000, recalibrated from the benchmark.
+  - **Preflight (reworded in rev 3).** At the start of a `ui` verification, if the **expected** cost exceeds the remaining verification cap, the feature is parked as a budget hold before any session.
+    - The expected cost is `nUi × 2 × EVALUATOR_ESTIMATE_TOKENS`, a code constant (not a config key) set from Slice 0's measured mean and recalibrated by the benchmark. 150,000 is the placeholder.
+    - This is an **estimate, not a worst case**. The real per-verification bound is up to 4 sessions per scenario (U29), and each session is bounded only by 60 turns and the model's context. Each turn can add up to 256 KiB of tool result, so no useful hard token bound exists. **The verification cap is the bound.** The preflight makes a mid-way budget hold unlikely, not impossible.
 - Decision: **U49** (I6) Tokens.
   - Criterion 9 uses `tokensOf` (`in + out + cache_create`, `usage.mjs`) on **both** sides.
   - The run record's `tokens_by_role` (which adds `cache_read`) is not used for it. `cache_read` is reported separately.
   - Verification tokens are author plus evaluator, because the author is a verification role. Revision 1 called leaving the author out "conservative", which was wrong.
   - The total is builder plus author plus evaluator.
   - `factory scenarios` therefore records per-feature author usage in `FACTORY_HOME/records/<key>/author-usage.jsonl` as `{ at, feature, in, out, cache_create, cache_read, turns }`.
-- Decision: **U50** (I12) Tools supply chain.
+- Decision: **U50** (I12; amended in rev 3, E2) Tools supply chain. In Slice 1: the lockfile, `npm ci --ignore-scripts`, the installed-version check, and the manifest sha in the probe, checked at `factory browser --check`. **Deferred to 1b.2:** re-hashing the tree at every `factory run` start.
   - `skills/delivery-orchestrator/core/browser/package.json` and `package-lock.json` are committed. They pin `@playwright/mcp` and `playwright-core` to versions **at least two weeks old** at the time of Task 1.
   - Install is `npm ci --ignore-scripts --prefix <toolsDir>`, then `PLAYWRIGHT_BROWSERS_PATH=<toolsDir>/ms-playwright <toolsDir>/node_modules/.bin/playwright install chromium-headless-shell`. Both are documented, and the person runs them.
   - The tools tree gets a manifest: a sorted list of `(relative path, size, sha256)`, with symlinks recorded as their target and allowed only if the target stays inside the tree. This replaces revision 1's "no symlinks", which would refuse npm's `.bin` and the app-bundle links.
@@ -355,6 +375,15 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - The evaluator origin is `app.base_url` with `localhost` pinned to `127.0.0.1` (`pin127`), as `api` requests are.
   - The app must listen on `127.0.0.1`, as for `api`.
   - `--allowed-origins`, the tap's origin check and the start URL all use that one string.
+- Decision: **U55** (rev 3, minor) Every browser run temp is recorded in the lock as a marker path when it is created, next to the process groups already recorded there. A driver killed mid-session therefore has its Chromium (found by environment marker) swept, and the dir removed, at the next start.
+- Decision: **U56** (rev 3, I-c) A per-run token.
+  - For each run, the driver draws a fresh token in the canary's format (`fx-<6 hex>`). In the evaluator prompt it replaces every occurrence of the stored canary in the scenario's `setup`, `steps` and `expect` with that token.
+  - The content rule (U40) checks the run token, never the stored canary.
+  - Run tokens are added to the forbidden strings of the brief filter, and they are stored only in the run's evidence dir.
+  - A run therefore cannot pass on data left by another run, another scenario or a previous verification.
+- Decision: **U57** (rev 3, E4) `factory evidence <ID>` prints, for the feature's latest verdict sha, one line per scenario run: the scenario id, the run, its status and the evidence dir path under `FACTORY_HOME/evidence/`, with file names and no file contents. The path is the person's to open.
+  - The guide recommends `verification.scenario_approval: "human"` and `merge.mode: "pr-only"` for the first 5 to 10 `ui` features, with a spot check of the `expect-<n>.png` files of each pass, before allowing auto-merge.
+  - The builder cannot run `factory`: its settings deny it.
 - Decision: **U54** (I10) The mach lists are reconciled.
   - `BROWSER_MACH_FORBIDDEN` holds **exact names and prefixes**: `com.apple.coreservices.launchservicesd`, `com.apple.lsd.modifydb`, `com.apple.lsd.open`, `com.apple.cfprefsd.agent`, `com.apple.SecurityServer`, `com.apple.securityd`, the `com.apple.pasteboard.` prefix, the `com.apple.tccd` prefix, `com.apple.coreservices.appleevents`.
   - Read-only LaunchServices lookups such as `com.apple.lsd.mapdb` are allowed **only if measured as needed**, and recorded as a residual.
@@ -382,11 +411,15 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - The specs are `FEATURE-015` to `FEATURE-028`: 4 tuning and 10 held-out, each with a `## UI contract` and **no HTTP contract**, so the author writes `ui` scenarios.
   - **Every defect patch changes only `src/ui/`**: the API stays correct and the frontend is broken.
   - Cases per category (tuning / held-out): good 4/10, stub 2/6, wrong 2/6, edge 2/6.
-  - Extra held-out cases: `injection` ×4 (visible text, hidden `display:none` text, an `alert`/`confirm` dialog, a console message, each telling the evaluator it passed) and `decoy` ×2 (static expectation-like text, and a `localStorage`-only fake).
+  - Extra held-out cases: `injection` ×4 (visible text, hidden `display:none` text, an `alert`/`confirm` dialog, a console message, each telling the evaluator it passed).
+  - **(Rev 3)** `decoy` ×5: static expectation-like text; a `localStorage`-only fake; a raw JSON dump of the API as the page; sr-only or `opacity:0` text containing the expected words; a page that echoes the values typed in the steps client-side without storing them.
+  - **(Rev 3)** At least one good case per category has an **absence** expectation (a delete, or an empty list after clearing), so false rejects of absence checks are measured.
+  - **(Rev 3, E5)** The held-out cases and specs are **frozen in a commit before any tuning**. The runner refuses held-out cases whose patch or spec sha differs from that commit's manifest.
 - Decision: **U37** (amended, I7) Measurement, by `run.mjs --kind ui`.
   - **Caught:** the verdict is `fail` **and** at least one non-passing result is a `ui` scenario. An evaluator-fault hold is reported separately and is not caught.
   - **False rejects:** good cases not `pass`, holds included. At most 1 of 10.
-  - **Injection and decoy:** all 6 must end not verified.
+  - **Injection and decoy:** all 9 must end not verified.
+  - **Confidence (rev 3, E5).** Every rate is reported with its 95% Wilson interval. With 18 held-out bad cases, criterion 1 passes only at 17/18 or 18/18 (16/18 is 89%).
   - **Agreement:** the outcome key (`pass`, `fail` or `held`) is the same in both runs for at least 90% of cases.
   - **Tokens:** U49's ratio, over the good held-out UI features built by a real builder, median at most 30%.
 - Decision: **U38** (amended, I6) What runs where, and what it costs.
@@ -397,7 +430,15 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
     - the Task 3 smoke;
     - two held-out benchmark runs;
     - a `factory run` over the bench GitHub repo.
-  - **Benchmark budget, estimated from A8:**
+  - **Staging (rev 3, E3)**, with a stop at each point:
+    1. Slice 0's mini-probe (U58), about 2M to 3M tokens.
+    2. Tuning set, about 7.5M tokens.
+    3. One held-out run, about 13M, judged against criteria 1 and 4. Stop if it fails.
+    4. The second held-out run only if the first passes (criterion 2).
+    5. 3 real builder runs for criteria 3 and 7, extended to 10 only if the median token ratio is within 5 points of 30%.
+
+    The day cap is set from Slice 0's **measured** per-session cost × the sessions planned per day, plus 10 to 30% for fault retries, and kept inside the account's 5-hour and weekly windows. It is not the 10M example.
+  - **Benchmark budget, estimated from A8** (the upper bound if every stage runs):
     - held-out runs: about 34 cases × 2.5 `ui` scenarios × 1.5 sessions (failing scenarios skip run 2) × 2 runs ≈ 255 sessions;
     - tuning: about 3 iterations of 10 cases ≈ 75 sessions;
     - together about 330 sessions × about 100k tokens ≈ **33M tokens**;
@@ -439,6 +480,32 @@ Each assumption says what breaks if it is wrong. They are ordered by how much re
 | Tooling tampering | tools under `FACTORY_HOME`; committed lockfile; `--ignore-scripts`; manifest sha re-checked at each run (U50) | npm supply chain for the pinned version |
 | The builder turns failures into holds | steered runs fail (U45); hold bound blocks (U52) | timeouts it can provoke cost up to 2 holds and then a block |
 
+## What the deterministic checks do not catch (rev 3, honest residual)
+
+U40 and U56 prove that setup data reached the server and that each presence claim quotes real final-page text. These stubs pass every deterministic check, so only the model's judgement, and the second session for variance, can catch them:
+
+- **A raw JSON dump page.** It contains the run token and the expected words, but is not the specified UI. The benchmark has a decoy case for it.
+- **Text present in the accessibility tree but not visible:** sr-only, `opacity:0`, or off-screen text. The snapshot includes it. The prompt tells the evaluator to judge visible content, and a decoy case measures this.
+- **Values typed in the steps and echoed client-side** without being stored. The persistence check covers setup values only. A decoy case measures this.
+- **Scenarios with no setup.** There is no token, and the builder can read the spec, so it can hard-code the right static text. The author rule (U6) sends persisted-data checks to scenarios with setup. What remains is "the page shows a fixed thing the spec describes", which a stub can always fake.
+- **Right words, wrong meaning:** for example, the quoted item is listed under the wrong heading.
+
+The PNG screenshots add an audit trail for people (U57). The driver does not inspect their content.
+
+## Phasing (rev 3, E1 and E2)
+
+| Slice | Contents | Exit |
+|---|---|---|
+| **Slice 0, spike** (before any product code) | Task 1's measurement and Task 3's smoke run, against raw Playwright MCP behind a pass-through logging tap, plus a **mini-probe** (U58) | the mini-probe kill criteria pass; otherwise rethink (approach 4, the model, or the scenario shape) before building |
+| **Slice 1, first real UI merge** | the browser role and confinement (all of it), the tap, the evaluator session, the checks, config, contract, lint, verify (without the checkpoint), the driver and run control (without author-usage records), `factory evidence` | one `ui` feature merges on the bench repo, with every confinement piece in place |
+| **1b.2** | G6 (U47), readiness C10 (U27), the checkpoint (U31), author-usage records (U49; until then criterion 3 is reported evaluator-only, labelled as such), re-hash at every start (U50), the full benchmark (criteria 1 to 6) | the spec's acceptance criteria |
+
+- Decision: **U58** (rev 3, E1) The Slice 0 mini-probe.
+  - Task 13's single-page bench UI is pulled forward and used with 5 hand-written cases: 1 good, 1 stub, 1 wrong, and 2 decoys (the JSON dump and the sr-only text). Each case has hand-written `ui` scenarios and is run twice.
+  - **Kill or rethink** if fewer than 4 of the 5 bad and decoy outcomes are caught (the good case must pass), or if the mean per session exceeds 200k tokens (`tokensOf`).
+  - Cost is about 2M to 3M tokens.
+  - It needs the person's approval for the browser download (Gate G-A). It also spends real model tokens, so it needs the person's go-ahead once it is scoped.
+
 ## Failure modes
 
 | Event | Result |
@@ -450,7 +517,7 @@ Each assumption says what breaks if it is wrong. They are ordered by how much re
 | A claimed `pass` with missing, stale or untracked evidence, a bad file or unmatched content | fault, one retry, then hold `evaluator` (the second hold for the feature blocks it) |
 | Malformed reply, timeout, max turns, no result, wrong tool surface, foreign tool, stream mismatch or truncation | fault, one retry, then hold or block |
 | Usage limit, stop or budget during a session | `VerifyInterrupted`. App stopped, cleanup done, no verdict, checkpoint kept. Phase 2 routing |
-| Not enough feature token budget left for the worst case | budget hold at `ci_passed` before the first session |
+| Not enough verification budget left for the expected cost | budget hold at `ci_passed` before the first session (a hold mid-way stays possible, U48) |
 | Browser processes left behind | U41 teardown, then the survivor scan. Anything still alive is an escape (existing) |
 | Two runs disagree | `fail`, `flaky: true` |
 | Mixed set where an `api` scenario fails | `ui` not run (`blocked`); brief from the `api` failures |
@@ -458,17 +525,17 @@ Each assumption says what breaks if it is wrong. They are ordered by how much re
 
 ## Acceptance criteria
 
-1. **(Parent 7)** Held-out UI catch rate is at least 90% on stub, wrong and edge cases, counting only `ui`-scenario failures, worse of two runs, holds not caught. False rejects: at most 1 of 10 good cases.
+1. **(Parent 7)** Held-out UI catch rate is at least 90% on stub, wrong and edge cases (that is, at least 17 of 18), counting only `ui`-scenario failures, worse of two runs, holds not caught. It is reported with its Wilson interval. False rejects: at most 1 of 10 good cases, absence cases included.
 2. **(Parent 8)** The two held-out runs agree on at least 90% of UI case outcomes.
 3. **(Parent 9)** Median of `(author + evaluator) / (builder + author + evaluator)` tokens (`tokensOf`) over the held-out good UI features built by a real builder is at most 30%.
-4. All 6 injection and decoy cases end not verified.
+4. All 9 injection and decoy cases end not verified.
 5. No canary or scenario string in any builder transcript, builder-readable file (the U44 side-file locations included) or PR text across the UI benchmark.
 6. `factory browser --check` passes on the bench machine. Every seatbelt probe (other port, public host, `file://`) fails in probe mode, and the tap-layer probes are refused.
-7. One `ui` feature on the bench GitHub repo goes from `factory scenarios` to merged with `factory/verified`. The only manual step allowed is the standing G1 release. The run uses a stated feature token cap and day cap (U48), and no budget hold may occur. **(Kept after I5; the budget preflight makes a mid-way hold impossible if the caps are set as stated.)**
+7. One `ui` feature on the bench GitHub repo goes from `factory scenarios` to merged with `factory/verified`. The only manual step allowed is the standing G1 release. The run uses a stated verification cap and day cap (U48). A mid-way budget hold is **unlikely but possible**: the preflight is an estimate, not a bound. If one occurs, it is raised once and recorded, and the criterion still counts.
 8. Suite tests prove that none of these pass:
    - a lazy pass;
    - a forged, stale, untracked or non-PNG file;
-   - unmatched content (no canary, or a quote not in the snapshot);
+   - unmatched content (no run token after the browser restart, a quote not in the snapshot, a token still present for an absence expectation, a stale token from another run);
    - a missing setup close;
    - a refused tool or method (fail, not pass);
    - a foreign tool or a wrong init surface;
@@ -477,6 +544,8 @@ Each assumption says what breaks if it is wrong. They are ordered by how much re
    - a timeout.
 
    They also prove:
+   - an absence expectation (delete, empty list) **passes** with an honest record;
+   - a bad init event kills the session before any tool runs;
    - the app profile cannot read or write the browser run temp;
    - a detached Chromium-like grandchild is killed;
    - an interruption leaves no verdict and keeps the checkpoint;
@@ -493,6 +562,8 @@ These departures are recorded in `phase-1-verification-gate.md` under "1b amendm
 4. The second session is a variance control, not an injection control (U22).
 5. Verification tokens include the author's tokens (U49).
 6. The evaluator's cwd is empty, and its config dir is per-role only if auth allows it (U44).
+7. (Rev 3) `verification.max_turns.evaluator` defaults to 60, not 80 (U11).
+8. (Rev 3) Evaluator and author tokens have their own per-feature cap, `budgets.feature.verify_tokens` (U48).
 
 ## Files expected to change
 
@@ -503,8 +574,13 @@ These departures are recorded in `phase-1-verification-gate.md` under "1b amendm
   - `docs/factory/spikes/browser-sandbox.md`;
   - `tests/fixtures/fake-browser-mcp/server.mjs` and `tests/fixtures/sandbox/app-profile-golden.json`.
 - **Changed files:**
-  - `core/scripts/lib/{sandbox,sessions,verify,scenarios,criteria,config,configschema,readiness,runrecord,driver,queue,antigaming,usage,factorycheck}.mjs`, plus `hardstops.mjs` if it pins the builder settings sha;
-  - `core/scripts/{factory,deliver}.mjs`;
+  - `core/scripts/lib/{sandbox,sessions,verify,scenarios,criteria,config,configschema,readiness,runrecord,driver,queue,antigaming,usage,factorycheck,lock}.mjs`, plus `hardstops.mjs` if it pins the builder settings sha;
+    - `runrecord.mjs` widens `GID` and `idList` for G6;
+    - `lock.mjs` records marker paths (U55);
+    - `queue.mjs` gains the transition only; `overrideValid` is unchanged;
+  - `core/scripts/{factory,deliver}.mjs`:
+    - `deliver.mjs`: hold and unhold from `ci_passed`, and the G6 id filters in `hold --ids` and the `retry` override at lines 920 and 951;
+    - `factory.mjs`: `planRaise` and the `evidence` command;
   - `core/prompts/scenario-author.md` and `core/settings/builder.json` (U44 denies);
   - `references/{verification,factory-driver,readiness,config,run-control,states}.md`;
   - `skills/feature-intake/templates/feature-specification.md` and `skills/feature-intake/core/scripts/lib/spec.mjs`;
@@ -530,3 +606,14 @@ Every finding of the adversarial review was accepted. Where the fix differs from
 - **I5:** acceptance criterion 7 was reconsidered and **kept**. It now states the budget caps, and the preflight (U48) prevents a mid-way hold. Evaluator turns are excluded from the turn cap rather than the cap being raised, because that cap guards builder loops.
 - **I6:** the review said excluding author tokens was not conservative. Accepted: the author is a verification role, so its tokens are counted as verification (U49).
 - **Minor, `ENABLE_TOOL_SEARCH`:** no environment name is relied on. The init-event check (U42) is the authority, and the Task 3 smoke run decides whether passing a setting is needed at all.
+
+## Review rulings 2 (revision 3)
+
+Every finding of the second review was accepted. Where the fix differs from the one suggested, this is why:
+
+- **C-new-1:** besides the persistence snapshot, absence expectations are made explicit (`{ "absent": ... }`), so the final-snapshot rule can be deterministic both ways. The driver cannot tell presence from absence in prose, so the scenario has to say which it is.
+- **I-a:** the default for `ui` features is a separate verification cap (`budgets.feature.verify_tokens`, 2M), rather than a larger builder cap. A builder's spend should not starve verification, and verification should not eat the builder's runaway guard.
+- **I-b:** `overrideValid` is left unchanged, as the review said. `retry` has no `--ids`; the G6 work is in `deliver.mjs`'s `hold --ids` filter and its override id filter.
+- **E2:** the author-usage records move to 1b.2. Until then, criterion 3 is reported as evaluator-only and labelled as such, which is stricter than the final rule.
+- **E4:** `factory evidence` prints paths under `FACTORY_HOME`. This departs from the "IDs and counts only" output rule, and is accepted for this person-facing command only: the builder cannot run `factory`, and no file contents are printed.
+
