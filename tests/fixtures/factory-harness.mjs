@@ -20,6 +20,8 @@
 //                                       mode, the real tap and the fake browser MCP server (unsandboxed, scrubbed env), against an
 //                                       in-process http server on <port> serving <html> in place of the app start (no app sandbox
 //                                       start, seed or stop); every other scenario kind still uses the verify stub.
+//                                       ui.stateful: the app is fake-ui-app.mjs instead (rows kept in FACTORY_HOME/ui-app-rows.json, so
+//                                       they survive the app stop and start); ui.server: extra fake browser server flags (--submit, --linger).
 // Always: notifications are recorded to FACTORY_HOME/notify.log ("<event> <count>") instead of osascript; keep-awake is recorded to
 // FACTORY_HOME/awake.log (its argv) instead of spawning caffeinate, with the platform reported as darwin.
 // The local bare origin is reached through a per-process url.<path>.insteadOf (GIT_CONFIG_* in this process's env), passed to the
@@ -28,6 +30,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { startStatefulApp } from './fake-ui-app.mjs';
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'delivery-orchestrator', 'core', 'scripts');
 const imp = (p) => import(pathToFileURL(path.join(SCRIPTS, p)).href);
@@ -64,11 +67,16 @@ const FAKE_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 function uiSeams() {
   let srv = null;
   return {
-    serverArgv: ({ brun }) => ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', `HOME=${brun}/home`, `TMPDIR=${brun}`, process.execPath, FAKE_SERVER, '--output-dir', `${brun}/evidence`],
+    serverArgv: ({ brun }) => ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', `HOME=${brun}/home`, `TMPDIR=${brun}`, process.execPath, FAKE_SERVER, '--output-dir', `${brun}/evidence`, ...(cfg.ui.server || [])],
     profileText: () => '(version 1)\n',
     teardownGraceMs: 2000,
     startSandboxed: () => {
       const app = { up: true };
+      if (cfg.ui.stateful) {
+        const a = startStatefulApp({ port: cfg.ui.port, file: path.join(process.env.FACTORY_HOME, 'ui-app-rows.json') });
+        srv = a.server; app.listening = a.listening;
+        return app;
+      }
       srv = http.createServer((req, res) => { res.setHeader('content-type', 'text/html'); res.end(cfg.ui.html || '<html><title>t</title><h1>Hello World</h1><button>Add</button></html>'); });
       app.listening = new Promise((res) => srv.listen(cfg.ui.port, '127.0.0.1', res));
       return app;

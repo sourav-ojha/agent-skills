@@ -176,6 +176,26 @@ test('checkEvidence: an empty-list scenario with no setup passes on navigate, or
   assert.deepEqual(run(t, [nav(), act(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: scen, reply }), { ok: true });
 });
 
+test('checkEvidence: the run token counts only as page text, not the page URL or a value the evaluator typed (final review M3)', (t) => {
+  const reply = passReply({ expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e7', quote: 'Projects' }] });
+  const fin = (extra) => snap(`### Page state\n- Page URL: ${START}?name=${TOKEN}\n- Page Title: ${TOKEN}\n### Snapshot\n\`\`\`yaml\n- heading "Projects" [ref=e7]\n${extra}\n\`\`\``);
+  const mut = (i, v) => { const x = HONEST(); x[i] = v; return x; };
+  // only in the URL and title lines, or in an editable control's name or value: refused
+  for (const extra of [`- textbox "Name" [ref=e8]: ${TOKEN}`, `- searchbox "${TOKEN}" [ref=e8]`, `- combobox "Pick" [ref=e8]: ${TOKEN}`, '- paragraph [ref=e9]: nothing']) {
+    assert.equal(run(t, mut(6, fin(extra)), { reply }).reason, 'content_unmatched', extra);
+  }
+  // the same at the persistence snapshot
+  const p = mut(4, snap(`- Page URL: ${START}?n=${TOKEN}\n- textbox "Name" [ref=e2]: ${TOKEN}`));
+  assert.equal(run(t, p).reason, 'content_unmatched');
+  // page text of a non-editable line counts (a list item, a cell, a heading's name)
+  assert.deepEqual(run(t, mut(6, fin(`- listitem [ref=e8]: Project ${TOKEN}`)), { reply }), { ok: true });
+  assert.deepEqual(run(t, mut(6, fin(`- cell "${TOKEN}" [ref=e8]`)), { reply }), { ok: true });
+  // absence stays a whole-capture check (the conservative direction): a token in a textbox still fails an absence
+  const scen = { setup: [`add project ${CANARY}`], steps: ['delete it'], expect: [{ absent: `Project ${CANARY} is listed` }] };
+  const areply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  assert.equal(run(t, mut(6, snap(`- textbox "Name" [ref=e8]: ${TOKEN}`)), { scenario: scen, reply: areply }).reason, 'content_unmatched');
+});
+
 test('checkEvidence: content_unmatched', (t) => {
   const cu = (items, o) => assert.equal(run(t, items, o).reason, 'content_unmatched');
   const mut = (i, v) => { const x = HONEST(); x[i] = v; return x; };

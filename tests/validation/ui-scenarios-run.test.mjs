@@ -235,10 +235,53 @@ test('teardown: a detached grandchild in its own group carrying the browser TMPD
   assert.equal(alive(gc), false, 'the grandchild was killed by the environment-marker sweep');
 });
 
+test('exit cleanup (final review I1): the server group is killed by a registered cleanup on a signal mid-session; the lock is held until teardown', async (t) => {
+  const a = await app(t);
+  const cleanups = new Set(); const holds = { open: 0, taken: 0 };
+  let fired = null;
+  const seams = {
+    registerCleanup: (fn) => { cleanups.add(fn); return () => cleanups.delete(fn); },
+    holdLock: () => { holds.taken++; holds.open++; let done = false; return () => { if (!done) { done = true; holds.open--; } }; },
+  };
+  const r = rig(t, a, { fakeCfg: { toolDelayMs: 1500 }, seams });
+  const base = r.ctx().seams.runSession;
+  seams.runSession = (o) => {
+    const p = base(o);
+    // the driver is signalled while the session runs: proc's killAll runs every registered cleanup
+    (async () => {
+      for (let i = 0; i < 100 && cleanups.size === 0; i++) await sleep(20);
+      const tapDir = path.join(path.dirname(o.cwd), 'tap');
+      const pgid = JSON.parse(fs.readFileSync(path.join(tapDir, 'server.pgid'), 'utf8')).pgid;
+      fired = { registered: cleanups.size, openHolds: holds.open, pgid, aliveBefore: alive(pgid) };
+      for (const fn of [...cleanups]) fn();
+      for (let i = 0; i < 40 && alive(pgid); i++) await sleep(25);
+      fired.aliveAfter = alive(pgid);
+    })();
+    return p;
+  };
+  await runFault(r, plain, r.ctx());
+  assert.ok(fired, 'the cleanup was registered during the session');
+  assert.equal(fired.registered, 1); assert.equal(fired.openHolds, 1, 'the lock is held while the session runs');
+  assert.equal(fired.aliveBefore, true); assert.equal(fired.aliveAfter, false, 'the cleanup SIGKILLed the browser server group');
+  assert.ok(r.rec.kills.some((k) => k[0] === fired.pgid && k[1] === 'SIGKILL'));
+  assert.equal(cleanups.size, 0, 'the cleanup is dropped after teardown');
+  assert.equal(holds.taken, 1); assert.equal(holds.open, 0, 'the hold is released once teardown confirmed nothing survived');
+});
+
+test('teardown: a survivor scan that throws is an escape (final review M9)', async (t) => {
+  const a = await app(t);
+  const r = rig(t, a, { seams: { survivorPids: () => { throw new Error('ps failed'); } } });
+  const e = await runFault(r, plain, r.ctx());
+  assert.ok(e && e.escaped === true, String(e));
+  assert.equal(fs.existsSync(r.rec.temps[0]), true, 'kept for the escape');
+});
+
 test('teardown: a grandchild that clears its environment and leaves for / is reported escaped, and its run temp is kept', async (t) => {
   const a = await app(t);
   const pidfile = path.join(tmp(t, 'ui-run-pid-'), 'gc.pid');
-  const r = rig(t, a, { server: ['--grandchild-clean', '--pidfile', pidfile] });
+  let open = 0;
+  const r = rig(t, a, { server: ['--grandchild-clean', '--pidfile', pidfile], seams: { holdLock: () => { open++; return () => { open--; }; } } });
+  t.after(() => assert.equal(open, 1, 'an escape keeps the lock record (the hold stays open)'));
   let gc = 0;
   t.after(() => { if (gc) { try { process.kill(gc, 'SIGKILL'); } catch { /* gone */ } } });
   const e = await runFault(r, plain, r.ctx());

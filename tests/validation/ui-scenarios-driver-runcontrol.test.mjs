@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { bg, until, sleep, deliverI, builderRuns, SCRIPTS } from './factory-world.mjs';
+import { bg, until, sleep, deliverI, builderRuns, lockDoc, alive, SCRIPTS } from './factory-world.mjs';
 import { uworld, evalRuns } from './ui-driver-world.mjs';
 
 // The builder clone's feature branch head and its commit subjects: a WIP commit would show as "wip(<ID>): interrupted (...)".
@@ -41,7 +41,7 @@ test('a usage limit on evaluator session 2 stops the run at ci_passed with no ve
   assert.equal(builderRuns(w, 'FEATURE-001').length, 1);
 });
 
-test('budget: the U48 preflight parks the feature at ci_passed before any evaluator session; --raise-budget (600 evaluator turns over a 400-turn cap) continues it at ci_passed and verification merges', async (t) => {
+test('budget: the U48 preflight parks the feature at ci_passed before any evaluator session; --raise-budget (600 evaluator turns, and builder turns past the 400-turn cap) continues it at ci_passed and verification merges', async (t) => {
   const w = await uworld(t, { config: { budgets: { feature: { tokens: 3000000, turns: 400, verify_tokens: 10000 } } } });
   const r = w.factory(['run']);
   assert.equal(r.code, 2, r.out + r.err);
@@ -60,8 +60,11 @@ test('budget: the U48 preflight parks the feature at ci_passed before any evalua
   assert.equal(low.code, 1, low.out); assert.match(low.out, /refused: the raised verification cap of FEATURE-001 \(verify_tokens 200000\) leaves less than the expected cost of its ui verification \(300000 for 1 ui scenario\(s\), 0 used\)/);
   assert.match(low.out, /fix: pass a larger cap: factory run --raise-budget FEATURE-001=300000/);
   assert.equal(fs.readFileSync(w.queueFile, 'utf8'), q0);
-  // 600 evaluator turns (an earlier verification) do not count toward the 400-turn builder cap
-  const q = w.queue(); q.features[0].sessions.push({ role: 'evaluator', id: null, in: 10, out: 0, cache_create: 0, cache_read: 0, turns: 600, cost_usd: null });
+  // 600 evaluator turns (an earlier verification) do not count toward the 400-turn builder cap; neither does a builder session that
+  // overshot it (enforceBudget checks before a session only): verification uses no builder turns (final review I2)
+  const q = w.queue();
+  q.features[0].sessions.push({ role: 'evaluator', id: null, in: 10, out: 0, cache_create: 0, cache_read: 0, turns: 600, cost_usd: null });
+  q.features[0].sessions.push({ role: 'builder', id: null, in: 10, out: 0, cache_create: 0, cache_read: 0, turns: 450, cost_usd: null });
   fs.writeFileSync(w.queueFile, JSON.stringify(q));
   const up = w.factory(['run', '--raise-budget', 'FEATURE-001=2000000']);
   assert.equal(up.code, 0, up.out + up.err);
@@ -118,6 +121,34 @@ test('factory stop --now during an evaluator session (a timeout plan) ends it: t
   // nothing of the browser is left: no run temp, no server
   const tmp = path.join(w.fhome, 'tmp');
   assert.deepEqual(fs.existsSync(tmp) ? fs.readdirSync(tmp) : [], []);
+});
+
+// Final review I1: the browser server runs in its own group (the tap detaches it), so the SIGKILL of the claude group does not reach
+// it. A SIGTERM to the driver mid-session must still kill that group, and the lock must keep its record (group and marker).
+test('SIGTERM to the driver during an evaluator session kills the browser server group; the lock keeps its group and marker record', async (t) => {
+  // --linger: a server that does not exit on stdin EOF (A6 unmeasured), so only the group kill can stop it
+  const w = await uworld(t, { evaluator: 'timeout', ui: { server: ['--linger'] } });
+  const run = bg(w, ['run']);
+  t.after(() => { try { run.child.kill('SIGKILL'); } catch { /* gone */ } });
+  const evDir = path.join(w.fhome, 'run', 'evaluator');
+  let pgid = 0;
+  await until(() => {
+    let ds = []; try { ds = fs.readdirSync(evDir); } catch { return false; }
+    for (const d of ds) { try { pgid = JSON.parse(fs.readFileSync(path.join(evDir, d, 'tap', 'server.pgid'), 'utf8')).pgid; return true; } catch { /* not yet */ } }
+    return false;
+  }, 'the browser server group', 120000);
+  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch { /* gone */ } });
+  await until(() => (lockDoc(w)?.groups || []).some((g) => g.pgid === pgid), 'the server group in the lock');
+  assert.equal(alive(pgid), true);
+  run.child.kill('SIGTERM');
+  const done = await run.done;
+  assert.equal(done.code, 143, done.out);
+  for (let i = 0; i < 40 && alive(pgid); i++) await sleep(50);
+  assert.equal(alive(pgid), false, 'the browser server group was killed by the exit cleanup');
+  const doc = lockDoc(w);
+  assert.ok(doc, 'the lock file is kept (the teardown was not confirmed)');
+  assert.ok(doc.groups.some((g) => g.pgid === pgid), 'its server group is still recorded');
+  assert.ok((doc.markers || []).some((m) => m.startsWith(path.join(fs.realpathSync(w.fhome), 'tmp') + path.sep)), 'its browser run temp is still recorded');
 });
 
 test('U55: a dead driver\'s browser run temp (a lock marker) is swept at the next start: the process carrying it in TMPDIR is killed and the dir removed', async (t) => {

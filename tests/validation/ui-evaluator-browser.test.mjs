@@ -159,6 +159,14 @@ test('browserStatus: true when current; false for missing, stale shas, wrong ver
   assert.equal(status(gar.fh).ok, false);
 });
 
+test('probedToolsSha: the saved probe\'s tools manifest sha, or null (final review M1)', (t) => {
+  assert.equal(B.probedToolsSha(tmp(t)), null);
+  const p = probed(t);
+  assert.equal(B.probedToolsSha(p.fh), JSON.parse(fs.readFileSync(probePath(p.fh), 'utf8')).tools_manifest_sha256);
+  edit(p.fh, (d) => { d.tools_manifest_sha256 = 7; });
+  assert.equal(B.probedToolsSha(p.fh), null);
+});
+
 test('browserStatus: a changed tools tree is seen only with rehash', (t) => {
   const p = probed(t);
   fs.writeFileSync(path.join(p.mcp, 'cli.js'), '// tampered\n');

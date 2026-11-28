@@ -19,6 +19,8 @@ const EV = await lib('evaluator.mjs');
 const GS = await lib('gitsafe.mjs');
 const CFG = await lib('config.mjs');
 const S = await lib('sessions.mjs');
+const TAP = await lib('tap.mjs');
+const { startStatefulApp } = await import(path.join(REPO, 'tests', 'fixtures', 'fake-ui-app.mjs'));
 
 const ISO_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ui-verify-home-')));
 process.env.HOME = ISO_HOME;
@@ -271,6 +273,11 @@ test('refusals: a stale browser check or missing lock seams refuse before any wo
   await assert.rejects(VF.verifyFeature(w.args(), useams(w, { browserStatus: () => ({ ok: false, why: 'needs browser' }) })), /needs browser/);
   await assert.rejects(VF.verifyFeature(w.args(), useams(w, { recordGroup: undefined })), /recordGroup/);
   await assert.rejects(VF.verifyFeature(w.args(), useams(w, { serverArgv: undefined, browserTools: () => ({ ok: false, why: 'x' }) })), /needs browser/);
+  // final review M1: the re-hashed tools tree must be the one the saved probe checked (a reinstall or swap at the same version)
+  const tools = (sha) => ({ serverArgv: undefined, browserTools: () => ({ ok: true, manifest: { sha256: sha } }) });
+  await assert.rejects(VF.verifyFeature(w.args(), useams(w, { ...tools('b'.repeat(64)), probedToolsSha: () => 'a'.repeat(64) })), /needs browser: the browser tools changed since factory browser --check/);
+  await assert.rejects(VF.verifyFeature(w.args(), useams(w, { ...tools('b'.repeat(64)), probedToolsSha: () => null })), /needs browser/);
+  await assert.rejects(VF.verifyFeature(w.args(), useams(w, { ...tools(undefined), probedToolsSha: () => undefined })), /needs browser/, 'no sha on either side is not a match');
   await assert.rejects(VF.verifyFeature(w.args({ scenarios: doc([ui1, cli1]) }), useams(w)), /mixes/);
   await assert.rejects(VF.verifyFeature(w.args({ config: { ...w.config, app: { ...w.config.app, ui: null } } }), useams(w)), /app\.ui is required/);
   const many = doc(Array.from({ length: 11 }, (_, i) => ({ ...ui1, id: `S-${i + 1}` })));
@@ -354,5 +361,93 @@ test('integration: real runUiScenario, fake claude, real tap and fake browser se
   const ev = path.join(w.fhReal, 'evidence', 'o__r', 'FEATURE-001', w.sha, 'S-1');
   assert.deepEqual(fs.readdirSync(ev).sort(), ['r1', 'r2', 'r3']);
   assert.deepEqual(fs.readdirSync(w.tmpRoot), [], 'every run temp removed');
+  assert.ok(!fs.existsSync(w.wt));
+});
+
+test('M1: a probe that matches the re-hashed tools tree lets verification run', async (t) => {
+  const w = await uworld(t, { scenarios: doc([ui1]) });
+  const r = await VF.verifyFeature(w.args(), useams(w, { serverArgv: undefined, browserTools: () => ({ ok: true, manifest: { sha256: 'c'.repeat(64) } }), probedToolsSha: () => 'c'.repeat(64) }));
+  assert.equal(r.verdict, 'pass');
+});
+
+// ---- integration with setup: a stateful app (final review I3) ------------------------------------------------------------------
+// The real runUiScenario on ui2 (setup, start '/projects'), the fake claude, the real tap and the fake browser server. The app keeps its
+// rows in a file (fake-ui-app.mjs), so they survive the app stop and start between run 1 and run 2.
+async function setupRig(t, w, { submit }) {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ui-verify-fake-')));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  fs.symlinkSync(path.join(FAKE, 'claude'), path.join(d, 'claude'));
+  const flog = path.join(d, 'log.jsonl');
+  fs.writeFileSync(path.join(d, 'fake.json'), JSON.stringify({ log: flog, evaluator: 'honest-pass' }));
+  const rowsFile = path.join(w.root, 'rows.json');
+  let app = null;
+  const seams = useams(w, {
+    runUiScenario: EV.runUiScenario,
+    runSession: (o) => S.runSession({ ...o, claudeBin: path.join(d, 'claude'), killGraceMs: 300 }),
+    serverArgv: ({ brun }) => ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', `HOME=${brun}/home`, `TMPDIR=${brun}`, process.execPath, FAKE_SERVER, '--output-dir', `${brun}/evidence`, ...(submit ? ['--submit'] : [])],
+    teardownGraceMs: 2000,
+    startSandboxed: () => { w.log.push(['start']); app = startStatefulApp({ port: w.port, file: rowsFile }); return { up: true, a: app }; },
+    waitReady: async (_, h) => { await h.a.listening; return true; },
+    stopApp: async (h) => { w.log.push(['stop']); await h.a.close(); h.up = false; },
+  });
+  const prompts = () => fs.readFileSync(flog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).stdinPrompt);
+  const rows = () => { try { return JSON.parse(fs.readFileSync(rowsFile, 'utf8')); } catch { return []; } };
+  return { seams, prompts, rows };
+}
+// The archived record of one evaluator run: its run token, outcome, tap calls and the persistence snapshot (the first snapshot after
+// the setup close).
+function runRecord(dir) {
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+  const log = TAP.readTapLog(path.join(dir, 'tap'));
+  assert.ok(log.ok, dir);
+  const calls = log.calls;
+  const close = calls.findIndex((c) => c.tool === 'browser_close');
+  const persist = calls.find((c, i) => i > close && close >= 0 && c.tool === 'browser_snapshot');
+  return { meta, calls, persist: persist ? fs.readFileSync(path.join(dir, 'tap', persist.snap), 'utf8') : null };
+}
+
+test('integration (setup, start /projects): two passes against a stateful app, each persistence snapshot holds its own run token', async (t) => {
+  const w = await uworld(t, { scenarios: doc([ui2]) });
+  const g = await setupRig(t, w, { submit: true });
+  const r = await VF.verifyFeature(w.args(), g.seams);
+  assert.equal(r.verdict, 'pass', JSON.stringify(r.doc?.results));
+  assert.deepEqual(r.doc.results, [{ id: 'S-2', covers: ['AC-2', 'EC-1'], status: 'pass', flaky: false }]);
+  assert.equal(r.sessions.length, 2); assert.equal(r.faults, 0);
+  const ev = path.join(w.fhReal, 'evidence', 'o__r', 'FEATURE-001', w.sha, 'S-2');
+  assert.deepEqual(fs.readdirSync(ev).sort(), ['r1', 'r2']);
+  const [one, two] = ['r1', 'r2'].map((n) => runRecord(path.join(ev, n)));
+  const [t1, t2] = [one.meta.run_token, two.meta.run_token];
+  assert.notEqual(t1, t2, 'a fresh run token per run');
+  for (const x of [t1, t2]) { assert.match(x, /^fx-[0-9a-f]{6}$/); assert.notEqual(x, CANARY); }
+  assert.ok(one.persist.includes(t1), 'run 1: its own token after the browser restart');
+  assert.ok(two.persist.includes(t2), 'run 2: its own token after the browser restart');
+  assert.ok(two.persist.includes(t1), 'run 1\'s row survived the app restart (stale rows are present, yet only the own token counts)');
+  // the start navigate is the scenario's start; ctx.canary reached the prompt as the run token only
+  for (const x of [one, two]) assert.ok(x.calls.find((c) => c.tool === 'browser_navigate').url.endsWith('/projects'));
+  const ps = g.prompts();
+  assert.equal(ps.length, 2);
+  assert.ok(ps[0].includes(t1) && !ps[0].includes(t2)); assert.ok(ps[1].includes(t2) && !ps[1].includes(t1));
+  for (const p of ps) assert.equal(p.includes(CANARY), false);
+  assert.equal(g.rows().length, 2, 'one stored row per run');
+  assert.equal(of(w.log, 'start').length, 2); assert.equal(of(w.log, 'stop').length, 2);
+  assert.ok(!fs.existsSync(w.wt));
+});
+
+test('integration (setup): rows kept only in the page (no POST) fault twice with content_unmatched and no verdict', async (t) => {
+  const w = await uworld(t, { scenarios: doc([ui2]) });
+  const g = await setupRig(t, w, { submit: false });
+  const e = await VF.verifyFeature(w.args(), g.seams).then(() => null, (x) => x);
+  assert.ok(e instanceof EV.EvaluatorFault, String(e));
+  assert.equal(e.faults, 2); assert.equal(e.sessions.length, 2);
+  assert.equal(V.readVerdict('o__r', 'FEATURE-001', w.sha), null);
+  const ev = path.join(w.fhReal, 'evidence', 'o__r', 'FEATURE-001', w.sha, 'S-2');
+  assert.deepEqual(fs.readdirSync(ev).sort(), ['r1', 'r2'], 'the retry is r2');
+  for (const n of ['r1', 'r2']) {
+    const x = runRecord(path.join(ev, n));
+    assert.deepEqual(x.meta.outcome, { error: 'content_unmatched' }, n);
+    assert.ok(x.persist !== null && !x.persist.includes(x.meta.run_token), `${n}: the token was only ever in the page`);
+  }
+  assert.deepEqual(g.rows(), [], 'nothing reached the server');
+  assert.equal(of(w.log, 'start').length, of(w.log, 'stop').length);
   assert.ok(!fs.existsSync(w.wt));
 });

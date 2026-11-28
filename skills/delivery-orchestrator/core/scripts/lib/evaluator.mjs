@@ -6,6 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { STATE_TOOLS, TAP_TOOLS, EVIDENCE_NAME, CALL_REFUSALS, WHY_SERVER_REQUEST, PROTOCOL_WHY, PGID_FILE, readTapLog } from './tap.mjs';
 import { renderPrompt, TAP_ENTRY } from './sessions.mjs';
+import { registerCleanup } from './proc.mjs';
 
 const MIB = 1048576;
 
@@ -211,8 +212,16 @@ function parseSnapLine(line) {
   const texts = [];
   if (k[2] !== undefined) texts.push(unquoteDouble(k[2]));
   if (value) texts.push(yamlScalar(value));
-  return { attrs, texts };
+  return { role: k[1], attrs, texts };
 }
+// Final review M3: controls whose name or value the evaluator itself can type. Their text never counts as the page showing the run token.
+const EDITABLE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
+// U40 presence and persistence: the run token is in the page text of a snapshot line (an aria line's name or value, editable
+// controls excluded). The `Page URL` / `Page Title` lines, console sections and anything else that is not an aria line never count.
+const pageTextHas = (text, token) => text.split('\n').some((l) => {
+  const p = parseSnapLine(l);
+  return p !== null && !EDITABLE_ROLES.has(p.role.toLowerCase()) && p.texts.some((t) => t.includes(token));
+});
 // U40 quote rule: the quote, whitespace-normalised, is inside the page text of a line whose own attributes carry [ref=<ref>].
 const quoteOnRefLine = (lines, ref, quote) => {
   const q = norm(quote), marker = `[ref=${ref}]`;
@@ -292,7 +301,7 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
   if (setup.length) {
     if (persist === null) return no('content_unmatched');
     const t = snapText(persist);
-    if (t === null || !t.includes(runToken)) return no('content_unmatched');
+    if (t === null || !pageTextHas(t, runToken)) return no('content_unmatched');
   }
   const fin = snapText(finalAt);
   if (fin === null) return no('content_unmatched');
@@ -302,7 +311,7 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
     const text = a ?? (typeof expect[i] === 'string' ? expect[i] : '');
     const bearing = text.includes(canary);
     if (a !== null) { if (bearing && fin.includes(runToken)) return no('content_unmatched'); continue; }
-    if (bearing && !fin.includes(runToken)) return no('content_unmatched');
+    if (bearing && !pageTextHas(fin, runToken)) return no('content_unmatched');
     const e = reply.expect[i];
     if (!quoteOnRefLine(finLines, e.ref, e.quote)) return no('content_unmatched');
   }
@@ -388,7 +397,10 @@ function archive({ evidenceRoot, evidence, tapDir, reply, meta }) {
 // ctx: { fh, canary, origin, startUrl, port, viewport, evidenceRoot, settingsFile, timeoutS, maxTurns, model, prefix, seams }
 //   (timeoutS is already clipped to the verification's time left, U29).
 // seams: { makeRunTemp, removeRunTemp, keepRunTemp, runSession, beforeSession, onSession, shouldAbort, serverArgv, profileText,
-//   recordGroup, recordMarker, killGroup, survivorPids, newRunToken, teardownGraceMs }.
+//   recordGroup, recordMarker, killGroup, survivorPids, newRunToken, teardownGraceMs, holdLock, registerCleanup }.
+// holdLock (optional, the lock's hold): taken before the session and released only once teardown confirmed that nothing carrying
+// brun survived, so a release on exit or signal mid-session keeps the lock's group and marker record for the next start to sweep.
+// registerCleanup (default proc's): the server group's SIGKILL is an exit and signal cleanup from the moment its pgid is read.
 // Order of judgement: interruption (usage limit, stop), tool surface, STEERED (U45: before the reply is even parsed, so a steered run
 // with a malformed reply is still `fail`), other session failures, stream checks, the reply, then the evidence.
 export async function runUiScenario(sc, ctx) {
@@ -415,14 +427,19 @@ export async function runUiScenario(sc, ctx) {
   writePrivate(mcpConfig, JSON.stringify({ mcpServers: { browser: { command: process.execPath, args: [TAP_ENTRY, tapConfig] } } }));
 
   // U41 step 1: the server's group goes into the lock as soon as the tap names it.
-  let pgid = null; let groupError = null;
+  let pgid = null; let groupError = null; let dropKill = null;
   const readPgid = () => {
     if (pgid) return;
     let j; try { j = JSON.parse(fs.readFileSync(path.join(tapDir, PGID_FILE), 'utf8')); } catch { return; }
     if (!Number.isInteger(j?.pgid) || j.pgid <= 1) return;
     pgid = j.pgid;
+    const g = pgid;
+    // Final review I1: on Ctrl-C, SIGTERM or SIGHUP, proc's killAll SIGKILLs the claude group (the tap with it) and runs the cleanups;
+    // the server's group is detached from the tap, so only this cleanup stops it.
+    try { dropKill = (s.registerCleanup ?? registerCleanup)(() => { s.killGroup(g, 'SIGKILL'); }); } catch { /* teardown below still runs */ }
     try { s.recordGroup(pgid); } catch (e) { groupError = e; }
   };
+  const unhold = s.holdLock ? s.holdLock() : null;
   const watch = setInterval(readPgid, PGID_POLL_MS);
   const startedMs = Date.now();
   let r = null; let endedMs = startedMs; let escaped = false;
@@ -446,12 +463,15 @@ export async function runUiScenario(sc, ctx) {
     }
     const until = Date.now() + SURVIVOR_WAIT_MS;
     for (;;) {
-      const sv = s.survivorPids([brun], { sandbox: [brun] });
+      let sv;
+      try { sv = s.survivorPids([brun], { sandbox: [brun] }); } catch { escaped = true; break; } // a scan that cannot run is an escape
       for (const pid of sv.killable) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
       if (sv.ok && sv.pids.size === 0) break;
       if (Date.now() >= until) { escaped = true; break; }
       await sleepMs(200);
     }
+    try { dropKill?.(); } catch { /* not registered */ }
+    if (!escaped) { try { unhold?.(); } catch { /* the lock keeps the record: swept at the next start */ } }
   }
   const session = usageEntry('evaluator', r);
   try { s.onSession?.(session); } catch { /* recording is the caller's; it must not skip the judgement */ }

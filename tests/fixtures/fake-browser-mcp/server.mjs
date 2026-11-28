@@ -7,6 +7,7 @@
 //   reloads the page (a form submit standing in for the page's own script)
 //   --grandchild-clean   start a detached grandchild with an EMPTY environment and cwd /, whose argv still names --output-dir
 //   (Chromium's argv names its profile dir): the sweep cannot kill it, the survivor scan must report it
+//   --linger   do not exit when stdin closes (only a kill of its group stops it)
 //   --notify   send notifications/message and notifications/tools/list_changed right after initialize
 //   --chromium blocked | leak:<name>[,<name>]   pretend to run the fixture page's probe script (fetch_port, img_port, fetch_public, file_fetch,
 //   file_nav): every probe reports blocked, except the leaked ones, which report reached (fetch_port/img_port also really connect).
@@ -161,4 +162,6 @@ process.stdin.on('data', (d) => {
     if (line.trim()) { let m; try { m = JSON.parse(line); } catch { continue; } handle(m); }
   }
 });
-process.stdin.on('end', () => process.exit(0));
+// --linger: stay alive after stdin closes (a server that does not exit on EOF, A6 unmeasured): only a group kill stops it.
+if (has('--linger')) process.stdout.on('error', () => {}); // an EPIPE after the tap died must not end it either
+process.stdin.on('end', () => { if (has('--linger')) { setInterval(() => {}, 1 << 30); return; } process.exit(0); });

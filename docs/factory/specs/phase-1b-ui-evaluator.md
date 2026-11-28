@@ -309,6 +309,7 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
   - **Presence.** For each presence expectation whose text contains the canary, the final snapshot must contain the run token.
   - **Absence.** For each absence expectation whose text contains the canary, the final snapshot must **not** contain the run token. This is deterministic, so absence entries need no quote. A quote would prove nothing about an absence.
   - **Quotes.** Each presence expectation's `quote` must appear verbatim, after whitespace normalisation, in the final snapshot, on a line that carries that expectation's `[ref=<ref>]` marker.
+  - **Page text (final review M3).** For the persistence and presence checks, the run token must be in the page text of a snapshot line: an aria line's name or value. The `Page URL` and `Page Title` lines, console sections and editable controls (`textbox`, `searchbox`, `combobox`, `spinbutton`), whose text the evaluator can type itself, never count. The absence check still uses the whole capture, which is the conservative direction.
   - **Truncation.** A persistence or final snapshot over the 1 MiB capture cap is `content_unmatched`.
 
   This does not prove the meaning is right; see "What the deterministic checks do not catch".
@@ -622,3 +623,9 @@ Every finding of the second review was accepted. Where the fix differs from the 
 - **E1:** the mini-probe has 5 **bad** cases (3 decoys, adding the steps-echo) plus the good one. This makes "4 of the 5 bad cases" literal; the review listed 1 stub, 1 wrong and 2 decoys, which is only 4 bad cases.
 - **E4:** `factory evidence` prints paths under `FACTORY_HOME`. This departs from the "IDs and counts only" output rule, and is accepted for this person-facing command only: the builder cannot run `factory`, and no file contents are printed.
 
+
+## Final review rulings (Slice 1)
+
+- **I1:** the browser server's group SIGKILL is an exit and signal cleanup from the moment its pgid is read, and the lock is *held* (not released) until teardown confirms nothing carrying the browser run temp survived. A driver that is signalled mid-session therefore leaves its lock file, with the recorded group and marker, for the next start to take over and sweep (U41, U55), instead of deleting the record on release.
+- **I2:** a `ci_passed` budget raise never checks builder turns. Verification uses none, and each later fix round is checked before its builder session.
+- **M3:** fixed within U40 rather than recorded as a residual: the persistence and presence token checks read page text only (see U40, "Page text"). A same-origin page that echoes a URL query or typed value into ordinary page text is still the "values echoed client-side" residual above.

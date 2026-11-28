@@ -275,6 +275,9 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
   const mine = (d) => d.token === token && d.pid === pid && d.start === start;
   const ownsFile = (p) => { try { const r = readLock(p); return r.state === 'ok' && mine(r.doc); } catch { return false; } };
   let released = false;
+  // Open holds (hold()): a browser teardown not yet confirmed. A release while one is open keeps the lock file, so its recorded
+  // groups and markers survive an exit or signal for the next start to sweep (it takes the stale lock over: U41, U55).
+  const holds = new Set();
   // Removes only what this acquire created: its temp files, the takeover marker when it is ours, the lock when it is ours.
   const release = () => {
     if (released) return false;
@@ -282,6 +285,7 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
     unregister();
     rmQuiet(newPath); rmQuiet(tmpPath);
     if (ownsFile(marker)) rmQuiet(marker);
+    if (holds.size) return false; // an unconfirmed teardown: the record stays
     if (!ownsFile(file)) return false; // never remove someone else's lock
     rmQuiet(file);
     return true;
@@ -385,6 +389,8 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
       update((d) => ({ ...d, orphans: d.orphans.filter((g) => keep.has(g.pgid)) }));
       return out;
     },
+    // Returns an idempotent unhold: call it once the teardown it covers is confirmed.
+    hold() { const h = {}; holds.add(h); return () => { holds.delete(h); }; },
     release,
   };
 }

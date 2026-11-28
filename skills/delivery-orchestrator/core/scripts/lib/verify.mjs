@@ -33,7 +33,7 @@ import { runCliScenario } from './clicheck.mjs';
 import { readVerdict, writeVerdict, verdictMatches, validVerdict, verdictPath } from './verdict.mjs';
 import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAssertion, validUiShape, newCanary } from './scenarios.mjs';
 import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
-import { browserStatus, checkBrowserTools, browserServerArgv, browserProfileText } from './browser.mjs';
+import { browserStatus, checkBrowserTools, probedToolsSha, browserServerArgv, browserProfileText } from './browser.mjs';
 import { runSession, materialiseSettings, MCP_TOOL_PREFIX } from './sessions.mjs';
 import { isLocalUrl, cliCommandProblem } from './config.mjs';
 import { FEATURE_ID } from './queue.mjs';
@@ -148,6 +148,7 @@ const DEFAULT_SEAMS = {
   runSession,
   browserStatus: () => browserStatus(factoryHome()),
   browserTools: () => checkBrowserTools(factoryHome()),
+  probedToolsSha: () => probedToolsSha(factoryHome()),
   evaluatorSettings: (fh) => materialiseSettings('evaluator', { factoryHome: fh }),
   beforeSession: () => null,
   onSession: () => {},
@@ -409,6 +410,8 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     if (!s.serverArgv || !s.profileText) {
       uiTools = s.browserTools();
       if (!uiTools?.ok) throw new Error('needs browser: the browser tools are not installed or not trusted; refusing to verify ui scenarios');
+      const probed = s.probedToolsSha();
+      if (typeof probed !== 'string' || uiTools.manifest?.sha256 !== probed) throw new Error('needs browser: the browser tools changed since factory browser --check (the saved probe is stale); refusing to verify ui scenarios');
     }
   }
   if (await listening()) throw new Error(`port ${plan.port} is already in use (127.0.0.1 or ::1): refusing to verify while another process listens there`);
@@ -478,6 +481,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
           serverArgv: s.serverArgv ?? (({ brun, origin, viewport, profileText }) => browserServerArgv({ tools, profileText, brun, origin, viewport })),
           profileText: s.profileText ?? (({ brun, port }) => browserProfileText({ brun, port, tools })),
           recordGroup: s.recordGroup, recordMarker: s.recordMarker, killGroup: s.killGroup, survivorPids: s.survivorPids, teardownGraceMs: s.teardownGraceMs,
+          ...(s.holdLock ? { holdLock: s.holdLock } : {}), ...(s.registerCleanup ? { registerCleanup: s.registerCleanup } : {}),
           newRunToken: () => { const t = s.newRunToken(); runTokens.push(t); return t; },
         },
       };

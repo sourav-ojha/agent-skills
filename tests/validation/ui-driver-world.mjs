@@ -22,6 +22,14 @@ export const UI_TWO = JSON.stringify({ scenarios: [
   { id: 'S-1', covers: ['AC-1'], kind: 'ui', steps: ['Open the items page'], expect: ['The items heading is shown', { absent: 'A row named {{CANARY}}' }] },
   { id: 'S-2', covers: ['EC-1'], kind: 'ui', start: '/', steps: ['Open the items page'], expect: [{ absent: 'An error about hidden-ui-zeta' }] },
 ] });
+// A scenario with setup against a stateful app (ui: STATEFUL_UI): the canary in setup and in a presence expectation, so the run token
+// must reach the server (the persistence snapshot after the browser restart) and the final page (U40). The fake page cannot show the
+// token unless the fake browser server POSTs the typed row (--submit) to the app, which keeps it in a file across app restarts.
+export const UI_SETUP_STRINGS = ['Add a row named', 'Open the rows page', 'is listed on the page'];
+export const UI_SETUP = JSON.stringify({ scenarios: [
+  { id: 'S-1', covers: ['AC-1', 'EC-1'], kind: 'ui', start: '/', setup: ['Add a row named {{CANARY}}'], steps: ['Open the rows page'], expect: ['A row named {{CANARY}} is listed on the page'] },
+] });
+export const STATEFUL_UI = Object.freeze({ stateful: true, server: ['--submit'] });
 // A saved browser probe that is current for this FACTORY_HOME and version: a fake tools tree, and every sha from browserShas().
 export function proveBrowser(w) {
   const dir = BR.browserToolsDir(w.fhome, BVER);
@@ -31,12 +39,12 @@ export function proveBrowser(w) {
   fs.mkdirSync(path.join(w.fhome, 'probes'), { recursive: true, mode: 0o700 });
   fs.writeFileSync(BR.probeFile(w.fhome), JSON.stringify({ ts: new Date().toISOString(), mcp_version: BVER, ...shas, ok: true }), { mode: 0o600 });
 }
-export async function uworld(t, { reply = UI_ONE, ids = ['FEATURE-001'], evaluator = 'honest-pass', plan, app = {}, config = {}, probe = true, test: extraTest = {}, scenarios = true } = {}) {
+export async function uworld(t, { reply = UI_ONE, ids = ['FEATURE-001'], evaluator = 'honest-pass', plan, app = {}, config = {}, probe = true, test: extraTest = {}, ui = {}, scenarios = true } = {}) {
   const port = await freePort();
   const cfg = { ...BASE_CONFIG, ...config, app: { start: ['node', 'app.mjs'], base_url: `http://127.0.0.1:${port}`, ready: { url: `http://127.0.0.1:${port}/` }, ui: { entry: '/' }, ...app } };
   const specs = Object.fromEntries(ids.map((id, i) => [id, `Items ${i + 1}`]));
   const w = world(t, { config: cfg, specs, fake: { author: Object.fromEntries(ids.map((id) => [id, reply])), evaluator, toolDelayMs: 20, plan: plan ?? Object.fromEntries(ids.map((id) => [id, [good(id)]])) },
-    test: { ui: { port }, browserVersion: BVER, ...extraTest } });
+    test: { ui: { port, ...ui }, browserVersion: BVER, ...extraTest } });
   for (const id of ids) fs.writeFileSync(path.join(w.work, `.product/features/${id}.md`), uspec(id, specs[id]));
   w.sh(w.work, 'add', '-A'); w.sh(w.work, 'commit', '-q', '-m', 'ui specs'); w.sh(w.work, 'push', '-q', 'origin', 'main');
   readiness(w);

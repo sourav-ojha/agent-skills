@@ -23,7 +23,7 @@ import { gitSafeOpts, gitEnv, verifyGitConfig, checkRepoMetadata, checkNoReplace
 import { parseConfig, CONFIG_PATH, remoteHost } from './lib/config.mjs';
 import { FEATURE_ID, ACTIVE, transition, frontmatter, discover, buildQueue, runStop } from './lib/queue.mjs';
 import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/criteria.mjs';
-import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve, newCanary, checkRepoKey, scenariosHash } from './lib/scenarios.mjs';
+import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve, newCanary, checkRepoKey, scenariosHash, SCEN_ID } from './lib/scenarios.mjs';
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
@@ -469,7 +469,7 @@ export async function killLeftovers(ctx) {
 //     now (the verification cap and the day cap); either ends verification as VerifyInterrupted before the session starts.
 //   onSession: the session's usage goes to f.sessions (role evaluator) and the daily usage store as each one ends (U32).
 //   shouldAbort / abortPollMs: sessionStop. recordGroup / recordMarker: the lock (the browser server's group, U41; each browser run
-//   temp, U55). runSession: the account home and environment of the builder's sessions. browserStatus: this FACTORY_HOME.
+//   temp, U55). holdLock: the lock's hold, so an exit or signal mid-session keeps that record for the next start to sweep. runSession: the account home and environment of the builder's sessions. browserStatus: this FACTORY_HOME.
 // deps.verifySeams (tests) override any of them.
 export function verifySeamsFor(ctx, f = null) {
   const given = ctx.deps.verifySeams || {};
@@ -485,6 +485,7 @@ export function verifySeamsFor(ctx, f = null) {
     shouldAbort: sessionStop(ctx).shouldAbort, abortPollMs: STOP_POLL_MS,
     recordGroup: (pgid) => ctx.lock.recordGroup(pgid),
     recordMarker: (dir) => ctx.lock.recordMarker(dir),
+    holdLock: () => ctx.lock.hold(),
     runSession: (o) => (ctx.deps.runSession || runSession)({ ...o, home: ctx.deps.home || defaultHome(ctx.env), baseEnv: ctx.env, now: ctx.deps.clock.now() }),
     browserStatus: () => browserNow(ctx),
   } : {};
@@ -1571,7 +1572,7 @@ export async function cmdRun(ctx) {
 // goes back to the step it was parked in (deliver unhold --to <budget_hold.from>). building and fixing are marked interrupted, so the
 // run continues the step from the branch; ci_passed (the verification cap, U48) verifies the same PR head again. Bare ID: the base
 // policy's caps once more (the first raise doubles them); ID=N: the token cap is N (for ci_passed, the verification cap), the rest
-// unchanged. A ci_passed raise raises verify_tokens only. The checks use the filtered usage: builder tokens and non-evaluator turns
+// unchanged. A ci_passed raise raises verify_tokens only and is never refused for builder turns. The checks use the filtered usage: builder tokens and non-evaluator turns
 // against the builder caps, evaluator tokens against the verification cap (evaluator turns never count toward the turn cap).
 // planRaise only checks (it refuses, with the queue unchanged, for any other feature or a cap that would not help); applyRaise writes.
 function planRaise(ctx, spec) {
@@ -1592,7 +1593,8 @@ function planRaise(ctx, spec) {
     const caps = { tokens: cur.tokens, turns: cur.turns, verify_tokens: m[2] !== undefined ? Number(m[2]) : cur.verify_tokens + orig.verify_tokens };
     const usedV = verifyUsage(f);
     const what = `the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) is not above what it used (verify_tokens ${usedV})`;
-    if (caps.turns <= used.turns) refuse(`the turn cap of ${f.id} (${caps.turns}) is not above what its builder used (turns ${used.turns})`, `raise both caps from a builder hold: factory run --raise-budget ${f.id}`);
+    // No builder turn check here (final review I2): verification uses no builder turns, a builder session can overshoot the turn cap
+    // (enforceBudget checks before a session only), and a later fix round is checked before its builder session anyway.
     if (caps.verify_tokens <= usedV) refuse(what, `pass a larger cap: factory run --raise-budget ${f.id}=<tokens>, or factory run --raise-budget ${f.id}`);
     // A cap the U48 preflight would park again at once does not help either.
     let nUi = 0;
@@ -1927,7 +1929,6 @@ export function cmdStatus(ctx) {
 // FACTORY_HOME/evidence/, with its evidence file names. Never a file's contents (the page text and the reply stay in those files, for
 // the person to open). No lock, no clone.
 const RUN_DIR = /^r([1-9]\d{0,2})$/;
-const SCEN_DIR = /^S-[1-9]\d{0,3}$/;
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export function cmdEvidence(ctx) {
   const id = ctx.args.rest[0];
@@ -1942,7 +1943,8 @@ export function cmdEvidence(ctx) {
   const word = (w) => (typeof w === 'string' && /^[a-z_]{1,32}$/.test(w) ? w : 'unknown');
   let n = 0;
   ctx.out(`${id} evidence at ${sha.slice(0, 7)}`);
-  for (const sc of ls(path.join(root, sha)).filter((x) => SCEN_DIR.test(x))) {
+  // Every scenario id the lint accepts (SCEN_ID; final review M8: S-0 and S-01 were skipped before).
+  for (const sc of ls(path.join(root, sha)).filter((x) => SCEN_ID.test(x))) {
     const runs = ls(path.join(root, sha, sc)).filter((x) => RUN_DIR.test(x)).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
     for (const r of runs) {
       const dir = path.join(root, sha, sc, r);

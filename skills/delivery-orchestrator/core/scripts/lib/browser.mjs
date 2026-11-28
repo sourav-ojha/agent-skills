@@ -147,6 +147,12 @@ export function saveBrowserProbe(fh, { manifestSha, version = BROWSER_TOOLS.mcpV
   return doc;
 }
 
+// The tools manifest sha the saved probe checked, or null (final review M1: the verifier compares it with the tree it re-hashes).
+export function probedToolsSha(fh = factoryHome()) {
+  const p = readProbe(fh);
+  return typeof p?.tools_manifest_sha256 === 'string' ? p.tools_manifest_sha256 : null;
+}
+
 // Current only when the version and every sha match the code (and, with `rehash`, the tools tree) now.
 export function browserStatus(fh = factoryHome(), { rehash = false, version = BROWSER_TOOLS.mcpVersion, shaOpts = {} } = {}) {
   const no = { ok: false, why: 'needs browser' };

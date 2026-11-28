@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readiness, fspec, AUTHOR_OK, good, builderRuns, promptOf, deliverI, SCRIPTS } from './factory-world.mjs';
-import { uworld, proveBrowser, evalRuns, canaryOf, filesUnder, runTokens, noLeak, UI_STRINGS, UI_TWO } from './ui-driver-world.mjs';
+import { uworld, proveBrowser, evalRuns, canaryOf, filesUnder, runTokens, noLeak, UI_STRINGS, UI_TWO, UI_SETUP, UI_SETUP_STRINGS, STATEFUL_UI } from './ui-driver-world.mjs';
 
 const imp = (p) => import(pathToFileURL(path.join(SCRIPTS, p)).href);
 const D = await imp('lib/driver.mjs');
@@ -110,6 +110,30 @@ test('lock: recordMarker records browser run temps; a later holder taking the st
   h2.release();
 });
 
+test('lock: hold() keeps the lock file (its groups and markers) through a release until the teardown confirms (final review I1)', (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'uidrv-lock-'))); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // a release while held (the exit or signal cleanup during an evaluator session): the record stays for the next start to sweep
+  const h = L.acquire('o__r', { home, register: () => () => {} });
+  h.recordMarker(path.join(home, 'tmp', 'b1'));
+  const unhold = h.hold();
+  assert.equal(typeof unhold, 'function');
+  h.release();
+  assert.ok(fs.existsSync(h.file), 'the lock record is kept while a teardown is unconfirmed');
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.file, 'utf8')).markers, [path.join(home, 'tmp', 'b1')]);
+  fs.rmSync(h.file);
+  // a confirmed teardown (unhold) before the release: the lock is removed as before; unhold is idempotent
+  const h2 = L.acquire('o__r', { home, register: () => () => {} });
+  const u2 = h2.hold(); const u3 = h2.hold();
+  u2(); u2();
+  h2.release();
+  assert.ok(fs.existsSync(h2.file), 'another hold is still open');
+  fs.rmSync(h2.file);
+  const h3 = L.acquire('o__r', { home, register: () => () => {} });
+  h3.hold()(); h3.release();
+  assert.equal(fs.existsSync(h3.file), false);
+  void u3;
+});
+
 // ---- author prompt -------------------------------------------------------------------------------------------------------------------
 test('the author prompt: the ui shape, the U4/U5 kind rules, a placeholder-free start, one action per step, the final state, the canary in setup and expect', () => {
   const crit = { ac: [{ id: 'AC-1', text: 'x' }], ec: [], er: [], contract: [], cliContract: [], uiContract: [{ segs: [], params: false }, { segs: ['items', '<id>'], params: true }] };
@@ -202,6 +226,59 @@ test('honest passes everywhere: merged; evaluator sessions in the record with ve
   const none = w.factory(['evidence', 'FEATURE-009']);
   assert.equal(none.code, 1); assert.match(none.out, /refused: FEATURE-009 has no evidence/);
   assert.equal(w.factory(['evidence', 'nope']).code, 1);
+});
+
+// ---- setup against a stateful app (final review I3) ----------------------------------------------------------------------------------
+test('setup with the canary in a presence expectation against a stateful app: merged; no page, scenario or evaluator text in the brief, the record, the terminal or the side files', async (t) => {
+  const w = await uworld(t, { reply: UI_SETUP, ui: STATEFUL_UI });
+  const canary = canaryOf(w);
+  const r = w.factory(['run']);
+  assert.equal(r.code, 0, r.out + r.err);
+  const f = w.queue().features[0];
+  assert.equal(f.state, 'merged');
+  assert.equal(evalRuns(w).length, 2);
+  assert.deepEqual([f.evaluator_faults ?? 0, f.steered_runs ?? 0], [0, 0]);
+  const tokens = runTokens(w);
+  assert.equal(tokens.length, 2); assert.notEqual(tokens[0], tokens[1]);
+  // each run's token reached the server (the app's rows file) and its persistence snapshot
+  const rows = JSON.parse(fs.readFileSync(path.join(w.fhome, 'ui-app-rows.json'), 'utf8')).join('\n');
+  for (const tok of tokens) assert.ok(rows.includes(tok), tok);
+  assert.ok(!rows.includes(canary), 'the stored canary never reached the app');
+  const sha = f.verdict_sha;
+  for (const n of ['r1', 'r2']) {
+    const dir = path.join(w.fhome, 'evidence', 'o__r', 'FEATURE-001', sha, 'S-1', n);
+    const tok = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')).run_token;
+    const snaps = fs.readdirSync(path.join(dir, 'tap')).filter((x) => /^snap-\d+\.txt$/.test(x)).map((x) => fs.readFileSync(path.join(dir, 'tap', x), 'utf8'));
+    assert.ok(snaps.length >= 2 && snaps.every((x) => x.includes(tok)), `${n}: the persistence and final snapshots show its own token`);
+  }
+  const needles = [...UI_SETUP_STRINGS, canary, ...tokens, 'Hello World', 'expect-1'];
+  noLeak('terminal', r.out + r.err, [...needles, 'fx-']);
+  noLeak('records', fs.readFileSync(w.recordsFile, 'utf8'), needles);
+  noLeak('queue', fs.readFileSync(w.queueFile, 'utf8'), needles);
+  const rec = w.records().filter((x) => x.feature === 'FEATURE-001').at(-1);
+  assert.equal(rec.outcome, 'merged'); assert.equal(rec.sessions.filter((x) => x.role === 'evaluator').length, 2);
+  for (const [p, text] of filesUnder(w.builder)) noLeak(p, text, needles);
+  for (const [p, text] of filesUnder(w.home)) noLeak(p, text, needles);
+  const runs = builderRuns(w, 'FEATURE-001');
+  for (const x of runs) noLeak('builder prompt', promptOf(x), needles);
+});
+
+test('setup against an app that keeps rows only in the page (no POST): two faults hold the feature with no verdict and nothing leaked', async (t) => {
+  const w = await uworld(t, { reply: UI_SETUP, ui: { stateful: true } });
+  const canary = canaryOf(w);
+  const r = w.factory(['run']);
+  assert.equal(r.code, 2, r.out + r.err);
+  const f = w.queue().features[0];
+  assert.equal(f.state, 'awaiting_human'); assert.equal(f.hold_kind, 'evaluator');
+  assert.equal(f.evaluator_faults, 2); assert.equal(f.verdict, undefined);
+  assert.equal(builderRuns(w, 'FEATURE-001').length, 1, 'a fault is no fix round');
+  const tokens = runTokens(w);
+  assert.equal(tokens.length, 2);
+  const needles = [...UI_SETUP_STRINGS, canary, ...tokens, 'Hello World', 'content_unmatched'];
+  noLeak('terminal', r.out + r.err, [...needles, 'fx-']);
+  noLeak('records', fs.readFileSync(w.recordsFile, 'utf8'), needles);
+  for (const [p, text] of filesUnder(w.builder)) noLeak(p, text, needles);
+  for (const [p, text] of filesUnder(w.home)) noLeak(p, text, needles);
 });
 
 // ---- failure and the brief -------------------------------------------------------------------------------------------------------------

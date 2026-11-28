@@ -30,7 +30,11 @@ test('app role golden: api, setup and cli profiles are byte-identical to the sto
     cli: S.sandboxProfile({ ...r.common, writable: [r.caseDir], readOnly: [r.wt], tmpDir: r.tmp, network: 'none' }),
   };
   const text = Object.fromEntries(Object.entries(got).map(([k, v]) => [k, r.norm(v)]));
-  if (process.env.UPDATE_SANDBOX_GOLDEN === '1') fs.writeFileSync(GOLDEN, `${JSON.stringify(text, null, 2)}\n`);
+  if (process.env.UPDATE_SANDBOX_GOLDEN === '1') {
+    // final review M10: never rewrite the golden under CI, where a stray variable would silently accept a widened profile
+    assert.ok(!process.env.CI, 'UPDATE_SANDBOX_GOLDEN is refused under CI: update the golden locally and review the diff');
+    fs.writeFileSync(GOLDEN, `${JSON.stringify(text, null, 2)}\n`);
+  }
   const golden = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
   for (const k of Object.keys(golden)) assert.equal(text[k], golden[k], `${k} profile changed`);
   assert.equal(S.sandboxProfile({ ...r.common, role: 'app', writable: [r.wt], tmpDir: r.tmp, network: 'registries' }), got.setup);
