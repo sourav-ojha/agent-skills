@@ -99,7 +99,13 @@
       "Bash(*factory.mjs*)",
       "Bash(*deliver.mjs*)",
       "WebFetch",
-      "WebSearch"
+      "WebSearch",
+      "Read(~/Library/Caches/claude-cli-nodejs/**)",
+      "Read(/{{HOME}}/Library/Caches/claude-cli-nodejs/**)",
+      "Read(~/.cache/claude-cli-nodejs/**)",
+      "Read(/{{HOME}}/.cache/claude-cli-nodejs/**)",
+      "Read(~/.claude*/logs/**)",
+      "Read(/{{CLAUDE_DIR}}/logs/**)"
     ]
   },
   "disableAllHooks": true,
@@ -158,7 +164,13 @@
         "~/.claude*/.credentials.json",
         "{{CLAUDE_DIR}}/.credentials.json",
         "~/.claude*/history.jsonl",
-        "{{CLAUDE_DIR}}/history.jsonl"
+        "{{CLAUDE_DIR}}/history.jsonl",
+        "~/Library/Caches/claude-cli-nodejs",
+        "{{HOME}}/Library/Caches/claude-cli-nodejs",
+        "~/.cache/claude-cli-nodejs",
+        "{{HOME}}/.cache/claude-cli-nodejs",
+        "~/.claude*/logs",
+        "{{CLAUDE_DIR}}/logs"
       ],
       "denyWrite": [
         "{{FACTORY_HOME}}",

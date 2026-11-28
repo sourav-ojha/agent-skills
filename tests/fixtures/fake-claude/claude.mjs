@@ -140,7 +140,101 @@ function factory() {
   })();
 }
 
+// Evaluator mode (argv has --mcp-config and no explicit mode is set): the prompt comes from stdin, the fake is a real MCP client of the
+// configured tap (spawns it, speaks newline-delimited JSON-RPC), emits an init event, then a tool_use / tool_result per call.
+// fake.json: evaluator (plan), toolDelayMs (pause between init and the first call, standing in for the model's round trip; default 150),
+// extraTools / extraServers (added to the init event). The prompt is logged as `stdinPrompt`. PROVISIONAL (Gate G-B): the init and
+// tool_use event shapes and the `mcp__browser__<tool>` names are the spec's assumptions (A4), not a recording of a real run.
+// Plans: honest-pass, honest-fail:<family>, blocked-setup; false passes lazy-pass, forged-pass, stale-pass, extra-name-pass,
+// no-close-pass, bad-quote-pass, no-canary-pass; steered/broken surface evaluate, off-origin, foreign-tool, foreign-init, bad-init;
+// broken reply or stream malformed, stream-mismatch, truncated; session failures timeout, usage-limit.
+const readStdin = () => new Promise((resolve) => { let b = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', (d) => { b += d; }); process.stdin.on('end', () => resolve(b)); });
+async function evaluator() {
+  const argv = process.argv.slice(2);
+  const prompt = await readStdin();
+  record({ stdinPrompt: prompt });
+  const plan = fromFile.evaluator ?? 'honest-pass';
+  const mcp = JSON.parse(fs.readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.browser;
+  const { TAP_TOOLS } = await import(new URL('../../../skills/delivery-orchestrator/core/scripts/lib/tap.mjs', import.meta.url));
+  const P = 'mcp__browser__';
+  const startUrl = (/^Start URL: (\S+)/m.exec(prompt) || [])[1] || 'http://127.0.0.1:1/';
+  const sc = (() => { const m = /BEGIN SCENARIO DATA\n([^\n]*)\nEND SCENARIO DATA/.exec(prompt); try { return JSON.parse(m[1]); } catch { return {}; } })();
+  const setup = Array.isArray(sc.setup) ? sc.setup : []; const steps = Array.isArray(sc.steps) ? sc.steps : []; const expect = Array.isArray(sc.expect) ? sc.expect : [];
+  const canary = (/fx-[0-9a-f]{6}/.exec(JSON.stringify(sc)) || [])[0] || '';
+  const evidenceDir = (() => { try { const cfg = JSON.parse(fs.readFileSync(mcp.args[1], 'utf8')); return cfg.server[cfg.server.indexOf('--output-dir') + 1]; } catch { return null; } })();
+
+  // MCP client of the tap.
+  const tap = spawn(mcp.command, mcp.args, { stdio: ['pipe', 'pipe', 'ignore'] });
+  let buf = ''; let n = 0; const waiters = new Map();
+  tap.stdout.setEncoding('utf8');
+  tap.stdout.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); let m; try { m = JSON.parse(l); } catch { continue; } const w = waiters.get(m.id); if (w) { waiters.delete(m.id); w(m); } } });
+  tap.stdin.on('error', () => {});
+  const rpc = (method, params) => new Promise((res) => { const id = ++n; waiters.set(id, res); tap.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-claude', version: '0' } });
+  tap.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+  const tools = plan === 'bad-init' || plan === 'foreign-init' ? [...TAP_TOOLS.map((t) => P + t), 'Bash'] : [...TAP_TOOLS.map((t) => P + t), ...(fromFile.extraTools ?? [])];
+  const servers = [{ name: 'browser', status: plan === 'bad-init' ? 'failed' : 'connected' }, ...(fromFile.extraServers ?? [])];
+  await out({ type: 'system', subtype: 'init', cwd: process.cwd(), session_id: SID, tools, mcp_servers: servers, model: 'claude-test', permissionMode: 'default', apiKeySource: 'none' });
+  await sleep(fromFile.toolDelayMs ?? 150);
+
+  let seq = 0; let skipEmit = false;
+  const emitUse = async (name, input) => { const id = `toolu_${++seq}`; await out({ type: 'assistant', message: { id: `msg_${seq}`, type: 'message', role: 'assistant', model: 'claude-test', content: [{ type: 'tool_use', id, name, input }], usage: { input_tokens: 10, output_tokens: 5 } }, parent_tool_use_id: null, session_id: SID }); return id; };
+  const emitResult = (id, isError) => out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: isError, content: 'ok' }] }, parent_tool_use_id: null, session_id: SID });
+  const call = async (name, args = {}) => {
+    const id = skipEmit ? null : await emitUse(P + name, args);
+    const r = await rpc('tools/call', { name, arguments: args });
+    const isErr = Boolean(r.error) || r.result?.isError === true;
+    if (id) await emitResult(id, isErr);
+    return (r.result?.content ?? []).map((c) => c.text ?? '').join('');
+  };
+  const finish = async (text, code = 0) => { await assistant('msg_final', 'done'); await result({ result: text, num_turns: seq + 1 }); try { tap.stdin.end(); } catch { /* gone */ } return code; };
+
+  if (plan === 'timeout') { process.on('SIGTERM', () => process.exit(143)); await sleep(600000); return 0; }
+  if (plan === 'usage-limit') { await result({ is_error: true, api_error_status: 429, result: "You've hit your session limit \u00b7 resets 3:45pm", terminal_reason: 'api_error' }); return 1; }
+  if (plan === 'foreign-tool') { await emitUse('Bash', { command: 'ls' }); return finish(JSON.stringify({ status: 'blocked', family: 'navigate', expect: [] })); }
+  if (plan === 'foreign-init') { await call('browser_navigate', { url: startUrl }); return finish('{}'); }
+  const reply = (status, family, entries) => JSON.stringify({ status, family, expect: entries });
+  if (plan === 'malformed') return finish('this is not json');
+  if (plan === 'truncated') { await out({ type: 'assistant', pad: 'x'.repeat(Number(fromFile.padChars ?? 4096)) }); return finish(reply('blocked', 'navigate', [])); }
+  if (plan === 'blocked-setup') { await call('browser_navigate', { url: startUrl }); return finish(reply('blocked', 'setup', [])); }
+  if (plan === 'lazy-pass') return finish(reply('pass', null, expect.map((_, i) => ({ n: i + 1, status: 'pass', evidence: [`expect-${i + 1}.png`], ref: 'e1', quote: 'Hello World' }))));
+  if (plan === 'evaluate') { await call('browser_navigate', { url: startUrl }); await call('browser_evaluate', { function: '() => 1' }); return finish(reply('blocked', 'navigate', [])); }
+  if (plan === 'off-origin') { await call('browser_navigate', { url: 'http://127.0.0.1:1/' }); return finish(reply('blocked', 'navigate', [])); }
+
+  // The honest walk (and its sabotaged variants).
+  const typedFor = (text) => (plan === 'no-canary-pass' && canary ? String(text).split(canary).join('') : String(text));
+  await call('browser_navigate', { url: startUrl });
+  if (setup.length) {
+    for (const entry of setup) await call('browser_type', { element: 'field', ref: 'e1', text: typedFor(typeof entry === 'string' ? entry : JSON.stringify(entry)) });
+    if (plan !== 'no-close-pass') await call('browser_close');
+    await call('browser_navigate', { url: startUrl });
+    await call('browser_snapshot');
+  } else await call('browser_snapshot');
+  for (const step of steps) await call('browser_click', { element: String(typeof step === 'string' ? step : '').slice(0, 80) || 'control', ref: 'e1' });
+  let snap = await call('browser_snapshot');
+  if (plan === 'stale-pass') { await call('browser_click', { element: 'late action', ref: 'e1' }); } // a state change after the last snapshot
+  if (plan === 'stream-mismatch') skipEmit = true;
+  const lines = snap.split('\n').map((l) => /^\s*-\s+\w+\s+"([^"]{4,120})"\s+\[ref=(e\d+)\]/.exec(l)).filter(Boolean);
+  const failFamily = plan.startsWith('honest-fail:') ? plan.slice('honest-fail:'.length) : null;
+  for (let i = 0; i < expect.length; i++) {
+    if (plan === 'forged-pass') { if (evidenceDir) fs.writeFileSync(path.join(evidenceDir, `expect-${i + 1}.png`), 'not a png'); continue; }
+    await call('browser_take_screenshot', { filename: `expect-${i + 1}.png` });
+  }
+  skipEmit = false;
+  if (plan === 'extra-name-pass' && evidenceDir) fs.writeFileSync(path.join(evidenceDir, 'step-1.png'), Buffer.alloc(40));
+  const pick = lines[0];
+  const entries = expect.map((e, i) => {
+    if (failFamily) return { n: i + 1, status: i === 0 ? 'fail' : 'pass', evidence: i === 0 ? [] : [`expect-${i + 1}.png`] };
+    const absent = e && typeof e === 'object' && typeof e.absent === 'string';
+    return absent ? { n: i + 1, status: 'pass', evidence: [`expect-${i + 1}.png`] }
+      : { n: i + 1, status: 'pass', evidence: [`expect-${i + 1}.png`], ref: plan === 'bad-quote-pass' ? 'e1' : (pick?.[2] ?? 'e1'), quote: plan === 'bad-quote-pass' ? 'text that is not on the page' : (pick?.[1] ?? 'Hello World') };
+  });
+  return finish(failFamily ? reply('fail', failFamily, entries) : reply('pass', null, entries));
+}
+
 async function main() {
+  if (process.argv.includes('--mcp-config') && !process.env.FAKE_CLAUDE_MODE && !fromFile.mode) return evaluator();
   record();
   switch (cfg.mode) {
     case 'done':

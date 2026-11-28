@@ -19,7 +19,7 @@ const HOST_TOKENS = [/AskUserQuestion/, /\bTask tool\b/, /mcp__/, /\$ARGUMENTS/,
 // Exemption from the host-token check ONLY, for files whose subject is the Claude Code runtime itself: the factory's
 // `claude -p` session runner and the settings files it passes to Claude Code (they must name its config dir layout, e.g.
 // the memory file). Narrowest list: exact skill-relative paths, nothing else in those skills is exempt.
-const HOST_TOKEN_EXEMPT = { 'delivery-orchestrator': ['core/scripts/lib/sessions.mjs', 'core/settings/builder.json', 'core/settings/author.json'] };
+const HOST_TOKEN_EXEMPT = { 'delivery-orchestrator': ['core/scripts/lib/sessions.mjs', 'core/settings/builder.json', 'core/settings/author.json', 'core/settings/evaluator.json'] };
 const SECRET_PATTERNS = [/AKIA[0-9A-Z]{16}/, /ghp_[A-Za-z0-9]{30,}/, /sk-[A-Za-z0-9]{32,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/];
 
 // Imported (first-party legacy) and vendored (third-party) skills get the spec-level checks only: they are not written to this repo's
