@@ -479,7 +479,8 @@ test('specFromBase: base validation and non-regular entries', () => {
 const LIB = path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib');
 const sc = await import(path.join(LIB, 'scenarios.mjs'));
 
-const crit = () => cr.extractCriteria(SPEC);
+// A UI contract is listed so the api plus ui fixture is allowed (U4); the spec text itself is unchanged.
+const crit = () => ({ ...cr.extractCriteria(SPEC), uiContract: [{ segs: [''], params: false }] });
 const CAN = 'fx-7f3a9c';
 const allIds = ['AC-1', 'AC-2', 'EC-1', 'EC-2', 'ER-1'];
 const goodDoc = () => ({
@@ -489,7 +490,7 @@ const goodDoc = () => ({
   scenarios: [
     { id: 'S-1', covers: ['AC-1', 'EC-2'], kind: 'api', setup: [{ method: 'POST', path: '/api/projects', body: { name: `Alpha ${CAN}` } }],
       request: { method: 'GET', path: '/api/projects?limit=5' }, assert: [{ status: 200 }] },
-    { id: 'S-2', covers: ['AC-2', 'EC-1', 'ER-1'], kind: 'ui', setup: [`Create a project named '${CAN}'`], steps: ['Open the page'], expect: ['It is listed'] },
+    { id: 'S-2', covers: ['AC-2', 'EC-1', 'ER-1'], kind: 'ui', setup: [`Create a project named '${CAN}'`], steps: ['Open the page'], expect: [`It is listed as '${CAN}'`] },
   ],
 });
 const lint = (d, c = crit(), h = cr.criteriaHash(crit().sections)) => sc.lintScenarios(d, c, h);
@@ -561,7 +562,7 @@ test('lintScenarios: canary must appear in scenario data of at least one scenari
   const d = goodDoc();
   d.scenarios[0].setup[0].body.name = 'Alpha'; d.scenarios[1].setup = ['plain'];
   assert.equal(lint(d).ok, false);
-  const e = goodDoc(); e.scenarios[1].setup = ['plain']; // still present in the api scenario only
+  const e = goodDoc(); delete e.scenarios[1].setup; e.scenarios[1].expect = ['It is listed']; // canary still present in the api scenario only
   assert.equal(lint(e).ok, true);
   const f = goodDoc(); f.canary = 'fx-zz';
   assert.equal(lint(f).ok, false);

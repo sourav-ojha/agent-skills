@@ -8,13 +8,15 @@ import { world, readiness, fspec, BASE_CONFIG, AUTHOR_OK, good, builderRuns, pro
 
 const CLI_CONFIG = { ...BASE_CONFIG, app: { cli: { command: ['node', './cli.mjs'], timeout_s: 10 } } };
 const cliSpec = (id, title) => fspec(id, title).replace(/## HTTP contract[\s\S]*$/, '## CLI contract\n\n- `seo about`\n- `seo about --json`\n');
+// A spec whose only contract is a UI contract: ui scenarios lint clean only against one (U4).
+const uiSpec = (id, title) => fspec(id, title).replace(/## HTTP contract[\s\S]*$/, '## UI contract\n\n- `/`\n');
 const bothSpec = (id, title) => `${cliSpec(id, title)}\n## HTTP contract\n\n- \`GET /api/items\`\n- \`POST /api/items\`\n`;
 const cliReply = JSON.stringify({ scenarios: [
   { id: 'S-1', covers: ['AC-1'], kind: 'cli', setup: { files: [{ path: 'in.txt', text: 'cli-hidden-xyz fx-000000' }] }, run: { args: ['about', '--json'] }, assert: [{ exit: 0 }, { stdout: { contains: 'cli-expected-value' } }] },
   { id: 'S-2', covers: ['EC-1'], kind: 'cli', run: { args: ['about'] }, assert: [{ exit: 0 }] },
 ] });
 const uiReply = JSON.stringify({ scenarios: [
-  { id: 'S-1', covers: ['AC-1'], kind: 'ui', setup: ['fx-000000'], steps: ['open'], expect: ['see'] },
+  { id: 'S-1', covers: ['AC-1'], kind: 'ui', setup: ['fx-000000'], steps: ['open'], expect: ['see fx-000000'] },
   { id: 'S-2', covers: ['EC-1'], kind: 'ui', steps: ['open'], expect: ['see'] },
 ] });
 
@@ -52,6 +54,7 @@ test('factory scenarios: cli scenarios without app.cli are stored as unverifiabl
 
 test('factory scenarios: ui scenarios are stored unverifiable (ui scenarios); factory run refuses them and --only runs the other feature', (t) => {
   const w = world(t, { config: CLI_CONFIG, fake: { author: { 'FEATURE-001': CANARY_FIX(uiReply), 'FEATURE-002': AUTHOR_OK } } });
+  put(w, { 'FEATURE-001': uiSpec('FEATURE-001', 'One') });
   readiness(w);
   const s = w.factory(['scenarios']);
   assert.equal(s.code, 0, s.out + s.err);
@@ -67,6 +70,7 @@ test('factory scenarios: ui scenarios are stored unverifiable (ui scenarios); fa
 test('factory run --only starts a feature with verifiable scenarios while another is unverifiable', (t) => {
   const cfg = { ...BASE_CONFIG, app: { start: ['node', 'x.mjs'], base_url: 'http://127.0.0.1:3000', ready: { url: 'http://127.0.0.1:3000/' } } };
   const w = world(t, { config: cfg, fake: { author: { 'FEATURE-001': CANARY_FIX(uiReply), 'FEATURE-002': AUTHOR_OK }, plan: { 'FEATURE-002': [good('FEATURE-002')] } } });
+  put(w, { 'FEATURE-001': uiSpec('FEATURE-001', 'One') });
   readiness(w);
   const s = w.factory(['scenarios']);
   assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(ui scenarios\)/);
