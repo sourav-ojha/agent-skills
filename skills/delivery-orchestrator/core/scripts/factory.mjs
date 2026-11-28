@@ -36,6 +36,7 @@ import { requiredStatusChecks } from './lib/readiness.mjs';
 import { readJson, writeJsonAtomic } from './lib/factoryhome.mjs';
 import { loadLocalConfig } from './lib/localconfig.mjs';
 import { CLASSIFIER_STATUS } from './lib/limits.mjs';
+import { browserCheck, saveBrowserProbe } from './lib/browser.mjs';
 import { addUsage, dayUsage, featureUsage, UsageError } from './lib/usage.mjs';
 import { checkBudget } from './lib/budget.mjs';
 import { addAttention, listAttention, resolveAttention } from './lib/attention.mjs';
@@ -65,7 +66,7 @@ class WipFailed extends Error {}
 const refuse = (msg, fix) => { throw new Refusal(msg, fix); };
 
 // ---- argv -----------------------------------------------------------------------------------------------------------------------
-const BOOL = new Set(['continue', 'now', 'json']);
+const BOOL = new Set(['continue', 'now', 'json', 'check']);
 export function parseArgs(argv) {
   const opt = {}; const pos = [];
   for (let i = 0; i < argv.length; i++) {
@@ -1781,12 +1782,30 @@ export function cmdStatus(ctx) {
   return 0;
 }
 
+// ---- browser (U28) -----------------------------------------------------------------------------------------------------------------
+// factory browser --check: the machine self-test of the UI evaluator's browser tools. No repository, no lock, no model. It prints states and
+// fixed problem lines only; on success it saves FACTORY_HOME/probes/browser.json, which `factory run` reads.
+export async function cmdBrowser(ctx) {
+  if (ctx.args.opt.check !== true) refuse('nothing to do', 'run: factory browser --check');
+  ctx.fh = homeDir(ctx.env);
+  const r = await (ctx.deps.browserCheck ?? browserCheck)({ fh: ctx.fh }, ctx.deps.browserSeams ?? {});
+  if (r.ok) {
+    saveBrowserProbe(ctx.fh, { manifestSha: r.manifestSha, version: r.version, now: new Date(ctx.deps.clock.now()) });
+    ctx.out(`browser: ok (mcp ${clean(r.version, 40)})`);
+    return 0;
+  }
+  ctx.out('browser: not ready');
+  for (const p of r.problems) { ctx.out(`problem: ${clean(p.why, 200)}`); ctx.out(`fix: ${clean(p.fix, 600)}`); }
+  return 1;
+}
+
 // ---- entry -------------------------------------------------------------------------------------------------------------------------
 const HELP = `usage: factory scenarios [--only IDS] [--approve ID --by NAME] [--dir D] [--base B]
        factory run [--only IDS] [--limit N] [--continue] [--raise-budget ID[=TOKENS]] [--dir D] [--base B]
        factory stop [--now] [--dir D]       stop the running factory run (graceful: after the current step; --now: also the CI wait)
-       factory status [--json] [--dir D]    run state, features, usage against caps, next resume time, attention`;
-export const COMMANDS = { scenarios: cmdScenarios, run: cmdRun, stop: cmdStop, status: cmdStatus };
+       factory status [--json] [--dir D]    run state, features, usage against caps, next resume time, attention
+       factory browser --check              self-test the UI evaluator's browser tools and save the probe (no repository needed)`;
+export const COMMANDS = { scenarios: cmdScenarios, run: cmdRun, stop: cmdStop, status: cmdStatus, browser: cmdBrowser };
 const NO_LOCK = new Set(['stop', 'status']); // they identify the repository but take no lock and never touch the clone
 
 export async function main(argv, deps = {}) {
@@ -1796,7 +1815,7 @@ export async function main(argv, deps = {}) {
     const { cmd } = ctx.args;
     if (!cmd || cmd === 'help') { ctx.out(HELP); return cmd ? 0 : 1; }
     if (!COMMANDS[cmd]) refuse(`unknown command "${String(cmd).slice(0, 20)}"`, HELP);
-    if (NO_LOCK.has(cmd)) prepareLight(ctx); else prepare(ctx);
+    if (cmd === 'browser') { /* no repository */ } else if (NO_LOCK.has(cmd)) prepareLight(ctx); else prepare(ctx);
     return await COMMANDS[cmd](ctx);
   } catch (e) {
     const out = ctx?.out || ((l) => process.stdout.write(`${l}\n`));

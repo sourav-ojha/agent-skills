@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // Fake Playwright-like MCP server (newline-delimited JSON-RPC over stdio). No browser, no network except fetching pages for snapshots.
 // Options: --sampling --instructions --big N --grandchild --stderr --record FILE --output-dir DIR --pidfile FILE
+//   --chromium blocked | leak:<name>[,<name>]   pretend to run the fixture page's probe script (fetch_port, img_port, fetch_public, file_fetch,
+//   file_nav): every probe reports blocked, except the leaked ones, which report reached (fetch_port/img_port also really connect).
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 
 const argv = process.argv.slice(2);
 const has = (f) => argv.includes(f);
@@ -46,6 +49,21 @@ function png2x2() {
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 
+const chromium = val('--chromium');
+const leaks = new Set(chromium?.startsWith('leak:') ? chromium.slice(5).split(',') : []);
+let probes = null; // [[name, blocked|reached]] after a navigate to a page that holds a probe plan
+async function runProbes(page) {
+  const m = /<script type="application\/json" id="probe-plan">([^<]*)<\/script>/.exec(page);
+  if (!chromium || !m) { probes = null; return; }
+  const plan = JSON.parse(m[1]);
+  probes = [];
+  for (const name of ['fetch_port', 'img_port', 'fetch_public', 'file_fetch']) {
+    const url = plan[name === 'img_port' ? 'img_port' : name];
+    const hit = leaks.has(name);
+    if (hit && (name === 'fetch_port' || name === 'img_port')) await new Promise((r) => { http.get(url, (res) => { res.resume(); res.on('end', r); }).on('error', r); });
+    probes.push([name, hit ? 'reached' : 'blocked']);
+  }
+}
 let html = '';
 let typed = [];
 let url = 'about:blank';
@@ -58,6 +76,7 @@ function snapshot() {
     if (text) lines.push(`- ${ROLES[m[1].toLowerCase()]} "${text}" [ref=e${++n}]`);
   }
   for (const t of typed) lines.push(`- textbox "${t}" [ref=e${++n}]`);
+  if (probes) { for (const [k, v] of probes) lines.push(`- listitem "probe:${k}:${v}" [ref=e${++n}]`); lines.push(`- listitem "probes:done" [ref=e${++n}]`); }
   let out = `### Page state\n- Page URL: ${url}\n### Snapshot\n\`\`\`yaml\n${lines.join('\n')}\n\`\`\``;
   if (big > 0) out = out.padEnd(big, ' x');
   return big > 0 ? out.slice(0, big) : out;
@@ -68,8 +87,10 @@ async function callTool(name, args) {
   switch (name) {
     case 'browser_navigate': {
       url = String(args.url);
+      if (url.startsWith('file:') && leaks.has('file_nav')) { try { html = `<p>${fs.readFileSync(new URL(url), 'utf8').trim()}</p>`; typed = []; probes = null; return text(`### Page state\n- Page URL: ${url}`); } catch { /* falls through to the failure below */ } }
       try { html = await (await fetch(url)).text(); } catch (e) { return text(`navigate failed: ${e.message}`, true); }
       typed = [];
+      await runProbes(html);
       return text(`### Page state\n- Page URL: ${url}`);
     }
     case 'browser_snapshot': return text(snapshot());
@@ -80,7 +101,7 @@ async function callTool(name, args) {
       fs.writeFileSync(f, png2x2());
       return text(`### Result\n- [Screenshot](${path.basename(f)})`);
     }
-    case 'browser_close': html = ''; typed = []; url = 'about:blank'; return text('closed');
+    case 'browser_close': probes = null; html = ''; typed = []; url = 'about:blank'; return text('closed');
     default: return text(`ok ${name}`);
   }
 }

@@ -13,6 +13,7 @@
 //   frozen: true                       sleep never advances the fake clock (a clock that never reaches the wait's end).
 //   classifierReal: true               treat the usage-limit classifier as validated (lets config.json turn wait_for_reset on).
 //   timeoutS: <s>                      overrides every builder session's timeout (timeout tests; the policy minimum is 60 s).
+//   browserCheck: { ok, version, problems }  stub the `factory browser --check` self-test (no browser is ever started here).
 // Always: notifications are recorded to FACTORY_HOME/notify.log ("<event> <count>") instead of osascript; keep-awake is recorded to
 // FACTORY_HOME/awake.log (its argv) instead of spawning caffeinate, with the platform reported as darwin.
 // The local bare origin is reached through a per-process url.<path>.insteadOf (GIT_CONFIG_* in this process's env), passed to the
@@ -66,6 +67,7 @@ const deps = {
   platform: 'darwin',
   netGitOpts: { extraEnv, allowFile: true },
   verifyFeature: verifyStub,
+  ...(cfg.browserCheck ? { browserCheck: async () => ({ ok: cfg.browserCheck.ok, problems: cfg.browserCheck.problems || [], manifestSha: 'a'.repeat(64), version: cfg.browserCheck.version }) } : {}),
   ciArgs: cfg.ciArgs || ['--interval', '0', '--grace', '0', '--timeout', '1'],
   afterAction: (act) => { if (cfg.killAfter && act === cfg.killAfter) process.kill(process.pid, 'SIGKILL'); },
 };
