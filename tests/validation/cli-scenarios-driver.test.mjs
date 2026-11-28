@@ -52,18 +52,18 @@ test('factory scenarios: cli scenarios without app.cli are stored as unverifiabl
   assert.equal(w.sessions().filter((s) => !s.argv.includes('--tools')).length, 0, 'no builder session started');
 });
 
-test('factory scenarios: ui scenarios are stored unverifiable (ui scenarios); factory run refuses them and --only runs the other feature', (t) => {
+test('factory scenarios: ui scenarios without app.start are stored unverifiable (needs app.start); factory run refuses them', (t) => {
   const w = world(t, { config: CLI_CONFIG, fake: { author: { 'FEATURE-001': CANARY_FIX(uiReply), 'FEATURE-002': AUTHOR_OK } } });
   put(w, { 'FEATURE-001': uiSpec('FEATURE-001', 'One') });
   readiness(w);
   const s = w.factory(['scenarios']);
   assert.equal(s.code, 0, s.out + s.err);
-  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(ui scenarios\)/);
+  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(needs app\.start\)/); // ui set, config has only app.cli
   assert.match(s.out, /FEATURE-002 scenarios: stored \(2\), approved: auto, unverifiable \(needs app\.start\)/); // api set, config has only app.cli
   const run = w.factory(['run']);
   assert.equal(run.code, 1, run.out + run.err);
-  assert.match(run.out + run.err, /refused: FEATURE-001 has scenarios the verifier cannot run \(ui scenarios\)/);
-  assert.match(run.out + run.err, /fix: UI scenarios need Phase 1b; re-author the feature's scenarios as api or cli/);
+  assert.match(run.out + run.err, /refused: FEATURE-001 has scenarios the verifier cannot run \(needs app\.start\)/);
+  assert.match(run.out + run.err, /fix: set app\.start, app\.base_url and app\.ready on the base branch/);
   assert.equal(w.sessions().filter((x) => !x.argv.includes('--tools')).length, 0);
 });
 
@@ -73,7 +73,7 @@ test('factory run --only starts a feature with verifiable scenarios while anothe
   put(w, { 'FEATURE-001': uiSpec('FEATURE-001', 'One') });
   readiness(w);
   const s = w.factory(['scenarios']);
-  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(ui scenarios\)/);
+  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(needs app\.ui\)/);
   assert.ok(!/FEATURE-002 scenarios: .*unverifiable/.test(s.out), s.out);
   const run = w.factory(['run', '--only', 'FEATURE-002']);
   assert.ok(!/cannot run/.test(run.out + run.err), run.out + run.err);

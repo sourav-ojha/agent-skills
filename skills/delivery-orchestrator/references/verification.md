@@ -1,6 +1,6 @@
 # Verification gate (factory Phase 1a)
 
-A feature merges only when hidden scenarios the builder never saw pass against its running app, on the exact commit being merged. Phase 1a covers API scenarios and CLI scenarios ([below](#cli-scenarios)); UI scenarios need the Phase 1b evaluator and are refused (below). The driver that runs all of this: [factory-driver.md](factory-driver.md). Spec: `docs/factory/specs/phase-1-verification-gate.md` in this repository.
+A feature merges only when hidden scenarios the builder never saw pass against its running app, on the exact commit being merged. Phase 1a covers API scenarios and CLI scenarios ([below](#cli-scenarios)); UI scenarios (Phase 1b) run through the UI evaluator: two checked browser sessions per scenario, inside the same app run phase (spec: `docs/factory/specs/phase-1b-ui-evaluator.md`). The driver that runs all of this: [factory-driver.md](factory-driver.md). Spec: `docs/factory/specs/phase-1-verification-gate.md` in this repository.
 
 Code: `core/scripts/lib/scenarios.mjs` (format, lint, approval), `core/scripts/lib/criteria.mjs` (criteria hash), `core/scripts/lib/verify.mjs` (verification run, symptom brief, `factory/verified`), `core/scripts/lib/apicheck.mjs` (API checks), `core/scripts/lib/clicheck.mjs` (CLI checks), `core/scripts/lib/verdict.mjs`, `core/scripts/lib/antigaming.mjs` (G1-G5), `core/scripts/lib/sandbox.mjs` (untrusted-code sandbox).
 
@@ -111,11 +111,12 @@ Limits (`CLI_LIMITS`): `run.args` up to 64 strings of 4096 characters, no NUL; `
 
 | Reason | Meaning | Fix |
 |---|---|---|
-| `ui scenarios` | any `ui` scenario (Phase 1b) | re-author as `api` or `cli` |
-| `mixed kinds` | `api` and `cli` in one set | one kind per feature |
+| `mixed kinds` | `cli` together with `api` or `ui` in one set | all `api`, all `cli`, all `ui`, or `api` plus `ui` |
 | `mixed contracts` | the spec has both an HTTP and a CLI contract | give the spec one contract |
 | `needs app.cli` | a `cli` set and no usable `app.cli` on the base | set `app.cli` |
-| `needs app.start` | an `api` set and no startable app on the base | set `app.start`, `base_url`, `ready` |
+| `needs app.start` | an `api` or `ui` set and no startable app on the base | set `app.start`, `base_url`, `ready` |
+| `needs app.ui` | a set with `ui` scenarios and no `app.ui` on the base | set `app.ui` (`{"entry": "/"}`) |
+| `needs browser` | a set with `ui` scenarios and no current browser check | run `factory browser --check` |
 | `no scenarios` | no runnable scenarios | re-run `factory scenarios` |
 
 `factory run` refuses at start (exit 1, with a `fix:` line) when a picked feature is unverifiable, instead of building it and holding it at verification. The check applies to a **new run**; resuming (`--continue`) does not repeat it. Use `--only` to run the other features.
@@ -133,7 +134,7 @@ Spec excerpt: `## CLI contract` with `` - `seo about --json` `` and AC-1 "prints
 Started by the driver at `ci_passed`, for the commit CI passed (`ci_sha`), after it checked that no builder process survives. Needs `app.start`, a local `app.base_url` with a port, and `app.ready` (`url` on the same port, or `log_pattern`) in the base config.
 
 1. A stored verdict for this sha with matching hashes and `pass` is reused (no run).
-2. Refuses (throws) when: the sandbox is unavailable; the app port is in use on 127.0.0.1 or `::1`; the base ref or sha is missing in the driver clone; any scenario is `kind: ui` (1b); there are no API scenarios or more than 1000; `criteria_hash` is not current; a leftover worktree still has a live process.
+2. Refuses (throws) when: the sandbox is unavailable; the app port is in use on 127.0.0.1 or `::1`; the base ref or sha is missing in the driver clone; a set with `ui` scenarios has no `app.ui`, no current browser check or more than 10 `ui` scenarios; there are no API scenarios or more than 1000; `criteria_hash` is not current; a leftover worktree still has a live process.
 3. `git worktree add` at `FACTORY_HOME/work/<repo-key>/<ID>-<sha>/`, from the driver clone.
 4. Setup phase: `app.setup` in the sandbox (worktree and run temp writable; network TCP 80/443 to any host except localhost, plus name resolution, so LAN and cloud-metadata addresses stay reachable: known gap). A failed setup makes every scenario `blocked`.
 5. Run phase, per scenario, twice: `app.seed`, `app.start`, wait for ready, run the scenario, then `app.stop` and a process-group kill. Network: the app port on localhost only. A failed seed, an app that never gets ready or dies mid-scenario makes that run `blocked`. Both runs must pass; disagreement is `fail` with `flaky: true`.

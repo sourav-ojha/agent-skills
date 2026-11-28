@@ -692,11 +692,12 @@ export function unverifiableWhy(ctx, doc, bc) {
   return v.ok ? null : v.why;
 }
 const UNVERIFIABLE_FIX = {
-  'ui scenarios': 'UI scenarios need Phase 1b; re-author the feature\'s scenarios as api or cli (reopen the spec if it has no HTTP or CLI contract)',
-  'mixed kinds': 'a feature\'s scenarios must be all api or all cli; give the spec one contract and re-author',
+  'mixed kinds': 'a feature\'s scenarios must be all api, all cli, all ui, or api plus ui; give the spec one contract and re-author',
   'mixed contracts': 'a feature\'s scenarios must be all api or all cli; give the spec one contract and re-author',
   'needs app.cli': 'set app.cli in .product/delivery.json on the base branch',
   'needs app.start': 'set app.start, app.base_url and app.ready on the base branch',
+  'needs app.ui': 'set app.ui (for example {"entry": "/"}) with app.start, app.base_url and app.ready on the base branch',
+  'needs browser': 'run factory browser --check (install the browser tools first if it says so)',
   'no scenarios': 're-run factory scenarios',
 };
 // The first picked feature whose current scenarios the verifier cannot run: { id, why } or null (refused at run start).

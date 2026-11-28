@@ -12,7 +12,7 @@ const DELIVER = path.join(SK, 'core', 'scripts', 'deliver.mjs');
 const FAKE_GH = path.join(REPO, 'tests', 'validation', 'fixtures-gh', 'gh.mjs');
 
 test('verification: defaults', () => {
-  assert.deepEqual(c.defaults().verification, { required: false, scenario_approval: 'auto', session_timeout_s: { builder: 1800, author: 900 }, max_turns: { builder: 200, author: 40 }, model: { builder: null, author: null }, test_globs: [] });
+  assert.deepEqual(c.defaults().verification, { required: false, scenario_approval: 'auto', session_timeout_s: { builder: 1800, author: 900, evaluator: 900 }, max_turns: { builder: 200, author: 40, evaluator: 60 }, model: { builder: null, author: null, evaluator: null }, test_globs: [] });
   assert.deepEqual(c.parseConfig({}).config.verification, c.defaults().verification);
   assert.deepEqual(c.parseConfig({ verification: {} }).errors, []);
 });
@@ -21,9 +21,9 @@ test('verification: valid values parse and merge over defaults', () => {
   assert.deepEqual(errors, []);
   assert.equal(config.verification.required, true);
   assert.equal(config.verification.scenario_approval, 'human');
-  assert.deepEqual(config.verification.session_timeout_s, { builder: 60, author: 900 });
-  assert.deepEqual(config.verification.max_turns, { builder: 200, author: 1000 });
-  assert.deepEqual(config.verification.model, { builder: 'opus', author: null });
+  assert.deepEqual(config.verification.session_timeout_s, { builder: 60, author: 900, evaluator: 900 });
+  assert.deepEqual(config.verification.max_turns, { builder: 200, author: 1000, evaluator: 60 });
+  assert.deepEqual(config.verification.model, { builder: 'opus', author: null, evaluator: null });
   assert.deepEqual(config.verification.test_globs, ['tests/**/*.test.mjs']);
 });
 test('verification: rejects bad values and unknown keys', () => {
@@ -1004,7 +1004,8 @@ test('verifyFeature: input validation (ids, sha, base ref, config, UI scenarios,
     [{ baseRef: 'refs/remotes/origin/../x' }, /base ref/], [{ git: null }, /git/], [{ criteriaHash: 'x' }, /criteria hash/],
     [{ scenarios: vscenarios({ criteria_hash: `sha256:${'9'.repeat(64)}` }) }, /criteria_hash is not current/],
     [{ scenarios: vscenarios({ scenarios: [] }) }, /no api scenarios/],
-    [{ scenarios: vscenarios({ scenarios: [...vscenarios().scenarios, { id: 'S-3', covers: ['AC-3'], kind: 'ui', steps: ['a'], expect: ['b'] }] }) }, /UI scenarios/],
+    // Phase 1b: an api+ui set needs app.ui (and a current browser check, see ui-scenarios-verify)
+    [{ scenarios: vscenarios({ scenarios: [...vscenarios().scenarios, { id: 'S-3', covers: ['AC-3'], kind: 'ui', steps: ['a'], expect: ['b'] }] }) }, /app\.ui is required/],
     [{ scenarios: vscenarios({ scenarios: [{ ...vscenarios().scenarios[0], covers: ['nope'] }] }) }, /covers/],
     [{ config: { ...w.config, app: { ...app, base_url: null } } }, /base_url/],
     [{ config: { ...w.config, app: { ...app, base_url: 'http://example.com:80' } } }, /base_url/],
