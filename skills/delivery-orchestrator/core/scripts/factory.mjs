@@ -530,13 +530,14 @@ async function pauseFor(ctx, untilMs, pause) {
 // One author session: an empty directory under FACTORY_HOME/run/, no tools, the spec items passed by the driver.
 // An invalid first reply (unparseable or rejected by the lint) gets ONE more session whose prompt carries the lint problem lines
 // (scenario ids and shapes only), through the same budget, usage and stop checks. An error of the first session is not retried.
-const RETRY_HEADER = 'Your previous reply was rejected for the problems below. Return a corrected full set of scenarios (the whole JSON object again, not a patch).';
+const RETRY_HEADER = 'A previous attempt at this task was rejected for the problems below. The previous reply is not shown. Return a complete new set of scenarios (the whole JSON object) that avoids them.';
+// The retry note: the header and at most 20 problem lines of at most 200 characters (ids and shapes only; never the earlier reply).
+export const retryNote = (problems) => `\n${RETRY_HEADER}\n${problems.slice(0, 20).map((p) => clean(p, 200)).filter(Boolean).map((l) => `- ${l}`).join('\n')}\n`;
 async function authorOne(ctx, spec, bc) {
   const first = await authorOnce(ctx, spec, bc, '');
   if (first.status !== 'invalid') return first;
   if (stopRequested(ctx)) return { status: 'error', kind: 'stopped' };
-  const lines = first.problems.slice(0, 20).map((p) => clean(p, 200)).filter(Boolean);
-  return authorOnce(ctx, spec, bc, `\n${RETRY_HEADER}\n${lines.map((l) => `- ${l}`).join('\n')}\n`);
+  return authorOnce(ctx, spec, bc, retryNote(first.problems));
 }
 async function authorOnce(ctx, spec, bc, extra) {
   const budget = enforceBudget(ctx, null, 'author');
@@ -868,7 +869,23 @@ function builderRoot(ctx) {
   return real;
 }
 // One line of an error for the terminal, with every path replaced by <path> (as the top-level handler does).
-export const redactLine = (e) => clean(String(e?.message || e).split('\n')[0], 400).replace(/(?:[A-Za-z]:)?(?:\/[^/:'"\n]+(?=\/))*\/[^\s/:'"]+\/?/g, '<path>').replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200);
+// The clean(..., 400) cap is what bounds the path regexes (quadratic on uncapped input): do not remove it.
+// A path whose last segment has no dot and is followed by a space is redacted up to the next colon, quote or end of line (it may
+// hold a space: "/Users/John Smith"); a last segment with an extension ends the path ("/a/file.txt now").
+const redactPaths = (t) => t.replace(/((?:[A-Za-z]:)?(?:\/[^/:'"\n]+(?=\/))*\/[^\s/:'"]+\/?)([^:'"\n]*)/g, (m, p, rest) => {
+  const last = p.replace(/\/$/, '').split('/').pop();
+  return rest.startsWith(' ') && !last.includes('.') ? '<path>' : `<path>${redactPaths(rest)}`;
+});
+export const redactLine = (e) => redactPaths(clean(String(e?.message || e).split('\n')[0], 400).replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]*@\S*/gi, '<url>')).replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200);
+// The cause of a failed deliver: deliver's `error:` line, else its first non-empty line, redacted. A refused feature branch keeps its
+// (safe) name, so the remedy in references/factory-driver.md can be followed.
+export function causeLine(output) {
+  const lines = String(output || '').split('\n').filter((l) => l.trim());
+  const line = (lines.find((l) => /^error:/.test(l)) || lines[0] || '').replace(/^error:\s*/, '');
+  const m = /^(.*?\bbranch )(\S+)( already exists locally.*)$/.exec(line);
+  if (m && /^[A-Za-z0-9._/-]{1,120}$/.test(m[2])) return `${redactLine(m[1]).trim()} ${m[2]} ${redactLine(m[3])}`.slice(0, 260);
+  return redactLine(line);
+}
 const LEFTOVER_FIX = 'a process still names the builder clone or its run dir in its arguments, environment (PWD, OLDPWD) or working directory: end it, and start factory from a shell that never changed into the clone';
 const SETTINGS_FIX = 'run factory with a HOME whose settings.json (in its .claude folder) holds only the allowed keys ($schema, model, env, permissions.deny, cleanupPeriodDays, includeCoAuthoredBy, and enabledPlugins and sandbox only when empty): a dedicated factory home, logged in to claude and gh. Logging in to claude in the factory home can add keys such as `theme`; after login reset the `settings.json` in that home\'s `.claude` folder to `{}` (references/factory-driver.md, "Before the first run")';
 const survivors = (ctx, markers) => (ctx.deps.survivors || scanSurvivors)(markers);
@@ -1542,10 +1559,8 @@ async function execute(ctx, q, f, act, last = null) {
       const d = deliver(ctx, 'next');
       if (d.code !== 0) {
         ctx.out('stopped: deliver next failed');
-        // deliver prints its refusal as `error: <why>` (stderr), after status lines: that line when present, else the first non-empty line.
-        const lines = String(d.output || '').split('\n').filter((l) => l.trim());
-        const cause = (lines.find((l) => /^error:/.test(l)) || lines[0] || '').replace(/^error:\s*/, '');
-        if (cause) ctx.out(`cause: ${redactLine(cause)}`);
+        const cause = causeLine(d.output);
+        if (cause) ctx.out(`cause: ${cause}`);
         return { end: 2 };
       }
       if (d.json?.done) return { end: 0 };

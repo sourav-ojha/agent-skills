@@ -5,10 +5,10 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 ## [Unreleased]
 
 ### Fixed (delivery-orchestrator: factory hardening from the first cli bench run)
-- `factory scenarios`: an author reply that is unparseable or rejected by the lint gets one more author session (per feature, per command) whose prompt adds the lint problem lines (scenario ids and shapes only, at most 20 lines of 200 characters) under a header asking for a corrected full set. The retry goes through the same budget, usage and stop checks and its usage is recorded; a usage limit or error on the first session is not retried; a second invalid reply reports its own problems.
+- `factory scenarios`: an author reply that is unparseable or rejected by the lint gets one more author session (per feature, per command) whose prompt adds the lint problem lines (scenario ids and shapes only, at most 20 lines of 200 characters) under a header asking for a corrected full set. The retry goes through the same budget, usage and stop checks and its usage is recorded; a usage limit or error on the first session is not retried; a second invalid reply reports its own problems. A budget or usage-limit interruption of the retry re-authors the feature from scratch after the wait.
 - The `settings_unsafe` fix line and `references/factory-driver.md` say that a claude login in the factory home can add keys such as `theme`, and to reset the `settings.json` in that home's `.claude` folder to `{}` afterwards. The check itself is unchanged (still fail-closed).
-- `stopped: deliver next failed` is followed by a `cause:` line (first non-empty line of deliver's output, redacted). The driver doc explains the stale local feature branch left by a closed PR and its manual fix.
-- `redactLine` is exported, redacts paths that contain spaces, and is the one redaction used by the top-level error line (control characters are now stripped there too).
+- `stopped: deliver next failed` is followed by a `cause:` line (deliver's `error:` line, else its first non-empty line, redacted; a refused feature branch keeps its name). The driver doc explains the stale local feature branch left by a closed PR and its manual fix.
+- `redactLine` is exported, redacts paths that contain spaces (a last segment without a dot, followed by a space, is redacted up to the next colon, quote or end of line), and is the one redaction used by the top-level error line (control characters are now stripped there too).
 - Docs: known gap 47 (the verifier sandbox denies POSIX shm/sem and SysV IPC, so Python multiprocessing, PostgreSQL and Chromium/Playwright fail there).
 
 ### Added (delivery-orchestrator: cli scenarios)

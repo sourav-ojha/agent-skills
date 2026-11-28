@@ -1452,8 +1452,9 @@ test('factory scenarios: an invalid first author reply gets one retry carrying t
   assert.match(r.out, /FEATURE-001 scenarios: stored \(2\)/);
   const prompts = authorPrompts(w);
   assert.equal(prompts.length, 2, 'exactly one retry');
-  assert.ok(!/previous reply was rejected/.test(prompts[0]));
-  assert.match(prompts[1], /previous reply was rejected[\s\S]*corrected full set/);
+  assert.ok(!/previous attempt/.test(prompts[0]));
+  assert.match(prompts[1], /previous attempt at this task was rejected[\s\S]*previous reply is not shown[\s\S]*complete new set/);
+  assert.ok(!/corrected/.test(prompts[1]), 'the retry never claims the model sees its earlier reply');
   assert.match(prompts[1], /- .*EC-1 is not covered/);
   assert.equal(w.inHome(() => SC.loadScenarios('o__r', 'FEATURE-001')).scenarios.length, 2);
 });
@@ -1482,10 +1483,19 @@ test('factory scenarios: the retry prompt caps the problem lines at 20, each at 
   const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
   assert.equal(r.code, 0, r.out + r.err);
   const retry = authorPrompts(w)[1];
-  const tail = retry.slice(retry.indexOf('previous reply was rejected'));
+  const tail = retry.slice(retry.indexOf('previous attempt'));
   const lines = tail.split('\n').filter((l) => l.startsWith('- '));
   assert.ok(lines.length > 0 && lines.length <= 20, `${lines.length} lines`);
   assert.ok(lines.every((l) => l.length <= 202));
+});
+
+test('retryNote: caps the problem lines at 20 and each line at 200 characters, and never carries a reply', () => {
+  const long = `scenario S-1: ${'x'.repeat(500)}`;
+  const note = FX.retryNote([long, ...Array.from({ length: 40 }, (_, i) => `scenario S-${i + 2}: covers is empty`)]);
+  const lines = note.split('\n').filter((l) => l.startsWith('- '));
+  assert.equal(lines.length, 20);
+  assert.equal(lines[0].length, 2 + 200, 'a long problem is cut to 200 characters');
+  assert.match(note, /previous attempt at this task was rejected[\s\S]*previous reply is not shown[\s\S]*complete new set/);
 });
 
 test('settings refusal: the fix line says a claude login can add keys such as theme and to reset settings.json to {}, and the doc says it too', () => {
@@ -1495,7 +1505,9 @@ test('settings refusal: the fix line says a claude login can add keys such as th
   const doc = fs.readFileSync(path.join(SCRIPTS, '..', '..', 'references', 'factory-driver.md'), 'utf8');
   assert.match(doc, /logging in to claude in the factory home can add keys such as `theme`/i);
   assert.match(doc, /reset the `settings\.json` in that home's `\.claude` folder to `\{\}`/);
-  assert.ok(!/allowed.*theme/i.test(fix.replace(/Logging in[\s\S]*/, '')), 'theme stays refused');
+  const allowed = /holds only the allowed keys \(([^)]*)\)/.exec(fix)[1];
+  assert.match(allowed, /model/);
+  assert.ok(!/theme/i.test(allowed), `theme must stay out of the allowed-key list: ${allowed}`);
 });
 
 test('settings refusal: a theme key still refuses the author session and the output carries the new fix sentence', (t) => {
@@ -1518,8 +1530,16 @@ test('factory run: a failing deliver next prints the first output line as a reda
   const lines = r.out.split('\n');
   const i = lines.indexOf('stopped: deliver next failed');
   assert.ok(i >= 0, r.out);
-  assert.match(lines[i + 1], /^cause: .*already exists locally with other commits; delete or rename it/);
+  assert.match(lines[i + 1], /^cause: .*branch feat\/feature-001-items-one already exists locally with other commits; delete or rename it/, 'the branch name stays readable');
   assert.ok(!lines[i + 1].includes(w.root), 'paths are redacted');
+});
+
+test('causeLine: keeps a safe branch name verbatim and redacts the rest of the line', () => {
+  const out = 'features: queued 1\nerror: branch feat/feature-001-items-one already exists locally with other commits; delete or rename it, then run next again\n';
+  assert.equal(FX.causeLine(out), 'branch feat/feature-001-items-one already exists locally with other commits; delete or rename it, then run next again');
+  assert.ok(!FX.causeLine('error: branch ../../etc/x;rm already exists locally /Users/me/c').includes('etc'), 'an unsafe name is redacted');
+  assert.equal(FX.causeLine('\n\nerror: cannot open /Users/me/c'), 'cannot open <path>');
+  assert.equal(FX.causeLine(''), '');
 });
 
 test('redactLine: strips control characters, redacts credentialed URLs and paths (spaces too), caps at 200 characters', () => {
@@ -1532,16 +1552,27 @@ test('redactLine: strips control characters, redacts credentialed URLs and paths
   assert.ok(!/Smith|proj/.test(sp));
   assert.equal(FX.redactLine('C:/Users/x/y.txt'), '<path>');
   assert.equal(FX.redactLine('x'.repeat(500)).length, 200);
+  assert.equal(FX.redactLine('/Users/John Smith'), '<path>');
+  assert.equal(FX.redactLine('/tmp/my file'), '<path>');
+  assert.equal(FX.redactLine('/Users/me/a b: no such file'), '<path>: no such file');
+  assert.equal(FX.redactLine('cannot read /Users/me/proj/file.txt now'), 'cannot read <path> now');
   assert.equal(FX.redactLine(new Error('first\nsecond /a/b')), 'first');
+});
+
+test('redactLine: a long run of slashes and spaces returns quickly (the 400-character cap bounds the regex)', () => {
+  const t0 = process.hrtime.bigint();
+  FX.redactLine('/ '.repeat(20000));
+  FX.redactLine(`${'/ '.repeat(200)}x`);
+  assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 50, 'under 50 ms');
 });
 
 test('factory main: the top-level error line goes through redactLine (control characters stripped, paths redacted)', async (t) => {
   const w = world(t);
   const orig = FX.COMMANDS.status;
-  FX.COMMANDS.status = () => { throw new Error('boom /Users/me/secret dir/file\u0007\u001b[31m token'); };
+  FX.COMMANDS.status = () => { throw new Error('boom \u0007\u001b[31m /Users/me/secret dir/file.txt token'); };
   t.after(() => { FX.COMMANDS.status = orig; });
   const lines = [];
   const code = await FX.main(['status', '--dir', w.work], { out: (l) => lines.push(l), env: { ...w.env } });
   assert.equal(code, 1);
-  assert.deepEqual(lines, ['error: boom <path> [31m token']);
+  assert.deepEqual(lines, ['error: boom  [31m <path> token']);
 });
