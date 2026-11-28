@@ -1439,3 +1439,140 @@ test('N-1: a checkout whose github.account differs from the base config is ignor
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.out, /FEATURE-001 scenarios: stored/);
 });
+
+// ---- factory hardening (first cli bench run) ----------------------------------------------------------------------------------------
+
+const authorPrompts = (w) => w.sessions().filter((s) => s.argv.includes('--tools')).map(promptOf);
+const BAD_COVERAGE = JSON.stringify({ scenarios: [{ id: 'S-1', covers: ['AC-1'], kind: 'api', request: { method: 'GET', path: '/api/items' }, assert: [{ status: 200 }] }] });
+
+test('factory scenarios: an invalid first author reply gets one retry carrying the lint problem lines; a valid second reply is stored', (t) => {
+  const w = world(t, { fake: { author: { 'FEATURE-001': [BAD_COVERAGE, AUTHOR_OK] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /FEATURE-001 scenarios: stored \(2\)/);
+  const prompts = authorPrompts(w);
+  assert.equal(prompts.length, 2, 'exactly one retry');
+  assert.ok(!/previous attempt/.test(prompts[0]));
+  assert.match(prompts[1], /previous attempt at this task was rejected[\s\S]*previous reply is not shown[\s\S]*complete new set/);
+  assert.ok(!/corrected/.test(prompts[1]), 'the retry never claims the model sees its earlier reply');
+  assert.match(prompts[1], /- .*EC-1 is not covered/);
+  assert.equal(w.inHome(() => SC.loadScenarios('o__r', 'FEATURE-001')).scenarios.length, 2);
+});
+
+test('factory scenarios: two invalid author replies are rejected with the second reply\'s problems after exactly one retry', (t) => {
+  const w = world(t, { fake: { author: { 'FEATURE-001': [BAD_COVERAGE, 'not json at all'] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /FEATURE-001 scenarios rejected: 1 problem\(s\)/, 'the second reply (not JSON: one problem) decides');
+  assert.ok(!/EC-1 is not covered/.test(r.out));
+  assert.equal(authorPrompts(w).length, 2);
+  assert.equal(w.inHome(() => SC.loadScenarios('o__r', 'FEATURE-001')), null);
+});
+
+test('factory scenarios: a usage limit on the first author session is not retried', (t) => {
+  const w = world(t, { fake: { author: { 'FEATURE-001': ['usage', AUTHOR_OK] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 2, r.out + r.err);
+  assert.equal(authorPrompts(w).length, 1);
+});
+
+test('factory scenarios: the retry prompt caps the problem lines at 20, each at 200 characters', (t) => {
+  // A reply whose lint produces many problems: 30 scenarios that each cover nothing valid.
+  const many = JSON.stringify({ scenarios: Array.from({ length: 30 }, (_, i) => ({ id: `S-${i + 1}`, covers: [`AC-${i + 50}`], kind: 'api', request: { method: 'GET', path: '/api/items' }, assert: [{ status: 200 }] })) });
+  const w = world(t, { fake: { author: { 'FEATURE-001': [many, AUTHOR_OK] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 0, r.out + r.err);
+  const retry = authorPrompts(w)[1];
+  const tail = retry.slice(retry.indexOf('previous attempt'));
+  const lines = tail.split('\n').filter((l) => l.startsWith('- '));
+  assert.ok(lines.length > 0 && lines.length <= 20, `${lines.length} lines`);
+  assert.ok(lines.every((l) => l.length <= 202));
+});
+
+test('retryNote: caps the problem lines at 20 and each line at 200 characters, and never carries a reply', () => {
+  const long = `scenario S-1: ${'x'.repeat(500)}`;
+  const note = FX.retryNote([long, ...Array.from({ length: 40 }, (_, i) => `scenario S-${i + 2}: covers is empty`)]);
+  const lines = note.split('\n').filter((l) => l.startsWith('- '));
+  assert.equal(lines.length, 20);
+  assert.equal(lines[0].length, 2 + 200, 'a long problem is cut to 200 characters');
+  assert.match(note, /previous attempt at this task was rejected[\s\S]*previous reply is not shown[\s\S]*complete new set/);
+});
+
+test('settings refusal: the fix line says a claude login can add keys such as theme and to reset settings.json to {}, and the doc says it too', () => {
+  const src = fs.readFileSync(path.join(SCRIPTS, 'factory.mjs'), 'utf8');
+  const fix = /const SETTINGS_FIX = '((?:[^'\\]|\\.)*)'/.exec(src)[1];
+  assert.match(fix, /Logging in to claude in the factory home can add keys such as `theme`; after login reset the `settings\.json` in that home\\'s `\.claude` folder to `\{\}`/);
+  const doc = fs.readFileSync(path.join(SCRIPTS, '..', '..', 'references', 'factory-driver.md'), 'utf8');
+  assert.match(doc, /logging in to claude in the factory home can add keys such as `theme`/i);
+  assert.match(doc, /reset the `settings\.json` in that home's `\.claude` folder to `\{\}`/);
+  const allowed = /holds only the allowed keys \(([^)]*)\)/.exec(fix)[1];
+  assert.match(allowed, /model/);
+  assert.ok(!/theme/i.test(allowed), `theme must stay out of the allowed-key list: ${allowed}`);
+});
+
+test('settings refusal: a theme key still refuses the author session and the output carries the new fix sentence', (t) => {
+  const w = world(t);
+  fs.writeFileSync(path.join(w.home, '.claude', 'settings.json'), JSON.stringify({ theme: 'dark' }));
+  const r = w.factory(['scenarios']);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /^FEATURE-001 author session: settings_unsafe$/m);
+  assert.match(r.out, /^fix: .*can add keys such as `theme`; after login reset the `settings\.json` in that home's `\.claude` folder to `\{\}`/m);
+});
+
+test('factory run: a failing deliver next prints the first output line as a redacted cause line', (t) => {
+  const w = ready(t);
+  // A stale local feature branch with other commits in the driver clone (what a closed PR leaves behind).
+  w.sh(w.clone, 'checkout', '-q', '-b', 'feat/feature-001-items-one');
+  w.sh(w.clone, '-c', 'user.email=t@x', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'stale work');
+  w.sh(w.clone, 'checkout', '-q', 'main');
+  const r = w.factory(['run', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 2, r.out + r.err);
+  const lines = r.out.split('\n');
+  const i = lines.indexOf('stopped: deliver next failed');
+  assert.ok(i >= 0, r.out);
+  assert.match(lines[i + 1], /^cause: .*branch feat\/feature-001-items-one already exists locally with other commits; delete or rename it/, 'the branch name stays readable');
+  assert.ok(!lines[i + 1].includes(w.root), 'paths are redacted');
+});
+
+test('causeLine: keeps a safe branch name verbatim and redacts the rest of the line', () => {
+  const out = 'features: queued 1\nerror: branch feat/feature-001-items-one already exists locally with other commits; delete or rename it, then run next again\n';
+  assert.equal(FX.causeLine(out), 'branch feat/feature-001-items-one already exists locally with other commits; delete or rename it, then run next again');
+  assert.ok(!FX.causeLine('error: branch ../../etc/x;rm already exists locally /Users/me/c').includes('etc'), 'an unsafe name is redacted');
+  assert.equal(FX.causeLine('\n\nerror: cannot open /Users/me/c'), 'cannot open <path>');
+  assert.equal(FX.causeLine(''), '');
+});
+
+test('redactLine: strips control characters, redacts credentialed URLs and paths (spaces too), caps at 200 characters', () => {
+  assert.equal(FX.redactLine('a\u0007b\u001bc\u0000d'), 'a b c d');
+  const url = FX.redactLine('fatal: https://user:s3cr3t@github.com/o/r.git denied');
+  assert.ok(!/s3cr3t|user:/.test(url), url);
+  assert.equal(FX.redactLine('cannot read /Users/me/proj/file.txt now'), 'cannot read <path> now');
+  const sp = FX.redactLine('open /Users/John Smith/my proj/x.txt failed');
+  assert.equal(sp, 'open <path> failed');
+  assert.ok(!/Smith|proj/.test(sp));
+  assert.equal(FX.redactLine('C:/Users/x/y.txt'), '<path>');
+  assert.equal(FX.redactLine('x'.repeat(500)).length, 200);
+  assert.equal(FX.redactLine('/Users/John Smith'), '<path>');
+  assert.equal(FX.redactLine('/tmp/my file'), '<path>');
+  assert.equal(FX.redactLine('/Users/me/a b: no such file'), '<path>: no such file');
+  assert.equal(FX.redactLine('cannot read /Users/me/proj/file.txt now'), 'cannot read <path> now');
+  assert.equal(FX.redactLine(new Error('first\nsecond /a/b')), 'first');
+});
+
+test('redactLine: a long run of slashes and spaces returns quickly (the 400-character cap bounds the regex)', () => {
+  const t0 = process.hrtime.bigint();
+  FX.redactLine('/ '.repeat(20000));
+  FX.redactLine(`${'/ '.repeat(200)}x`);
+  assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 50, 'under 50 ms');
+});
+
+test('factory main: the top-level error line goes through redactLine (control characters stripped, paths redacted)', async (t) => {
+  const w = world(t);
+  const orig = FX.COMMANDS.status;
+  FX.COMMANDS.status = () => { throw new Error('boom \u0007\u001b[31m /Users/me/secret dir/file.txt token'); };
+  t.after(() => { FX.COMMANDS.status = orig; });
+  const lines = [];
+  const code = await FX.main(['status', '--dir', w.work], { out: (l) => lines.push(l), env: { ...w.env } });
+  assert.equal(code, 1);
+  assert.deepEqual(lines, ['error: boom  [31m <path> token']);
+});

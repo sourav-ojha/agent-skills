@@ -528,11 +528,22 @@ async function pauseFor(ctx, untilMs, pause) {
 }
 
 // One author session: an empty directory under FACTORY_HOME/run/, no tools, the spec items passed by the driver.
+// An invalid first reply (unparseable or rejected by the lint) gets ONE more session whose prompt carries the lint problem lines
+// (scenario ids and shapes only), through the same budget, usage and stop checks. An error of the first session is not retried.
+const RETRY_HEADER = 'A previous attempt at this task was rejected for the problems below. The previous reply is not shown. Return a complete new set of scenarios (the whole JSON object) that avoids them.';
+// The retry note: the header and at most 20 problem lines of at most 200 characters (ids and shapes only; never the earlier reply).
+export const retryNote = (problems) => `\n${RETRY_HEADER}\n${problems.slice(0, 20).map((p) => clean(p, 200)).filter(Boolean).map((l) => `- ${l}`).join('\n')}\n`;
 async function authorOne(ctx, spec, bc) {
+  const first = await authorOnce(ctx, spec, bc, '');
+  if (first.status !== 'invalid') return first;
+  if (stopRequested(ctx)) return { status: 'error', kind: 'stopped' };
+  return authorOnce(ctx, spec, bc, retryNote(first.problems));
+}
+async function authorOnce(ctx, spec, bc, extra) {
   const budget = enforceBudget(ctx, null, 'author');
   if (budget) return { status: 'error', kind: 'budget', budget };
   const canary = newCanary();
-  const prompt = renderPrompt('scenario-author', { FEATURE_ID: spec.id, CANARY: canary, SPEC_SECTIONS: specSections(bc.criteria) });
+  const prompt = renderPrompt('scenario-author', { FEATURE_ID: spec.id, CANARY: canary, SPEC_SECTIONS: specSections(bc.criteria) }) + extra;
   const runRoot = privateDir(path.join(privateDir(path.join(ctx.fh, 'run')), 'author'));
   const cwd = fs.mkdtempSync(path.join(runRoot, `${spec.id}-`));
   const home = ctx.deps.home || defaultHome(ctx.env);
@@ -755,7 +766,7 @@ function deliver(ctx, ...args) {
   preflight(ctx.D, ctx.id.url);
   if (!ctx.lock.owned()) throw new Error('the factory lock is no longer ours');
   const r = run(process.execPath, [DELIVER, ...args, '--dir', ctx.D], { cwd: ctx.D, env: deliverEnv(ctx), timeout: 6 * 3600 * 1000 });
-  return { code: r.code, json: json(r.out) };
+  return { code: r.code, json: json(r.out), output: `${r.out || ''}\n${r.err || ''}` };
 }
 // deliver for a long wait (the CI wait): spawned in its own process group (recorded in the lock, so a crashed driver's next start
 // kills it), the stop flag polled every 5 s. A --now stop sends SIGTERM to the group and SIGKILL 10 s later -> { stopped: true }; a
@@ -858,9 +869,25 @@ function builderRoot(ctx) {
   return real;
 }
 // One line of an error for the terminal, with every path replaced by <path> (as the top-level handler does).
-const redactLine = (e) => clean(String(e?.message || e).split('\n')[0], 400).replace(/(?:[A-Za-z]:)?(?:\/[^\s/:'"]+)+\/?/g, '<path>').replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200);
+// The clean(..., 400) cap is what bounds the path regexes (quadratic on uncapped input): do not remove it.
+// A path whose last segment has no dot and is followed by a space is redacted up to the next colon, quote or end of line (it may
+// hold a space: "/Users/John Smith"); a last segment with an extension ends the path ("/a/file.txt now").
+const redactPaths = (t) => t.replace(/((?:[A-Za-z]:)?(?:\/[^/:'"\n]+(?=\/))*\/[^\s/:'"]+\/?)([^:'"\n]*)/g, (m, p, rest) => {
+  const last = p.replace(/\/$/, '').split('/').pop();
+  return rest.startsWith(' ') && !last.includes('.') ? '<path>' : `<path>${redactPaths(rest)}`;
+});
+export const redactLine = (e) => redactPaths(clean(String(e?.message || e).split('\n')[0], 400).replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]*@\S*/gi, '<url>')).replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200);
+// The cause of a failed deliver: deliver's `error:` line, else its first non-empty line, redacted. A refused feature branch keeps its
+// (safe) name, so the remedy in references/factory-driver.md can be followed.
+export function causeLine(output) {
+  const lines = String(output || '').split('\n').filter((l) => l.trim());
+  const line = (lines.find((l) => /^error:/.test(l)) || lines[0] || '').replace(/^error:\s*/, '');
+  const m = /^(.*?\bbranch )(\S+)( already exists locally.*)$/.exec(line);
+  if (m && /^[A-Za-z0-9._/-]{1,120}$/.test(m[2])) return `${redactLine(m[1]).trim()} ${m[2]} ${redactLine(m[3])}`.slice(0, 260);
+  return redactLine(line);
+}
 const LEFTOVER_FIX = 'a process still names the builder clone or its run dir in its arguments, environment (PWD, OLDPWD) or working directory: end it, and start factory from a shell that never changed into the clone';
-const SETTINGS_FIX = 'run factory with a HOME whose settings.json (in its .claude folder) holds only the allowed keys ($schema, model, env, permissions.deny, cleanupPeriodDays, includeCoAuthoredBy, and enabledPlugins and sandbox only when empty): a dedicated factory home, logged in to claude and gh (references/factory-driver.md, "Before the first run")';
+const SETTINGS_FIX = 'run factory with a HOME whose settings.json (in its .claude folder) holds only the allowed keys ($schema, model, env, permissions.deny, cleanupPeriodDays, includeCoAuthoredBy, and enabledPlugins and sandbox only when empty): a dedicated factory home, logged in to claude and gh. Logging in to claude in the factory home can add keys such as `theme`; after login reset the `settings.json` in that home\'s `.claude` folder to `{}` (references/factory-driver.md, "Before the first run")';
 const survivors = (ctx, markers) => (ctx.deps.survivors || scanSurvivors)(markers);
 // Every time, whether or not this process has touched the builder clone yet (a restart resuming at pr_open/ci_passed included).
 const builderRun = (ctx) => path.join(ctx.bRoot, 'run', ctx.key);
@@ -1530,7 +1557,12 @@ async function execute(ctx, q, f, act, last = null) {
   switch (act.do) {
     case 'next': {
       const d = deliver(ctx, 'next');
-      if (d.code !== 0) { ctx.out('stopped: deliver next failed'); return { end: 2 }; }
+      if (d.code !== 0) {
+        ctx.out('stopped: deliver next failed');
+        const cause = causeLine(d.output);
+        if (cause) ctx.out(`cause: ${cause}`);
+        return { end: 2 };
+      }
       if (d.json?.done) return { end: 0 };
       return { cur: d.json?.feature?.id ?? null, last: { step: 'next', kind: 'ok' } };
     }
@@ -1769,7 +1801,7 @@ export async function main(argv, deps = {}) {
   } catch (e) {
     const out = ctx?.out || ((l) => process.stdout.write(`${l}\n`));
     if (e instanceof Refusal) { out(`refused: ${e.message}`); for (const x of [].concat(e.fix || [])) out(`fix: ${x}`); return 1; }
-    out(`error: ${String(e?.message || e).split('\n')[0].replace(/(?:[A-Za-z]:)?(?:\/[^\s/:'"]+)+\/?/g, '<path>').replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200)}`);
+    out(`error: ${redactLine(e)}`);
     return 1;
   } finally { try { ctx?.lock?.release(); } catch { /* released on exit */ } }
 }
