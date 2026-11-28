@@ -32,7 +32,7 @@ import { runApiScenario } from './apicheck.mjs';
 import { runCliScenario } from './clicheck.mjs';
 import { readVerdict, writeVerdict, verdictMatches, validVerdict, verdictPath } from './verdict.mjs';
 import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAssertion, validUiShape, newCanary } from './scenarios.mjs';
-import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S } from './evaluator.mjs';
+import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
 import { browserStatus, checkBrowserTools, browserServerArgv, browserProfileText } from './browser.mjs';
 import { runSession, materialiseSettings, MCP_TOOL_PREFIX } from './sessions.mjs';
 import { isLocalUrl, cliCommandProblem } from './config.mjs';
@@ -386,8 +386,9 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   const scHash = scenariosHash(scenarios);
   // families: cli and ui sets (fixed words per failing scenario id); api sets keep their 1a result shape.
   const withFamilies = isCli || hasUi;
-  const uiExtra = () => (hasUi ? { sessions: [...uiSessions], steered: steeredRuns, faults: faultCount } : {});
-  const uiSessions = []; let steeredRuns = 0; let faultCount = 0;
+  // fault_reasons: the EVALUATOR_FAULTS word of each fault, in order (fixed words; the driver counts evidence rejections from them).
+  const uiExtra = () => (hasUi ? { sessions: [...uiSessions], steered: steeredRuns, faults: faultCount, fault_reasons: [...faultReasons] } : {});
+  const uiSessions = []; let steeredRuns = 0; let faultCount = 0; const faultReasons = [];
 
   const prior = readVerdict(repoKey, id, sha);
   if (prior && verdictMatches(prior, { sha, scenariosHash: scHash, criteriaHash })) return { verdict: 'pass', doc: prior, brief: [], reused: true, ...(withFamilies ? { families: {} } : {}), ...uiExtra() };
@@ -535,6 +536,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
         } catch (e) {
           if (!(e instanceof EvaluatorFault)) throw e;
           faultCount++;
+          faultReasons.push(EVALUATOR_FAULTS.includes(e.reason) ? e.reason : 'session_failed');
           if (attempt >= 1) throw e;
         }
       }

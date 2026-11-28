@@ -8,11 +8,12 @@ Reply with ONE JSON object and nothing else (no prose, no code fence):
 
 {"scenarios": [ ... ]}
 
-Choose the kind from the specification sections below, and use one kind for every scenario of the feature:
+Choose the kind from the specification sections below:
 
-- Use `cli` when the spec has a CLI contract and no HTTP contract.
-- Use `api` when the spec has an HTTP contract (also when it has both contracts).
-- Use `ui` only when the spec has neither contract.
+- Use `cli` when the spec has a CLI contract and no HTTP contract. A cli feature uses `cli` for every scenario: never mix `cli` with another kind.
+- Use `api` when the spec has an HTTP contract (also when it has both an HTTP and a CLI contract).
+- Use `ui` when the spec has a UI contract, or when it has no contract at all (neither an HTTP, a CLI nor a UI contract). An HTTP contract without a UI contract gets `api` scenarios only.
+- A spec with both an HTTP and a UI contract may combine `api` and `ui` scenarios; that is the only allowed mix.
 
 Each scenario is one of:
 
@@ -26,9 +27,9 @@ Each scenario is one of:
    "setup": {"files": [{"path": "in/data.txt", "text": "..."}], "runs": [{"args": ["init"]}]},
    "run": {"args": ["about", "--json"], "stdin": "..."},
    "assert": [{"exit": 0}, {"stdout": {"json_path": "$.name", "equals": "..."}}, {"stderr": {"equals": ""}}, {"file": "out/report.json", "exists": true}]}
-- UI:
-  {"id": "S-2", "covers": ["AC-2", "EC-1"], "kind": "ui",
-   "setup": ["..."], "steps": ["..."], "expect": ["..."]}
+- UI (a person's view of a page; a separate browser session performs it):
+  {"id": "S-2", "covers": ["AC-2", "EC-1"], "kind": "ui", "start": "/projects", "viewport": "desktop",
+   "setup": ["Create a project named Alpha {{CANARY}}"], "steps": ["Open the projects page"], "expect": ["A project named Alpha {{CANARY}} is listed", {"absent": "An error message"}]}
 
 Rules:
 - Every AC-n, EC-n and ER-n below is covered by 1 to 3 scenarios. Ids are S-1, S-2, ... in order.
@@ -43,6 +44,11 @@ Rules:
 - CLI assertions: at least one {"exit": <0-255>} per scenario. Other assertions: {"stdout" or "stderr": <text check>} and {"file": <path>, "exists": true|false} or {"file": <path>, <text check>}. A text check is one of "equals", "contains", "not_contains", "matches", or "json_path" with one of "equals", "contains", "not_contains", "count", "matches". An empty "contains" or "matches" is refused.
 - CLI file paths (in setup files and file assertions) are relative to the scenario's own folder: forward slashes, no leading slash, no ".." segment.
 - The command has no network and no terminal: stdin is a fixed string.
+- UI scenarios: `start` and `viewport` are optional. `start` is a page path copied exactly from an entry of the UI contract below that has no `<name>` placeholder (no query, no fragment); pages with a placeholder are reached by the steps only. Without a UI contract leave `start` out (the session begins at the app's entry page). `viewport` is "desktop" (the default) or "mobile".
+- UI steps: one user action per step (open a page, click one control, type into one field, choose one option), in plain words a person would follow. 1 to 20 steps, at most 20 setup entries, 1 to 10 expect entries, each at most 500 characters, at most 10 ui scenarios per feature.
+- UI expectations describe the state of the page after the last step (what a person sees at the end), not something that happened on the way. An expect entry is a string (something that is shown) or {"absent": "<text>"} (something that must not be shown, such as a deleted item or an error).
+- UI setup creates the data the scenario needs, through the app's own pages. Every ui scenario that has setup carries {{CANARY}} in its setup AND in at least one expect entry; every scenario whose expectations involve saved data has a setup with {{CANARY}}.
+- No URL schemes in ui strings (nothing like `http://`, `javascript:`, `data:` or `file:`).
 - No URLs to other hosts, no secrets, no shell commands.
 
 ## Specification sections (data)

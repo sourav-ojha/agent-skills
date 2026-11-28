@@ -12,6 +12,7 @@ Code: `core/scripts/factory.mjs`, `core/scripts/lib/driver.mjs` (decision table,
 | `factory scenarios --approve ID --by NAME [--dir D] [--base B]` | Approves current scenarios (`scenario_approval: human`) |
 | `factory run [--only IDS] [--limit N] [--continue] [--raise-budget ID[=TOKENS]] [--dir D] [--base B]` | Runs the queue: build, PR, CI, verification, merge. Resumes a queue in progress; `--only` and `--limit` (1-1000) apply to a new run only. `--continue` clears a stop flag; `--raise-budget` releases a budget hold ([run-control.md](run-control.md)) |
 | `factory stop [--now]`, `factory status [--json]` | Stop the running driver; show run state, usage against caps and attention ([run-control.md](run-control.md#stop-continue-status)) |
+| `factory evidence ID [--dir D]` | The ui evidence of the feature's latest verification: one line per scenario run with its status, its directory under `FACTORY_HOME/evidence/` and its evidence file names (never their contents). No lock |
 
 `--dir` is a checkout of the repository (default: the current directory). Only its identity is used: `gh repo view` names the repository and its `origin` URL must point to the same one. `--base` overrides the base; otherwise `base` from the config on the default branch, else the default branch.
 
@@ -240,14 +241,14 @@ Driver and gate:
 22. **macOS only in practice.** Verification needs `sandbox-exec` and refuses elsewhere. The survivor scan needs `/bin/ps -E` and `/usr/sbin/lsof`; where either is missing or fails, every scan counts a survivor (fail closed), so the driver cannot run. The Linux `/proc` lock start time is unit-tested only, never run on Linux.
 23. **Large clones.** gitSafe's worktree walk stops at 100,000 entries and refuses; a builder clone with a big `node_modules` refuses every worktree-touching git call there (fail closed).
 24. **CI-fix brief has check names only**: `deliver ci` fetches no logs.
-25. **Not in run records:** author session usage (there is no queue at authoring time), `verify_tokens` and `flaky_count` from the spec.
+25. **Not in run records:** author session usage (there is no queue at authoring time; the per-feature author-usage records are Phase 1b.2, so `author_tokens` is null and `verify_tokens` counts evaluator tokens only).
 26. **Setup-phase network** reaches any host on ports 80/443, LAN and cloud-metadata addresses included (SBPL cannot express "public only").
 27. **tmp sweep** is skipped while any other repository's lock file exists, stale or not.
 28. **`deliver`'s own git is plain git** (not gitSafe), with the driver's environment, in the driver clone. It is protected only by the clone preflight before each `deliver` call (config allowlist, no hooks, metadata, origin pin); `deliver merge`'s gate and changed-file list do use gitSafe. A clone changed between the preflight and a git call inside one `deliver` run is not re-checked.
 29. **`local_checks` are refused** in factory runs rather than sandboxed (by design, until `deliver built` can sandbox them).
 
 Phase 2 (run control, [run-control.md](run-control.md)) additions:
-30. **`stop --now` during verification** does not interrupt it: the verification run in progress (it has its own timeouts) and short driver-only steps finish first. Sessions, waits and the CI wait are interrupted.
+30. **`stop --now` during verification** does not interrupt `api` and `cli` checks: the verification run in progress (it has its own timeouts) and short driver-only steps finish first. Sessions (ui evaluator sessions included, graceful or `--now`), waits and the CI wait are interrupted.
 31. **Unproven hard-stop rows.** Rows proven only by the isolation probe stay unproven (printed at start, one attention row) until you save a probe result. The network row needs a reachable host of your choice (`--net-host`); the tool-layer half (WebFetch, WebSearch, MCP) is a static check, not a live probe.
 32. **The usage-limit classifier is fixtures only**, so `wait_for_reset` cannot be turned on. Runs stop at a limit; `factory run --continue` resumes.
 33. **A plain `factory run` after a driver crash while paused** does not wait out the saved reset: it continues the interrupted step at once, hits the limit again and waits again (one extra short session). Only `--continue` waits out the saved `pause.reset_at`.

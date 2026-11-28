@@ -25,7 +25,7 @@ import { FEATURE_ID, ACTIVE, transition, frontmatter, discover, buildQueue, runS
 import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/criteria.mjs';
 import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve, newCanary, checkRepoKey, scenariosHash } from './lib/scenarios.mjs';
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
-import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES } from './lib/driver.mjs';
+import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
 import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable } from './lib/verify.mjs';
 import { portOf, portInUse } from './lib/proc.mjs';
@@ -36,8 +36,9 @@ import { requiredStatusChecks } from './lib/readiness.mjs';
 import { readJson, writeJsonAtomic } from './lib/factoryhome.mjs';
 import { loadLocalConfig } from './lib/localconfig.mjs';
 import { CLASSIFIER_STATUS } from './lib/limits.mjs';
-import { browserCheck, saveBrowserProbe } from './lib/browser.mjs';
-import { addUsage, dayUsage, featureUsage, UsageError } from './lib/usage.mjs';
+import { browserCheck, saveBrowserProbe, browserStatus } from './lib/browser.mjs';
+import { EvaluatorFault, VerifyInterrupted, EVALUATOR_ESTIMATE_TOKENS } from './lib/evaluator.mjs';
+import { addUsage, dayUsage, featureUsage, verifyUsage, UsageError } from './lib/usage.mjs';
 import { checkBudget } from './lib/budget.mjs';
 import { addAttention, listAttention, resolveAttention } from './lib/attention.mjs';
 import { loadProbeResult, whyUnproven, HARD_STOPS, builderSettingsSha, PROBE_RUN } from './lib/hardstops.mjs';
@@ -339,6 +340,10 @@ export function specSections(criteria) {
   // The arguments after the program name (the display name in the spec is dropped; the program is fixed by the project).
   if (cli.length) parts.push('', '### CLI contract (arguments after the program name)', ...cli.map((c) => (c.words.length ? `- \`${c.words.join(' ')}\`` : '- (no arguments)')));
   else parts.push('', '### CLI contract', '(none)');
+  // U3: one page path per line; `<name>` segments are parameterised pages, reached by steps only (never a `start`).
+  const ui = criteria.uiContract || [];
+  if (ui.length) parts.push('', '### UI contract (page paths)', ...ui.map((c) => `- \`/${c.segs.join('/')}\``));
+  else parts.push('', '### UI contract', '(none)');
   return parts.join('\n');
 }
 
@@ -367,23 +372,37 @@ function recordUsage(ctx, entry) {
 const capOk = (x) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
 // The feature caps: the raised cap of the feature (f.budget_cap, set by --raise-budget) or the base policy's budgets.feature. A
 // malformed cap throws: a budget never fails open.
+// verify_tokens (U48): the raised verification cap when the raise set one, else the policy's; null when neither is a valid number
+// (only an evaluator session needs it, and it refuses then).
 export function featureCaps(ctx, f) {
   const raised = f && f.budget_cap !== undefined && f.budget_cap !== null;
   const caps = raised ? f.budget_cap : ctx.policy?.budgets?.feature;
   if (!caps || typeof caps !== 'object' || !capOk(caps.tokens) || !capOk(caps.turns)) throw new Error(`the ${raised ? `raised budget cap of ${f.id}` : 'feature budget cap'} is malformed`);
-  return { tokens: caps.tokens, turns: caps.turns };
+  if (raised && caps.verify_tokens !== undefined && !capOk(caps.verify_tokens)) throw new Error(`the raised budget cap of ${f.id} is malformed`);
+  const v = raised && caps.verify_tokens !== undefined ? caps.verify_tokens : ctx.policy?.budgets?.feature?.verify_tokens;
+  return { tokens: caps.tokens, turns: caps.turns, verify_tokens: capOk(v) ? v : null };
 }
-// Called before every builder and author session. Detects only (the caller's `interrupt` action holds or stops): null, or the
-// session result { step: 'session', kind: 'budget', scope: 'feature' | 'day', dim, used, cap }. Author sessions have no queue
-// feature and are checked against the day cap only. A corrupt usage store throws UsageError.
+// The usage the builder caps are checked against: every role's tokens and turns but the evaluator's (U48; author sessions are never
+// in f.sessions), so the builder cap counts builder tokens only.
+const builderUsage = (f) => featureUsage(f, { turnsExclude: ['evaluator'], tokensExclude: ['evaluator'] });
+// Called before every builder, author and evaluator session. Detects only (the caller's `interrupt` action holds or stops): null, or
+// the session result { step: 'session', kind: 'budget', scope: 'feature' | 'day', dim, used, cap }. Author sessions have no queue
+// feature and are checked against the day cap only. Evaluator sessions are checked against the verification cap
+// (budgets.feature.verify_tokens, dim verify_tokens) and the day cap; the builder's token and turn caps do not apply to them (U48).
+// A corrupt usage store throws UsageError.
 export function enforceBudget(ctx, f, role) {
   let caps = featureCaps(ctx, role === 'author' ? null : f);
   const dayCap = ctx.local?.budgets ? ctx.local.budgets.day_tokens : undefined;
   if (dayCap !== null && !capOk(dayCap)) throw new Error('the day budget cap is malformed');
-  const feat = role !== 'author' && f ? featureUsage(f) : null;
+  let verify;
+  if (role === 'evaluator') {
+    if (caps.verify_tokens === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
+    verify = { used: verifyUsage(f), cap: caps.verify_tokens };
+  }
+  const feat = role === 'builder' && f ? builderUsage(f) : null;
   if (!feat) caps = { tokens: Infinity, turns: Infinity };
   const day = dayCap === null ? { tokens: 0, turns: 0 } : dayUsage(ctx.fh, new Date(ctx.deps.clock.now()));
-  const r = checkBudget({ feature: feat || { tokens: 0, turns: 0 }, caps, day, dayCap });
+  const r = checkBudget({ feature: feat || { tokens: 0, turns: 0 }, caps, day, dayCap, verify });
   return r.ok ? null : { step: 'session', kind: 'budget', scope: r.scope, dim: r.dim, used: r.used, cap: r.cap };
 }
 // Fail closed at start: an unreadable or corrupt daily usage file refuses the command before any session.
@@ -443,11 +462,33 @@ export async function killLeftovers(ctx) {
     if (busy) ctx.out(`warning: app port ${port} is still in use after the stop`);
   }
 }
-// The verification seams with makeRunTemp recorded: each run temp this driver creates goes on ctx.runTemps (the stop sweep's env roots).
-export function verifySeamsFor(ctx) {
+// The verification seams with makeRunTemp recorded: each run temp this driver creates (the verification tmp and every browser run
+// temp, which verifyFeature makes through this seam) goes on ctx.runTemps (the stop sweep's env roots). With a feature, the ui
+// evaluator seams (Phase 1b) are wired to this run:
+//   beforeSession: the stop flag (graceful or --now, U33), then enforceBudget(ctx, f, 'evaluator') on the feature as the queue holds it
+//     now (the verification cap and the day cap); either ends verification as VerifyInterrupted before the session starts.
+//   onSession: the session's usage goes to f.sessions (role evaluator) and the daily usage store as each one ends (U32).
+//   shouldAbort / abortPollMs: sessionStop. recordGroup / recordMarker: the lock (the browser server's group, U41; each browser run
+//   temp, U55). runSession: the account home and environment of the builder's sessions. browserStatus: this FACTORY_HOME.
+// deps.verifySeams (tests) override any of them.
+export function verifySeamsFor(ctx, f = null) {
   const given = ctx.deps.verifySeams || {};
   const make = given.makeRunTemp || makeRunTemp;
-  return { ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
+  const ui = f ? {
+    beforeSession: () => {
+      if (stopRequested(ctx)) return { kind: 'stop' };
+      const cur = readQueue(ctx).features.find((x) => x.id === f.id) || f;
+      const b = enforceBudget(ctx, cur, 'evaluator');
+      return b ? { kind: 'budget', scope: b.scope, dim: b.dim, used: b.used, cap: b.cap } : null;
+    },
+    onSession: (e) => { update(ctx, f.id, (x) => { (x.sessions ||= []).push(e); }); recordUsage(ctx, e); },
+    shouldAbort: sessionStop(ctx).shouldAbort, abortPollMs: STOP_POLL_MS,
+    recordGroup: (pgid) => ctx.lock.recordGroup(pgid),
+    recordMarker: (dir) => ctx.lock.recordMarker(dir),
+    runSession: (o) => (ctx.deps.runSession || runSession)({ ...o, home: ctx.deps.home || defaultHome(ctx.env), baseEnv: ctx.env, now: ctx.deps.clock.now() }),
+    browserStatus: () => browserNow(ctx),
+  } : {};
+  return { ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
 }
 // How long this feature (or author spec) already waited for a usage limit, and how many rate retries it used. Per feature: a new
 // feature starts at zero, and a session that ends normally resets it.
@@ -685,12 +726,19 @@ function approveCmd(ctx, id, by) {
 }
 
 // Why a stored scenario set cannot be run by the verifier now (fixed strings only), or null. `mixed contracts` comes from the base
-// spec (both an HTTP and a CLI contract; verifiable has no spec access) and has precedence over verifiable's own reason.
+// spec (a CLI contract with an HTTP or a UI contract, U5; verifiable has no spec access) and has precedence over verifiable's own
+// reason. A set with ui scenarios also needs a current browser check (`needs browser`): the saved probe against the code now. The
+// tools-tree re-hash at start (U50, rehash: true) is 1b.2.
 export function unverifiableWhy(ctx, doc, bc) {
-  if (bc?.criteria?.contract?.length && bc.criteria.cliContract?.length) return 'mixed contracts';
-  const v = verifiable(doc, ctx.policy);
+  const c = bc?.criteria;
+  if (c?.cliContract?.length && (c.contract?.length || c.uiContract?.length)) return 'mixed contracts';
+  const v = verifiable(doc, ctx.policy, { browser: browserNow(ctx) });
   return v.ok ? null : v.why;
 }
+// browserStatus for this FACTORY_HOME. deps.browserVersion (a test seam) stands in for the pinned version, which is `unpinned` until
+// the tools are approved and committed (Gate G-A): then every ui set reads `needs browser`.
+const browserOpts = (ctx) => (ctx.deps.browserVersion ? { version: ctx.deps.browserVersion } : {});
+const browserNow = (ctx) => { try { return browserStatus(ctx.fh, { rehash: false, ...browserOpts(ctx) }); } catch { return { ok: false, why: 'needs browser' }; } };
 const UNVERIFIABLE_FIX = {
   'mixed kinds': 'a feature\'s scenarios must be all api, all cli, all ui, or api plus ui; give the spec one contract and re-author',
   'mixed contracts': 'a feature\'s scenarios must be all api or all cli; give the spec one contract and re-author',
@@ -1251,25 +1299,58 @@ function stepPush(ctx, f) {
   const d = deliver(ctx, 'push', f.id);
   return d.code === 0 ? { step: 'push', kind: 'ok' } : { step: 'push', kind: 'error' };
 }
+// U48 preflight, before the first evaluator session of a verification: the expected cost (nUi x 2 x EVALUATOR_ESTIMATE_TOKENS) above
+// what is left of the verification cap parks the feature at ci_passed (a budget hold) before any session. An estimate, not a bound: a
+// hold mid-way stays possible (beforeSession).
+function verifyPreflight(ctx, f, nUi) {
+  const cap = featureCaps(ctx, f).verify_tokens;
+  if (cap === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
+  const used = verifyUsage(f);
+  return nUi * 2 * EVALUATOR_ESTIMATE_TOKENS > cap - used ? { step: 'session', kind: 'budget', scope: 'feature', dim: 'verify_tokens', used, cap } : null;
+}
+const EVIDENCE_FAULTS = new Set(['evidence_missing', 'evidence_untracked', 'evidence_bad_file', 'content_unmatched']);
+const nOk = (v) => (Number.isInteger(v) && v >= 0 ? v : 0);
+// A VerifyInterrupted as the session result the decision table routes (P2 interruptions at ci_passed: no WIP commit, STEP_OF has no
+// ci_passed), or null for a kind it does not know (then: threw).
+function interruptedResult(e) {
+  if (e.kind === 'limit') return { step: 'session', kind: 'usage_limit', limit: e.limit, resetAt: isoOrNull(e.resetAt) };
+  if (e.kind === 'stop') return { step: 'session', kind: 'stopped' };
+  if (e.kind === 'budget') return { step: 'session', kind: 'budget', scope: e.scope, dim: e.dim, used: e.used, cap: e.cap };
+  return null;
+}
 async function stepVerify(ctx, f) {
   noLiveBuilder(ctx); // spec P1.2: no builder process may still run when verification starts
   const spec = baseSpecs(ctx.git, ctx.base, ctx.policy.features_dir).find((s) => s.id === f.id);
   const bc = spec ? baseCriteria(ctx.git, ctx.base, spec.rel) : null;
   const st = scenarioState(ctx.key, f.id, bc, ctx.policy.verification.scenario_approval);
   if (!st.ok || !SHA.test(String(f.ci_sha))) return { step: 'verify', kind: 'threw' };
+  const nUi = st.doc.scenarios.filter((x) => x?.kind === 'ui').length;
+  if (nUi > 0) { const pre = verifyPreflight(ctx, f, nUi); if (pre) return pre; }
   const t0 = Date.now();
-  let r = null; let threw = false;
+  let r = null; let err = null;
   try {
-    r = await (ctx.deps.verifyFeature || verifyFeature)({ repoKey: ctx.key, id: f.id, sha: f.ci_sha, baseRef: OR(ctx.base), config: ctx.policy, scenarios: st.doc, criteriaHash: bc.hash, git: (...a) => gitSafeOpts(ctx.D, a) }, verifySeamsFor(ctx));
-  } catch { threw = true; }
-  const ok = !threw && (r?.verdict === 'pass' || r?.verdict === 'fail');
+    r = await (ctx.deps.verifyFeature || verifyFeature)({ repoKey: ctx.key, id: f.id, sha: f.ci_sha, baseRef: OR(ctx.base), config: ctx.policy, scenarios: st.doc, criteriaHash: bc.hash, git: (...a) => gitSafeOpts(ctx.D, a),
+      ...(ctx.modelOverride ? { evaluator: { model: ctx.modelOverride } } : {}) }, verifySeamsFor(ctx, f));
+  } catch (e) { err = e; }
+  const ok = !err && (r?.verdict === 'pass' || r?.verdict === 'fail');
   if (ok && r.families && typeof r.families === 'object') (ctx.famMem ||= {})[f.id] = { sha: f.ci_sha, families: r.families };
   const failedIds = ok && r.verdict === 'fail' ? (r.doc?.results || []).filter((x) => x.status !== 'pass' || x.flaky).flatMap((x) => x.covers) : [];
+  // ui counts (U32), from the result or from the thrown error (verifyFeature attaches them to both). Counts only.
+  const ux = (r && typeof r === 'object' ? r : err && typeof err === 'object' ? err : null) || {};
+  const reasons = Array.isArray(ux.fault_reasons) ? ux.fault_reasons : [];
   update(ctx, f.id, (x) => {
     x.verify_runs = (x.verify_runs ?? 0) + 1; x.verify_ms = (x.verify_ms ?? 0) + (Date.now() - t0);
     if (ok) { x.verdict = r.verdict; x.verdict_sha = f.ci_sha; }
     if (failedIds.length) x.gap_criteria = [...new Set([...(x.gap_criteria || []), ...failedIds])].sort(); // CI passed, verification failed
+    if (nUi > 0) {
+      x.evaluator_faults = nOk(x.evaluator_faults) + nOk(ux.faults);
+      x.steered_runs = nOk(x.steered_runs) + nOk(ux.steered);
+      x.evidence_rejected = nOk(x.evidence_rejected) + reasons.filter((w) => EVIDENCE_FAULTS.has(w)).length;
+    }
+    if (ok) x.flaky_count = nOk(x.flaky_count) + (r.doc?.results || []).filter((y) => y.flaky === true).length;
   });
+  if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
+  if (err instanceof EvaluatorFault) return { step: 'verify', kind: 'evaluator_fault' };
   if (!ok) return { step: 'verify', kind: 'threw' };
   return { step: 'verify', kind: r.verdict };
 }
@@ -1340,6 +1421,7 @@ function verdictFact(ctx, f, sha) {
 function sweep(ctx) {
   try { ctx.lock.killOrphans(); } catch { /* counted below */ }
   ctx.orphansAlive = ctx.lock.orphans().length;
+  const markersLeft = sweepMarkers(ctx);
   const plain = (d) => { try { const st = fs.lstatSync(d); return st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid(); } catch { return false; } };
   const trash = path.join(ctx.fh, 'trash');
   if (plain(trash)) for (const n of fs.readdirSync(trash)) fs.rmSync(path.join(trash, n), { recursive: true, force: true });
@@ -1358,7 +1440,41 @@ function sweep(ctx) {
   const tmp = path.join(ctx.fh, 'tmp');
   const others = (() => { try { return fs.readdirSync(path.join(ctx.fh, 'locks')).filter((n) => n.endsWith('.lock') && n !== `${ctx.key}.lock`).length; } catch { return 0; } })();
   if (plain(tmp) && others === 0) for (const n of fs.readdirSync(tmp)) { const d = path.join(tmp, n); if (survivors(ctx, [d]) > 0) left++; else fs.rmSync(d, { recursive: true, force: true }); }
-  ctx.leftovers = left;
+  ctx.leftovers = left + markersLeft;
+}
+// U55: the browser run temps a dead driver recorded in the lock (its orphan markers). Every process the survivor scan can attribute to
+// them (TMPDIR or HOME inside one: Chromium and the browser server) is killed, re-scanned up to 3 times (one scan covers every marker:
+// a crashed long run can leave hundreds); then each dir is removed (only a plain directory of this user inside FACTORY_HOME/tmp) and
+// the markers leave the lock. If a process still carries one, they all stay recorded and count as a leftover (the run stops, as for
+// any leftover; the next start retries). Returns that count.
+function sweepMarkers(ctx) {
+  let list;
+  try { list = ctx.lock.orphanMarkers(); } catch { return 0; }
+  if (!list.length) return 0;
+  const scan = ctx.deps.survivorPids || survivorPids;
+  const real = (d) => { try { return fs.realpathSync(d); } catch { return null; } };
+  const tmpRoot = real(path.join(ctx.fh, 'tmp'));
+  const pause = () => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); } catch { /* no wait */ } };
+  let clear = false;
+  for (let i = 0; i < 3 && !clear; i++) {
+    let sv;
+    try { sv = scan(list, { sandbox: list }); } catch { break; }
+    const kill = [...(sv.killable || [])].filter((pid) => pid !== process.pid && pid !== process.ppid);
+    for (const pid of kill) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    if (kill.length) { pause(); try { sv = scan(list, { sandbox: list }); } catch { break; } }
+    clear = sv.ok === true && (sv.pids?.size ?? 0) === 0;
+    if (!clear) pause();
+  }
+  if (!clear) return 1;
+  for (const m of list) {
+    try {
+      const st = fs.lstatSync(m);
+      const r = real(m);
+      if (st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid() && tmpRoot && r && r.startsWith(tmpRoot + path.sep)) fs.rmSync(m, { recursive: true, force: true });
+    } catch { /* already gone */ }
+  }
+  try { ctx.lock.forgetOrphanMarkers(list); } catch { /* retried at the next start */ }
+  return 0;
 }
 
 // ---- run: the loop ------------------------------------------------------------------------------------------------------------------
@@ -1452,8 +1568,11 @@ export async function cmdRun(ctx) {
 }
 
 // --raise-budget ID[=TOKENS]: a feature parked by its budget (awaiting_human, hold kind budget) gets a raised cap (f.budget_cap) and
-// goes back to the step it was parked in (deliver unhold --to <budget_hold.from>), marked interrupted, so the run continues it from
-// the branch. Bare ID: the base policy's caps once more (the first raise doubles them); ID=N: the token cap is N, turns unchanged.
+// goes back to the step it was parked in (deliver unhold --to <budget_hold.from>). building and fixing are marked interrupted, so the
+// run continues the step from the branch; ci_passed (the verification cap, U48) verifies the same PR head again. Bare ID: the base
+// policy's caps once more (the first raise doubles them); ID=N: the token cap is N (for ci_passed, the verification cap), the rest
+// unchanged. A ci_passed raise raises verify_tokens only. The checks use the filtered usage: builder tokens and non-evaluator turns
+// against the builder caps, evaluator tokens against the verification cap (evaluator turns never count toward the turn cap).
 // planRaise only checks (it refuses, with the queue unchanged, for any other feature or a cap that would not help); applyRaise writes.
 function planRaise(ctx, spec) {
   const m = /^(FEATURE-\d+)(?:=([1-9]\d{0,11}))?$/.exec(String(spec));
@@ -1462,11 +1581,27 @@ function planRaise(ctx, spec) {
   if (!f) refuse(`${m[1]} is not in the queue`);
   if (f.state !== 'awaiting_human' || f.hold_kind !== 'budget') refuse(`${f.id} is not held for a budget (state ${f.state}${f.hold_kind ? `, hold ${clean(f.hold_kind, 32)}` : ''})`, 'only a feature parked by its budget can be raised (factory status lists them)');
   const from = f.budget_hold?.from;
-  if (from !== 'building' && from !== 'fixing') refuse(`${f.id} has no building or fixing budget hold recorded`);
+  if (!['building', 'fixing', 'ci_passed'].includes(from)) refuse(`${f.id} has no building, fixing or ci_passed budget hold recorded`);
   let orig; let cur;
   try { orig = featureCaps(ctx, null); cur = featureCaps(ctx, f); } catch (e) { refuse(e.message, `fix the budget caps (budgets.feature in ${CONFIG_PATH}, budget_cap of ${f.id})`); }
-  const caps = m[2] !== undefined ? { tokens: Number(m[2]), turns: cur.turns } : { tokens: cur.tokens + orig.tokens, turns: cur.turns + orig.turns };
-  const used = featureUsage(f);
+  const used = builderUsage(f);
+  // A builder raise keeps a verification cap an earlier ci_passed raise set (otherwise the policy's applies, as before).
+  const keepV = f.budget_cap?.verify_tokens !== undefined && cur.verify_tokens !== null ? { verify_tokens: cur.verify_tokens } : {};
+  if (from === 'ci_passed') {
+    if (cur.verify_tokens === null || orig.verify_tokens === null) refuse(`the verification budget cap of ${f.id} is malformed`, `fix budgets.feature.verify_tokens in ${CONFIG_PATH}`);
+    const caps = { tokens: cur.tokens, turns: cur.turns, verify_tokens: m[2] !== undefined ? Number(m[2]) : cur.verify_tokens + orig.verify_tokens };
+    const usedV = verifyUsage(f);
+    const what = `the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) is not above what it used (verify_tokens ${usedV})`;
+    if (caps.turns <= used.turns) refuse(`the turn cap of ${f.id} (${caps.turns}) is not above what its builder used (turns ${used.turns})`, `raise both caps from a builder hold: factory run --raise-budget ${f.id}`);
+    if (caps.verify_tokens <= usedV) refuse(what, `pass a larger cap: factory run --raise-budget ${f.id}=<tokens>, or factory run --raise-budget ${f.id}`);
+    // A cap the U48 preflight would park again at once does not help either.
+    let nUi = 0;
+    try { nUi = (loadScenarios(ctx.key, f.id)?.scenarios || []).filter((x) => x?.kind === 'ui').length; } catch { nUi = 0; }
+    const need = nUi * 2 * EVALUATOR_ESTIMATE_TOKENS;
+    if (need > caps.verify_tokens - usedV) refuse(`the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) leaves less than the expected cost of its ui verification (${need} for ${nUi} ui scenario(s), ${usedV} used)`, `pass a larger cap: factory run --raise-budget ${f.id}=${usedV + need}`);
+    return { id: f.id, from, caps };
+  }
+  const caps = m[2] !== undefined ? { tokens: Number(m[2]), turns: cur.turns, ...keepV } : { tokens: cur.tokens + orig.tokens, turns: cur.turns + orig.turns, ...keepV };
   const what = `the raised cap of ${f.id} (tokens ${caps.tokens}, turns ${caps.turns}) is not above what it used (tokens ${used.tokens}, turns ${used.turns})`;
   // =N changes tokens only: when turns is the spent dimension only the bare form (which raises both) can help.
   if (caps.turns <= used.turns) refuse(what, `raise both caps: factory run --raise-budget ${f.id}`);
@@ -1478,7 +1613,7 @@ function applyRaise(ctx, { id, from, caps }) {
   if (d.code !== 0 || readQueue(ctx).features.find((x) => x.id === id)?.state !== from) refuse(`deliver unhold ${id} failed`, `run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs status" to see the feature`);
   update(ctx, id, (x) => { x.budget_cap = caps; });
   try { resolveAttention(ctx.fh, ctx.key, { id, kind: 'budget' }); } catch { /* the row stays: harmless */ }
-  ctx.out(`${id} budget raised: tokens ${caps.tokens}, turns ${caps.turns}; continuing at ${from}`);
+  ctx.out(from === 'ci_passed' ? `${id} budget raised: verify_tokens ${caps.verify_tokens}; continuing at ${from}` : `${id} budget raised: tokens ${caps.tokens}, turns ${caps.turns}; continuing at ${from}`);
 }
 
 async function loop(ctx) {
@@ -1590,6 +1725,8 @@ async function execute(ctx, q, f, act, last = null) {
       const held = (d.code === 2 || d.code === 0) && readQueue(ctx).features.find((x) => x.id === f.id)?.state === 'awaiting_human';
       if (!held) { attention(ctx, f.id, f.state, 'hold_failed'); ctx.out(`stopped: ${f.id} could not be parked (${act.kind})`); return { end: 2 }; }
       attention(ctx, f.id, 'awaiting_human', act.kind);
+      // U52: the evaluator holds of this feature, across shas (the driver blocks at the second one).
+      if (act.kind === 'evaluator') update(ctx, f.id, (x) => { x.evaluator_holds = nOk(x.evaluator_holds) + 1; });
       return { cur: null };
     }
     case 'stop':
@@ -1753,7 +1890,8 @@ export function statusFacts(ctx) {
   for (const f of q?.features || []) {
     let caps = null;
     try { caps = featureCaps({ policy: q.policy }, f); } catch { caps = null; }
-    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: featureUsage(f), caps });
+    // usage: what the builder caps count (evaluator tokens and turns go to the verification cap, U48); verify_tokens: that cap's.
+    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: { ...builderUsage(f), verify_tokens: verifyUsage(f) }, caps });
     out.counts[f.state] = (out.counts[f.state] || 0) + 1;
   }
   let dayCap = null;
@@ -1776,10 +1914,51 @@ export function cmdStatus(ctx) {
   if (s.run?.current) ctx.out(`current: ${s.run.current.feature ? `${s.run.current.feature} ${s.run.current.state}` : 'queue'} -> ${s.run.current.action}`);
   if (s.next_resume) ctx.out(`next resume: ${s.next_resume}`);
   ctx.out(`lock: ${s.lock}${s.stop_requested ? `; stop requested (${s.stop_requested.now ? 'now' : 'graceful'})` : ''}`);
-  for (const f of s.features) ctx.out(`${f.id} ${f.state}${f.hold_kind ? ` (${f.hold_kind})` : ''} tokens ${f.usage.tokens}/${cap(f.caps?.tokens)} turns ${f.usage.turns}/${cap(f.caps?.turns)}`);
+  for (const f of s.features) ctx.out(`${f.id} ${f.state}${f.hold_kind ? ` (${f.hold_kind})` : ''} tokens ${f.usage.tokens}/${cap(f.caps?.tokens)} turns ${f.usage.turns}/${cap(f.caps?.turns)}${f.usage.verify_tokens ? ` verify ${f.usage.verify_tokens}/${cap(f.caps?.verify_tokens)}` : ''}`);
   if (s.day) ctx.out(`day: tokens ${s.day.tokens}/${cap(s.day.cap)}`);
   ctx.out(`attention: ${s.attention}`);
   for (const e of s.errors) ctx.out(`warning: ${e}`);
+  return 0;
+}
+
+// ---- evidence (U57) ----------------------------------------------------------------------------------------------------------------
+// factory evidence <ID>: for the feature's latest verdict sha (the queue's, else the one sha dir kept, U18), one line per scenario run:
+// the scenario id, the run, its status (a fixed word: pass, fail, blocked or the fault reason) and the run's dir under
+// FACTORY_HOME/evidence/, with its evidence file names. Never a file's contents (the page text and the reply stay in those files, for
+// the person to open). No lock, no clone.
+const RUN_DIR = /^r([1-9]\d{0,2})$/;
+const SCEN_DIR = /^S-[1-9]\d{0,3}$/;
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export function cmdEvidence(ctx) {
+  const id = ctx.args.rest[0];
+  if (!FEATURE_ID.test(String(id ?? '')) || ctx.args.rest.length !== 1) refuse('evidence needs one feature id like FEATURE-001', 'run: factory evidence FEATURE-001');
+  const dirOk = (d) => { try { const st = fs.lstatSync(d); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; } };
+  const ls = (d) => { try { return fs.readdirSync(d).sort(); } catch { return []; } };
+  const root = path.join(ctx.fh, 'evidence', ctx.key, id);
+  let sha = null;
+  try { const f = fs.existsSync(ctx.queueFile) ? readQueue(ctx).features.find((x) => x.id === id) : null; if (f && SHA.test(String(f.verdict_sha)) && dirOk(path.join(root, f.verdict_sha))) sha = f.verdict_sha; } catch { /* the dir listing below */ }
+  if (!sha && dirOk(root)) { const shas = ls(root).filter((n) => SHA.test(n) && dirOk(path.join(root, n))); if (shas.length === 1) [sha] = shas; }
+  if (!sha) refuse(`${id} has no evidence`, 'evidence is kept for the latest verification of a feature with ui scenarios');
+  const word = (w) => (typeof w === 'string' && /^[a-z_]{1,32}$/.test(w) ? w : 'unknown');
+  let n = 0;
+  ctx.out(`${id} evidence at ${sha.slice(0, 7)}`);
+  for (const sc of ls(path.join(root, sha)).filter((x) => SCEN_DIR.test(x))) {
+    const runs = ls(path.join(root, sha, sc)).filter((x) => RUN_DIR.test(x)).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+    for (const r of runs) {
+      const dir = path.join(root, sha, sc, r);
+      if (!dirOk(dir)) continue;
+      let meta = null;
+      try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')); } catch { meta = null; }
+      const o = meta?.outcome;
+      const status = o && typeof o === 'object' ? (o.status ? word(o.status) : `fault ${word(o.error)}`) : 'unknown';
+      const files = ls(path.join(dir, 'evidence'));
+      const names = files.filter((x) => SAFE_NAME.test(x));
+      const other = files.length - names.length;
+      ctx.out(`${sc} ${r} ${status} ${dir} files: ${names.length ? names.join(', ') : '(none)'}${other ? ` (+${other} other)` : ''}`);
+      n++;
+    }
+  }
+  ctx.out(`runs: ${n}`);
   return 0;
 }
 
@@ -1805,9 +1984,10 @@ const HELP = `usage: factory scenarios [--only IDS] [--approve ID --by NAME] [--
        factory run [--only IDS] [--limit N] [--continue] [--raise-budget ID[=TOKENS]] [--dir D] [--base B]
        factory stop [--now] [--dir D]       stop the running factory run (graceful: after the current step; --now: also the CI wait)
        factory status [--json] [--dir D]    run state, features, usage against caps, next resume time, attention
+       factory evidence ID [--dir D]        the ui evidence of the feature's latest verification: one line per run (status, dir, file names)
        factory browser --check              self-test the UI evaluator's browser tools and save the probe (no repository needed)`;
-export const COMMANDS = { scenarios: cmdScenarios, run: cmdRun, stop: cmdStop, status: cmdStatus, browser: cmdBrowser };
-const NO_LOCK = new Set(['stop', 'status']); // they identify the repository but take no lock and never touch the clone
+export const COMMANDS = { scenarios: cmdScenarios, run: cmdRun, stop: cmdStop, status: cmdStatus, evidence: cmdEvidence, browser: cmdBrowser };
+const NO_LOCK = new Set(['stop', 'status', 'evidence']); // they identify the repository but take no lock and never touch the clone
 
 export async function main(argv, deps = {}) {
   let ctx;

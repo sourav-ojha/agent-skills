@@ -312,6 +312,9 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
 // ---- one evaluator run (Task 9) ---------------------------------------------------------------------------------------------------
 // U29: a session needs at least this many seconds of the verification budget left to start.
 export const EVALUATOR_MIN_START_S = 60;
+// U48: the expected tokens (tokensOf) of one evaluator session, for the verification budget preflight (nUi x 2 x this). PROVISIONAL:
+// the spec's placeholder; Slice 0 (Task 0, gated) sets it from the measured mean and the benchmark recalibrates it.
+export const EVALUATOR_ESTIMATE_TOKENS = 150000;
 const TEARDOWN_GRACE_MS = 10000; // U41 step 2
 const SURVIVOR_WAIT_MS = 3000;
 const PGID_POLL_MS = 50;

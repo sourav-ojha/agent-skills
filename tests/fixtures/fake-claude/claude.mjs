@@ -196,7 +196,8 @@ async function evaluator() {
     if (id) await emitResult(id, isErr);
     return (r.result?.content ?? []).map((c) => c.text ?? '').join('');
   };
-  const finish = async (text, code = 0) => { await assistant('msg_final', 'done'); await result({ result: text, num_turns: seq + 1 }); try { tap.stdin.end(); } catch { /* gone */ } return code; };
+  // evaluatorTokens (fake.json): the result's input_tokens (budget tests); evaluatorTurns: its num_turns.
+  const finish = async (text, code = 0) => { await assistant('msg_final', 'done'); await result({ result: text, num_turns: fromFile.evaluatorTurns ?? seq + 1, ...(Number.isInteger(fromFile.evaluatorTokens) ? { usage: { ...usage, input_tokens: fromFile.evaluatorTokens } } : {}) }); try { tap.stdin.end(); } catch { /* gone */ } return code; };
 
   if (plan === 'timeout') { process.on('SIGTERM', () => process.exit(143)); await sleep(600000); return 0; }
   if (plan === 'usage-limit') { await result({ is_error: true, api_error_status: 429, result: "You've hit your session limit \u00b7 resets 3:45pm", terminal_reason: 'api_error' }); return 1; }
@@ -243,7 +244,8 @@ async function evaluator() {
 }
 
 async function main() {
-  if (process.argv.includes('--mcp-config') && !process.env.FAKE_CLAUDE_MODE && !fromFile.mode) return evaluator();
+  // mode "factory" (the driver tests) also answers evaluator sessions with the evaluator plan.
+  if (process.argv.includes('--mcp-config') && !process.env.FAKE_CLAUDE_MODE && (!fromFile.mode || fromFile.mode === 'factory')) return evaluator();
   record();
   switch (cfg.mode) {
     case 'done':

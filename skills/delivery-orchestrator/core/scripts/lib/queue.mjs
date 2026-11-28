@@ -13,9 +13,9 @@ export const TRANSITIONS = {
   ci_failed: ['fixing', 'blocked'],
   verify_failed: ['fixing', 'blocked'],
   fixing: ['pr_open', 'blocked', 'awaiting_human'], // awaiting_human: a budget hold only
-  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'],
+  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'], // awaiting_human: also a verification budget hold (U48)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
-  awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing'], // building/fixing: deliver unhold after a budget hold
+  awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing', 'ci_passed'], // building/fixing/ci_passed: deliver unhold after a budget hold
   blocked: ['skipped'],
   merged: [],
   skipped: [],

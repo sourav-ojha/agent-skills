@@ -22,13 +22,13 @@ const EXPECTED = {
   fixing: ['pr_open', 'blocked', 'awaiting_human'],
   ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'],
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
-  awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing'],
+  awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing', 'ci_passed'], // ci_passed: the verification budget hold (Phase 1b, U48)
   blocked: ['skipped'],
   merged: [],
   skipped: [],
 };
 
-test('transitions: exactly the four new edges for budget holds, nothing else changed', () => {
+test('transitions: exactly the new edges for budget holds (Phase 2 four, Phase 1b awaiting_human -> ci_passed), nothing else changed', () => {
   assert.deepEqual(Q.TRANSITIONS, EXPECTED);
 });
 
@@ -92,7 +92,7 @@ test('hold with another kind (or none) from building or fixing is still refused'
 
 test('hold --kind budget is refused from every state but building and fixing, leaving the queue unchanged', (t) => {
   const r = repo(); t.after(() => fs.rmSync(r.root, { recursive: true, force: true }));
-  for (const st of ['queued', 'pr_open', 'ci_passed', 'verified']) {
+  for (const st of ['queued', 'pr_open', 'verified']) { // ci_passed takes a budget hold since Phase 1b (U48)
     r.setState(st);
     const before = fs.readFileSync(r.qf, 'utf8');
     const x = r.d(r.qf, 'hold', 'FEATURE-001', '--reason', 'r', '--kind', 'budget');

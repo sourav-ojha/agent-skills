@@ -102,8 +102,9 @@ test('the author prompt has the cli shape, the kind choice, and the spec CLI con
   assert.match(p, /"kind": "cli"/);
   assert.match(p, /"run": \{"args"/);
   assert.match(p, /Use `cli` when the spec has a CLI contract and no HTTP contract/);
-  assert.match(p, /Use `api` when the spec has an HTTP contract \(also when it has both contracts\)/);
-  assert.match(p, /Use `ui` only when the spec has neither contract/);
+  assert.match(p, /Use `api` when the spec has an HTTP contract \(also when it has both an HTTP and a CLI contract\)/);
+  assert.match(p, /Use `ui` when the spec has a UI contract, or when it has no contract at all/);
+  assert.match(p, /### UI contract\n\(none\)/);
   assert.match(p, /### CLI contract \(arguments after the program name\)\n- `about`\n- `about --json`/);
   assert.match(p, /### HTTP contract\n\(none\)/);
 });
