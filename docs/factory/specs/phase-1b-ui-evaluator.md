@@ -336,7 +336,7 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
 - Decision: **U48** (I5) Budgets.
   - Evaluator sessions count toward the feature and day **token** caps.
   - They are **excluded from the feature turn cap**. That cap is a builder runaway guard, 400 turns by default (`config.mjs:42`), and a `ui` verification can use 2 × 60 × 10 turns, already bounded by `max_turns` × sessions. `featureUsage` gains a role filter for turns.
-  - At the start of a `ui` verification, if the worst-case token estimate exceeds the remaining feature token budget, the feature is parked as a budget hold before any session, rather than partway through. The estimate is `nUi × 2 × verification.evaluator_estimate_tokens`, a constant 150,000 recalibrated from the benchmark.
+  - At the start of a `ui` verification, if the worst-case token estimate exceeds the remaining feature token budget, the feature is parked as a budget hold before any session, rather than partway through. The estimate is `nUi × 2 × EVALUATOR_ESTIMATE_TOKENS`, a code constant (not a config key) of 150,000, recalibrated from the benchmark.
 - Decision: **U49** (I6) Tokens.
   - Criterion 9 uses `tokensOf` (`in + out + cache_create`, `usage.mjs`) on **both** sides.
   - The run record's `tokens_by_role` (which adds `cache_read`) is not used for it. `cache_read` is reported separately.
@@ -503,7 +503,7 @@ These departures are recorded in `phase-1-verification-gate.md` under "1b amendm
   - `docs/factory/spikes/browser-sandbox.md`;
   - `tests/fixtures/fake-browser-mcp/server.mjs` and `tests/fixtures/sandbox/app-profile-golden.json`.
 - **Changed files:**
-  - `core/scripts/lib/{sandbox,sessions,verify,scenarios,criteria,config,configschema,readiness,runrecord,driver,queue,antigaming,usage,factorycheck}.mjs`;
+  - `core/scripts/lib/{sandbox,sessions,verify,scenarios,criteria,config,configschema,readiness,runrecord,driver,queue,antigaming,usage,factorycheck}.mjs`, plus `hardstops.mjs` if it pins the builder settings sha;
   - `core/scripts/{factory,deliver}.mjs`;
   - `core/prompts/scenario-author.md` and `core/settings/builder.json` (U44 denies);
   - `references/{verification,factory-driver,readiness,config,run-control,states}.md`;
