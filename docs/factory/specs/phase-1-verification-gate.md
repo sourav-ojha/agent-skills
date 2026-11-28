@@ -324,3 +324,14 @@ Prompts are tuned only on the tuning set. `bench run` runs the held-out set; twi
 1. Default `scenario_approval`: `auto` (current) or `human` until the benchmark has run?
 2. Evaluator model: same as the builder, or always the strongest available?
 3. Are your target repos public, or on a plan that allows branch protection on private repos? (D8 depends on it.)
+
+## 1b amendments
+
+The 1b detail spec, [phase-1b-ui-evaluator.md](phase-1b-ui-evaluator.md), departs from this spec in the following ways. It takes precedence for 1b.
+
+1. **No `symptom` sentence.** The evaluator returns a word from a fixed family list instead of a sentence, so page text never reaches the builder (U19, U20).
+2. **The verdict file keeps its 7 keys.** It holds no evidence paths and no per-session tokens: evidence is found by a convention path under `FACTORY_HOME/evidence/`, and tokens are kept in the run record (U18, U32).
+3. **An evaluator session timeout is an evaluator fault, not a Phase 2 interruption.** The run is retried once and then the feature is held (`evaluator`). A second hold blocks the feature. Finished runs are kept by a checkpoint (U21, U30, U52).
+4. **The second session controls judgement variance, not prompt injection.** Both sessions see the same page. The injection barriers are listed in the 1b security model (U22, U40).
+5. **Criterion 9 counts the author's tokens as verification tokens.** Tokens are `in + out + cache_create` (U49).
+6. **The evaluator does not read the scenario from a file in its working directory.** The prompt is sent on stdin and the cwd is empty. A per-role config dir is used only if subscription auth survives it (U44, U51).
