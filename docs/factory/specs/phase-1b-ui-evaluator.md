@@ -105,7 +105,7 @@ Browser, session and confinement
 - Decision: **U12** The browser tool is Playwright MCP (`@playwright/mcp`), pinned to the version Task 1 measures. Chromium comes from the matching Playwright download, headless and isolated (in-memory profile). The tools are **machine-local** at `FACTORY_HOME/tools/browser/<version>/`, installed once by the person with documented commands (a download, so it is never automatic) and never taken from the repo. The driver checks the owner, that it is not group- or world-writable, that there are no symlinks, and that the version equals the pinned one. Reason: the repo is the untrusted side, and keeping the tools under `FACTORY_HOME` puts them out of the builder's reach.
 - Decision: **U13** Session confinement:
   - The new `evaluator` role in `sessions.mjs` runs `--tools "" --no-session-persistence --strict-mcp-config --mcp-config <file>`. That file names exactly one stdio server, `browser`, whose command is `process.execPath` running `core/scripts/mcptap.mjs <tap config>`.
-  - `core/settings/evaluator.json` denies every built-in tool (as `author.json` does). It allows exactly the tap allowlist (`mcp__browser__<tool>`), explicitly denies the dangerous browser tools by name, turns hooks off, denies `FACTORY_HOME` reads, and asks for no persistence.
+  - `core/settings/evaluator.json` denies every built-in tool (as `author.json` does). It allows exactly the tap allowlist (`mcp__browser__<tool>`), explicitly denies the dangerous browser tools by name, turns hooks off and denies `FACTORY_HOME` reads. The session runs with `--no-session-persistence`, so no transcript holds the scenario.
   - The cwd is an empty dir under `FACTORY_HOME/run/evaluator/<rand>/`.
 - Decision: **U14** The tap enforces, whatever the session asks for:
   - **Allowlist.** `browser_navigate`, `browser_navigate_back`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill_form`, `browser_select_option`, `browser_press_key`, `browser_hover`, `browser_wait_for`, `browser_handle_dialog`, `browser_take_screenshot`, `browser_console_messages`, `browser_network_requests` and `browser_close`. `tools/list` is filtered to this list, and any other `tools/call` is refused with a JSON-RPC error and logged as `refused`. Never allowed: `browser_evaluate`, `browser_run_code`, `browser_file_upload`, `browser_install`, `browser_tabs`, `browser_resize`, `browser_drag`, `browser_pdf_save` and the vision or mouse-coordinate tools.
@@ -162,7 +162,8 @@ Evaluator report and trust
 
 Verification flow, verdict and states
 - Decision: **U25** Dispatch:
-  - `scenarioPlan` returns `kind: 'api' | 'cli' | 'ui' | 'api+ui'`. `api`, `ui` and `api+ui` use `appPlan(config)`, and a `ui` set also requires `app.ui`.
+  - `scenarioPlan` returns `kind: 'api' | 'cli' | 'ui' | 'api+ui'`. `api`, `ui` and `api+ui` use `appPlan(config)`, and a set with `ui` also requires `app.ui` and a current browser check: without one, `verifyFeature` refuses before making a worktree.
+  - The verifier re-checks `ui` scenarios for shape only. It has no spec, so the contract binding is the lint's job, at authoring and at every run start.
   - In `oneRun`, the app's seed, start and ready steps are unchanged. Then `api` scenarios call `runApiScenario` and `ui` scenarios call `runUiScenario`. The stop and the after-phase survivor and port checks are unchanged.
   - `api` scenarios run before `ui` ones. If any `api` scenario is not `pass`, the `ui` scenarios are not run and are recorded `blocked`. The brief from that verification leaves them out, but a brief recomputed from the stored verdict after a restart has generic lines for them (documented).
 - Decision: **U26** `verifiable(doc, config, { browser })` reasons:
