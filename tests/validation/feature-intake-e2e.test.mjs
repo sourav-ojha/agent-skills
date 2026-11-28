@@ -95,7 +95,7 @@ const scenarioDoc = (hash) => ({
   feature: 'FEATURE-001', criteria_hash: hash, canary: CAN,
   scenarios: [
     { id: 'S-1', covers: ['AC-1', 'EC-1'], kind: 'api', request: { method: 'GET', path: `/api/health?probe=${CAN}` }, assert: [{ status: 200 }] },
-    { id: 'S-2', covers: ['ER-1'], kind: 'ui', steps: ['Send a POST to the health route'], expect: ['It answers HTTP 405'] },
+    { id: 'S-2', covers: ['ER-1'], kind: 'api', request: { method: 'GET', path: `/api/health?probe=${CAN}&down=1` }, assert: [{ status: 503 }] },
   ],
 });
 const approvedOne = () => addIntake(tmpDir('fi-e2e-s-'), { 'FEATURE-001': draft('FEATURE-001') });
