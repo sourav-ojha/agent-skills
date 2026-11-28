@@ -82,5 +82,13 @@ test('feature-intake check warns on a CLI plus UI contract and still passes', ()
   const noHttp = (dir) => { const f = path.join(dir, '.product', 'features', 'FEATURE-001.md'); fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/## HTTP contract[\s\S]*?(?=## UI contract)/, '')); return dir; };
   const only = run(noHttp(withBlocks(UI)), ['check', 'FEATURE-001']);
   assert.equal(only.status, 0, only.stdout + only.stderr);
-  assert.doesNotMatch(only.stdout, /one kind per feature/);
+  assert.doesNotMatch(only.stdout, /mixed contracts|split the feature/);
+  // U5: api plus ui is allowed, so an HTTP plus UI contract does not warn
+  const httpUi = run(withBlocks(UI), ['check', 'FEATURE-001']);
+  assert.equal(httpUi.status, 0, httpUi.stdout + httpUi.stderr);
+  assert.match(fs.readFileSync(path.join(REPO, 'tests', 'fixtures', 'intake', 'valid-minimal.md'), 'utf8'), /## HTTP contract/);
+  assert.doesNotMatch(httpUi.stdout, /mixed contracts|split the feature/);
+  // a CLI contract with both still warns once, naming all three
+  const all = run(withBlocks('## CLI contract\n\n- `seo about`\n\n' + UI), ['check', 'FEATURE-001']);
+  assert.equal((all.stdout.match(/mixed contracts/g) ?? []).length, 1, all.stdout);
 });

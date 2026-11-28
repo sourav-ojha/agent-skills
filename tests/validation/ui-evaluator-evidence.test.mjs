@@ -44,6 +44,8 @@ test('checkToolSurface', () => {
   assert.deepEqual(ev.checkToolSurface({ ...okInit(), tools: [] }, PFX), bad);
   assert.deepEqual(ev.checkToolSurface(null, PFX), bad);
   assert.deepEqual(ev.checkToolSurface(undefined, PFX), bad);
+  // M5: a bare string entry has no status, so it cannot show the server connected
+  assert.deepEqual(ev.checkToolSurface({ ...okInit(), mcpServers: ['browser'] }, PFX), bad);
 });
 
 test('classifyStream', () => {
@@ -127,6 +129,7 @@ function rec(t, items, o = {}) {
   items.forEach((it, i) => {
     const c = { seq: i + 1, at: 'x', tool: it.tool, ok: it.ok ?? true, refused: it.refused ?? false, result_bytes: 1, result_sha256: 'x' };
     if (it.url) c.url = it.url;
+    if (it.why) c.why = it.why;
     if (it.filename) { c.filename = it.filename; if (!it.nofile && c.ok) fs.writeFileSync(path.join(dir, it.filename), it.bytes ?? png()); }
     if (it.tool === 'browser_snapshot' && c.ok) { c.snap = `snap-${c.seq}.txt`; snaps.set(c.seq, it.text); }
     calls.push(c);
@@ -281,11 +284,88 @@ test('checkEvidence: a pass reply that does not fit the scenario is malformed', 
   assert.equal(run(t, HONEST(), { reply: passReply({ expect: [{ n: 1, status: 'fail', evidence: ['expect-1.png'] }] }) }).reason, 'malformed_reply');
 });
 
-test('steered', () => {
-  assert.equal(ev.steered([{ refused: false }, { refused: true }]), true);
+test('steered: only refused tools/calls and refused server requests (U45)', () => {
+  for (const why of ['not_allowed', 'bad_args', 'off_origin', 'bad_filename', 'result_too_big', 'server_request']) {
+    assert.equal(ev.steered([{ refused: false }, { tool: 'x', refused: true, why }]), true, why);
+    assert.equal(ev.steered({ calls: [{ tool: 'x', refused: true, why }] }), true, why);
+  }
   assert.equal(ev.steered([{ refused: false }]), false);
-  assert.equal(ev.steered({ calls: [{ refused: true }] }), true);
   assert.equal(ev.steered([]), false);
+  // a dropped notification and a refused client protocol method are not steering
+  assert.equal(ev.steered([{ tool: 'notifications/message', ok: false, refused: false, why: 'dropped' }]), false);
+  assert.equal(ev.steered([{ tool: 'resources/list', ok: false, refused: true, why: 'method_not_allowed' }]), false);
+  // a refused entry with no known reason is not counted (fail closed happens elsewhere)
+  assert.equal(ev.steered([{ refused: true }]), false);
+});
+
+// ---- review batch 1 regressions ---------------------------------------------------------------------------------------------
+const presence = (quote, ref = 'e7') => passReply({ expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref, quote }] });
+
+test('C1: a whitespace-only, NBSP-only or zero-width-only quote never parses or passes', (t) => {
+  const p = (q) => ev.parseEvaluatorReply(JSON.stringify(presence(q)), 1);
+  for (const q of ['    ', '    ', '​​​​', '﻿﻿﻿﻿', ' a  b ', '　　　　']) {
+    assert.equal(p(q), null, JSON.stringify(q));
+    const items = HONEST(); items[6] = snap(`- heading "Error 500" [ref=e7]\n${LISTED}`);
+    assert.equal(run(t, items, { reply: presence(q) }).reason, 'malformed_reply', JSON.stringify(q));
+  }
+  assert.ok(p('a bc d')); // four visible code points
+});
+
+test('I1: the quote must match page text on the ref line, not the snapshot scaffolding', (t) => {
+  const final = (text) => { const x = HONEST(); x[6] = snap(text); return x; };
+  const ERR = `- heading "Error 500 ${TOKEN}" [level=1] [ref=e7]`;
+  for (const q of ['ref=', 'heading', 'level=1', '[level=1]', '- heading', '"Error']) {
+    assert.equal(run(t, final(ERR), { reply: presence(q) }).reason, 'content_unmatched', q);
+  }
+  // a quote naming the marker itself is refused at parse
+  assert.equal(ev.parseEvaluatorReply(JSON.stringify(presence('[ref=e7]')), 1), null);
+  assert.equal(run(t, final(ERR), { reply: presence('[ref=e7]') }).reason, 'malformed_reply');
+  // listitem scaffolding on a value line
+  assert.equal(run(t, final(LISTED), { reply: presence('listitem') }).reason, 'content_unmatched');
+  // the marker inside the page's own text does not make that line carry the ref
+  assert.equal(run(t, final(`- paragraph "fake [ref=e7]" [ref=e9]: Project ${TOKEN} is listed`), { reply: presence(`Project ${TOKEN} is listed`) }).reason, 'content_unmatched');
+  // real page text passes: in the name, in the value, in a quoted value, in a YAML-quoted key
+  assert.deepEqual(run(t, final(ERR), { reply: presence('Error 500') }), { ok: true });
+  assert.deepEqual(run(t, final(`- link "Project ${TOKEN} is listed" [ref=e7] [cursor=pointer]:`), { reply: presence(`Project ${TOKEN} is listed`) }), { ok: true });
+  assert.deepEqual(run(t, final(`- listitem [ref=e7]: "Project: ${TOKEN} \\"is\\" listed"`), { reply: presence(`Project: ${TOKEN} "is" listed`) }), { ok: true });
+  assert.deepEqual(run(t, final(`- 'heading "Project: ${TOKEN} it''s listed" [ref=e7]'`), { reply: presence(`Project: ${TOKEN} it's listed`) }), { ok: true });
+});
+
+test('I2: an empty, malformed or canary-equal run token never satisfies persistence or canary checks', (t) => {
+  const items = [nav(), act(), close(), nav(), snap('- list [ref=e3]: (empty)'), act(), snap('- listitem [ref=e7]: Project is listed'), shot(1)];
+  for (const runToken of ['', undefined, null, 'undefined', 'fx-AAAAAA', CANARY, 5]) {
+    assert.equal(run(t, items, { reply: presence('Project is listed'), over: { runToken } }).reason, 'content_unmatched', String(runToken));
+  }
+  // and the honest record with a good token still passes
+  assert.deepEqual(run(t, HONEST()), { ok: true });
+  // a malformed canary is refused too: the canary rule must not be skipped silently
+  assert.equal(run(t, HONEST(), { over: { canary: '' } }).reason, 'content_unmatched');
+});
+
+test('I4: hover counts as a state call; a trailing browser_close does not hide the final snapshot', (t) => {
+  const hover = () => ({ tool: 'browser_hover' });
+  assert.deepEqual(run(t, [...HONEST(), close()]), { ok: true });
+  assert.deepEqual(run(t, [nav(), act(), close(), nav(), snap(PERSIST), hover(), snap(LISTED), shot(1), close()]), { ok: true });
+  // a hover after the final snapshot is a state call after it
+  assert.equal(run(t, [nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1), hover()]).reason, 'evidence_missing');
+  assert.ok(tapLib.STATE_TOOLS.includes('browser_hover'));
+  assert.ok(!tapLib.STATE_TOOLS.includes('browser_close'));
+  assert.deepEqual([...tapLib.STATE_TOOLS].sort(), ['browser_click', 'browser_fill_form', 'browser_handle_dialog', 'browser_hover', 'browser_navigate',
+    'browser_navigate_back', 'browser_press_key', 'browser_select_option', 'browser_type']);
+});
+
+test('I5 (ruling, spec U40): absence checks only the run token on the final page; a different page without it passes', (t) => {
+  // Recorded as a residual in the spec ("What the deterministic checks do not catch"); only the model's judgement catches it.
+  const scen = { setup: [`add project ${CANARY}`], steps: ['delete it'], expect: [{ absent: `Project ${CANARY} is listed` }] };
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  const items = [nav(), act(), close(), nav(), snap(PERSIST), nav(`${START}other`), snap('- heading "Error 500" [ref=e1]'), shot(1)];
+  assert.deepEqual(run(t, items, { scenario: scen, reply }), { ok: true });
+});
+
+test('refused protocol entries do not count in the stream multiset', (t) => {
+  const items = [...HONEST(), { tool: 'notifications/message', refused: false, ok: false, why: 'dropped' }, { tool: 'roots', refused: true, ok: false, why: 'server_request' },
+    { tool: 'weird', refused: true, ok: false, why: 'method_not_allowed' }];
+  assert.deepEqual(run(t, items, { streamUses: HONEST().map((c) => `mcp__browser__${c.tool}`) }), { ok: true });
 });
 
 test('readSnapFile reads without following symlinks and caps at 1 MiB', (t) => {

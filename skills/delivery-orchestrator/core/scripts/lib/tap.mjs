@@ -9,29 +9,60 @@ import { spawn as nodeSpawn } from 'node:child_process';
 export const TAP_TOOLS = Object.freeze(['browser_navigate', 'browser_navigate_back', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_fill_form',
   'browser_select_option', 'browser_press_key', 'browser_hover', 'browser_wait_for', 'browser_handle_dialog', 'browser_take_screenshot',
   'browser_console_messages', 'browser_network_requests', 'browser_close']);
-// Calls that change the page or its storage.
+// U17's state-changing calls, exactly. browser_close is not one: U46 checks it on its own, and a close after the final snapshot is honest.
 export const STATE_TOOLS = Object.freeze(['browser_navigate', 'browser_navigate_back', 'browser_click', 'browser_type', 'browser_fill_form',
-  'browser_select_option', 'browser_press_key', 'browser_handle_dialog', 'browser_close']);
+  'browser_select_option', 'browser_press_key', 'browser_hover', 'browser_handle_dialog']);
 // Calls that only look.
-export const OBSERVE_TOOLS = Object.freeze(['browser_snapshot', 'browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_hover', 'browser_wait_for']);
+export const OBSERVE_TOOLS = Object.freeze(['browser_snapshot', 'browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_wait_for']);
 export const EVIDENCE_NAME = /^(expect|step)-[1-9]\d?\.png$/;
 export const CLIENT_METHODS = Object.freeze(['initialize', 'notifications/initialized', 'ping', 'tools/list', 'tools/call', 'notifications/cancelled']);
 export const SERVER_NOTIFICATIONS = Object.freeze(['notifications/progress']);
 export const TRUNCATION_MARKER = '\n[tap: result truncated]';
 export const LOG_FILE = 'tap.jsonl';
 export const PGID_FILE = 'server.pgid';
+// Log `why` values. A refused tools/call carries one of CALL_REFUSALS; protocol messages carry one of the other three.
+// U45: only refused tools/calls and refused server requests mean the page steered the session.
+export const CALL_REFUSALS = Object.freeze(['not_allowed', 'bad_args', 'off_origin', 'bad_filename', 'result_too_big']);
+export const WHY_SERVER_REQUEST = 'server_request';
+export const WHY_CLIENT_METHOD = 'method_not_allowed';
+export const WHY_DROPPED = 'dropped';
+export const PROTOCOL_WHY = Object.freeze([WHY_SERVER_REQUEST, WHY_CLIENT_METHOD, WHY_DROPPED]);
 const MAX_LOG_CALLS = 10000;
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 
 export const filterToolList = (tools) => (Array.isArray(tools) ? tools.filter((t) => t && TAP_TOOLS.includes(t.name)) : []);
 
+// The server's initialize result as forwarded: an allowlist (protocolVersion, capabilities.tools, serverInfo name and version).
+// instructions, _meta, free-text serverInfo fields and any future key are dropped.
 export function stripInitialize(result) {
-  const { instructions, capabilities, ...rest } = result && typeof result === 'object' ? result : {};
-  void instructions;
-  return { ...rest, capabilities: capabilities && typeof capabilities === 'object' && 'tools' in capabilities ? { tools: capabilities.tools } : {} };
+  const r = result && typeof result === 'object' ? result : {};
+  const out = {};
+  if (typeof r.protocolVersion === 'string') out.protocolVersion = r.protocolVersion;
+  out.capabilities = r.capabilities && typeof r.capabilities === 'object' && 'tools' in r.capabilities ? { tools: r.capabilities.tools } : {};
+  if (r.serverInfo && typeof r.serverInfo === 'object') {
+    const si = {};
+    for (const k of ['name', 'version']) if (typeof r.serverInfo[k] === 'string') si[k] = r.serverInfo[k].slice(0, 128);
+    out.serverInfo = si;
+  }
+  return out;
 }
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+// The client's initialize params as forwarded: no client capabilities (so an honest server never asks roots, sampling or elicitation,
+// which the tap would have to refuse), no _meta, and clientInfo reduced to its name and version.
+export function stripClientInitialize(params) {
+  const p = isObj(params) ? params : {};
+  const out = {};
+  if (typeof p.protocolVersion === 'string') out.protocolVersion = p.protocolVersion.slice(0, 64);
+  out.capabilities = {};
+  if (isObj(p.clientInfo)) {
+    const ci = {};
+    for (const k of ['name', 'version']) if (typeof p.clientInfo[k] === 'string') ci[k] = p.clientInfo[k].slice(0, 128);
+    out.clientInfo = ci;
+  }
+  return out;
+}
 
 export function checkCall(params, { origin, probe = false } = {}) {
   const name = params?.name;
@@ -74,18 +105,41 @@ function lineReader(stream, cap, onLine, onOverflow) {
   });
 }
 
-const cutForModel = (result, limit) => {
+// Bytes one code point (or lone surrogate) costs inside a JSON.stringify'd string.
+const SHORT_ESC = new Set([0x22, 0x5c, 0x08, 0x0c, 0x0a, 0x0d, 0x09]);
+const jsonCost = (cp) => (SHORT_ESC.has(cp) ? 2 : cp < 0x20 ? 6 : cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp >= 0xd800 && cp <= 0xdfff ? 6 : cp < 0x10000 ? 3 : 4);
+// The longest prefix of s (whole code points) whose escaped JSON form fits in budget bytes. Returns [prefix, bytes used].
+function cutJson(s, budget) {
+  let used = 0, i = 0;
+  while (i < s.length) {
+    const cp = s.codePointAt(i), w = cp > 0xffff ? 2 : 1, c = jsonCost(cp);
+    if (used + c > budget) break;
+    used += c; i += w;
+  }
+  return [s.slice(0, i), used];
+}
+const stringCost = (s) => cutJson(s, Infinity)[1];
+
+// U14: the result sent to the model is at most `limit` bytes as serialised JSON, truncation marker included. Escaping is counted,
+// so a quote-, backslash- or control-heavy page cannot inflate it. Non-text items are dropped from a cut result.
+export const cutForModel = (result, limit) => {
   if (Buffer.byteLength(JSON.stringify(result)) <= limit) return result;
-  let left = limit; const content = [];
+  const tail = result?.isError ? { isError: true } : {};
+  const ITEM = Buffer.byteLength(JSON.stringify({ type: 'text', text: '' }));
+  let left = limit - Buffer.byteLength(JSON.stringify({ content: [], ...tail })) - stringCost(TRUNCATION_MARKER);
+  const content = [];
   for (const item of Array.isArray(result?.content) ? result.content : []) {
-    if (item?.type !== 'text' || typeof item.text !== 'string' || left <= 0) continue;
-    const b = Buffer.from(item.text, 'utf8');
-    const cut = b.length > left ? b.subarray(0, left).toString('utf8') : item.text;
-    left -= Math.min(b.length, left);
-    content.push({ type: 'text', text: cut });
+    if (item?.type !== 'text' || typeof item.text !== 'string') continue;
+    const over = ITEM + (content.length ? 1 : 0);
+    if (left - over <= 0) break;
+    left -= over;
+    const [text, used] = cutJson(item.text, left);
+    left -= used;
+    content.push({ type: 'text', text });
+    if (text.length < item.text.length) break;
   }
   if (content.length) content.at(-1).text += TRUNCATION_MARKER; else content.push({ type: 'text', text: TRUNCATION_MARKER.trim() });
-  return { content, ...(result?.isError ? { isError: true } : {}) };
+  return { content, ...tail };
 };
 
 const textOf = (result) => (Array.isArray(result?.content) ? result.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n') : '');
@@ -128,6 +182,8 @@ export function runTap(config, { stdin, stdout, spawn = nodeSpawn, signal } = {}
       return true;
     };
     const logRefused = (tool, why, extra = {}) => log({ tool, ok: false, refused: true, why, ...extra, result_bytes: 0, result_sha256: null });
+    // U14: a notification outside the allowlist is dropped and logged. It is not a refusal and never steers (U45).
+    const logDropped = (method) => log({ tool: method.slice(0, 80), ok: false, refused: false, why: WHY_DROPPED, result_bytes: 0, result_sha256: null });
 
     const onClient = (line) => {
       let m;
@@ -136,8 +192,9 @@ export function runTap(config, { stdin, stdout, spawn = nodeSpawn, signal } = {}
       const hasId = m.id !== undefined && m.id !== null;
       if (typeof m.method !== 'string') return; // a client response: nothing it could answer was forwarded
       if (!CLIENT_METHODS.includes(m.method)) {
-        if (!logRefused(m.method.slice(0, 80), 'not_allowed')) return;
-        return hasId ? toClient(rpcError(m.id, -32601, 'method not allowed')) : undefined;
+        if (!hasId) return void logDropped(m.method);
+        if (!logRefused(m.method.slice(0, 80), WHY_CLIENT_METHOD)) return;
+        return toClient(rpcError(m.id, -32601, 'method not allowed'));
       }
       if (m.method === 'ping') return hasId ? toClient({ jsonrpc: '2.0', id: m.id, result: {} }) : undefined;
       if (m.method === 'tools/call') {
@@ -155,8 +212,10 @@ export function runTap(config, { stdin, stdout, spawn = nodeSpawn, signal } = {}
         pending.set(key(m.id), { kind: 'call', tool, extra });
         return toServer({ jsonrpc: '2.0', id: m.id, method: 'tools/call', params: { name: m.params.name, arguments: c.args } });
       }
+      if (hasId && pending.has(key(m.id))) return toClient(rpcError(m.id, -32600, 'duplicate id'));
       if (hasId) pending.set(key(m.id), { kind: m.method });
-      toServer({ jsonrpc: '2.0', ...(hasId ? { id: m.id } : {}), method: m.method, ...(m.params !== undefined ? { params: m.params } : {}) });
+      const params = m.method === 'initialize' ? stripClientInitialize(m.params) : m.params;
+      toServer({ jsonrpc: '2.0', ...(hasId ? { id: m.id } : {}), method: m.method, ...(params !== undefined ? { params } : {}) });
     };
 
     const finishCall = (id, p, msg, bytes) => {
@@ -188,11 +247,11 @@ export function runTap(config, { stdin, stdout, spawn = nodeSpawn, signal } = {}
       if (!isObj(m)) return;
       if (typeof m.method === 'string') {
         if (m.id !== undefined && m.id !== null) { // a server request: never forwarded
-          if (!logRefused(m.method.slice(0, 80), 'not_allowed')) return;
+          if (!logRefused(m.method.slice(0, 80), WHY_SERVER_REQUEST)) return;
           return toServer(rpcError(m.id, -32601, 'method not allowed'));
         }
         if (SERVER_NOTIFICATIONS.includes(m.method)) return toClient({ jsonrpc: '2.0', method: m.method, ...(m.params !== undefined ? { params: m.params } : {}) });
-        return void logRefused(m.method.slice(0, 80), 'not_allowed');
+        return void logDropped(m.method);
       }
       const k = key(m.id), p = pending.get(k);
       if (!p) return;

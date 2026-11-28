@@ -12,8 +12,11 @@ try {
   config = JSON.parse(fs.readFileSync(file, 'utf8'));
 } catch { fail('config unreadable'); }
 const c = config?.caps;
+// The origin must be an exact http origin (scheme, host, port; no path, credentials or trailing slash): the tap compares URL.origin to it.
+const httpOrigin = (o) => { if (typeof o !== 'string') return false; try { const u = new URL(o); return u.protocol === 'http:' && u.origin === o; } catch { return false; } };
 const ok = config?.v === 1 && Array.isArray(config.server) && config.server.length > 0 && config.server.every((s) => typeof s === 'string')
-  && typeof config.origin === 'string' && typeof config.logDir === 'string' && c && ['clientMsg', 'serverResult', 'toModel', 'capture', 'calls'].every((k) => Number.isInteger(c[k]) && c[k] > 0);
+  && httpOrigin(config.origin) && (config.probe === true || config.probe === false)
+  && typeof config.logDir === 'string' && c && ['clientMsg', 'serverResult', 'toModel', 'capture', 'calls'].every((k) => Number.isInteger(c[k]) && c[k] > 0);
 if (!ok) fail('config invalid');
 const ac = new AbortController();
 process.on('SIGTERM', () => ac.abort());

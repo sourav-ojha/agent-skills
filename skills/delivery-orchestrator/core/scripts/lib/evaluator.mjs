@@ -3,7 +3,7 @@
 // never on what the model says it did. No browser, no model calls, no network. Zero dependencies.
 import fs from 'node:fs';
 import path from 'node:path';
-import { STATE_TOOLS, TAP_TOOLS, EVIDENCE_NAME } from './tap.mjs';
+import { STATE_TOOLS, TAP_TOOLS, EVIDENCE_NAME, CALL_REFUSALS, WHY_SERVER_REQUEST, PROTOCOL_WHY } from './tap.mjs';
 
 const MIB = 1048576;
 
@@ -51,9 +51,7 @@ export function checkToolSurface(init, prefix = '') {
   const servers = init.mcpServers ?? init.mcp_servers;
   if (!Array.isArray(servers) || servers.length !== 1) return bad;
   const s = servers[0];
-  const name = typeof s === 'string' ? s : s?.name;
-  if (name !== 'browser') return bad;
-  if (isObj(s) && s.status !== 'connected') return bad;
+  if (!isObj(s) || s.name !== 'browser' || s.status !== 'connected') return bad;
   if (!Array.isArray(init.tools) || init.tools.length === 0) return bad;
   if (!init.tools.every((t) => typeof t === 'string' && ALLOWED_FULL.includes(t))) return bad;
   if (!REQUIRED_TOOLS.every((t) => init.tools.includes(prefix + t))) return bad;
@@ -70,7 +68,17 @@ export function classifyStream(tools, allowed = allowedToolNames()) {
 
 const REF = /^[A-Za-z0-9_-]{1,32}$/;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
-const validQuote = (q) => { if (typeof q !== 'string' || CONTROL.test(q)) return false; const n = [...q].length; return n >= UI_LIMITS.quoteMin && n <= UI_LIMITS.quoteMax; };
+// Code points that show: not whitespace (JS \s covers NBSP and U+3000), not a control, format (zero-width, BOM, soft hyphen) or separator.
+const VISIBLE = /[^\s\p{Cc}\p{Cf}\p{Z}]/gu;
+const norm = (s) => s.replace(/\s+/g, ' ').trim();
+// U19/U40: 4 to 120 characters of page text. At least quoteMin of them must be visible, so a blank quote cannot match everything,
+// and a quote naming a snapshot ref marker is not page text.
+const validQuote = (q) => {
+  if (typeof q !== 'string' || CONTROL.test(q) || q.includes('[ref=')) return false;
+  const n = [...q].length;
+  if (n < UI_LIMITS.quoteMin || n > UI_LIMITS.quoteMax) return false;
+  return (q.match(VISIBLE)?.length ?? 0) >= UI_LIMITS.quoteMin && [...norm(q)].length >= UI_LIMITS.quoteMin;
+};
 const ENTRY_KEYS = ['n', 'status', 'evidence', 'ref', 'quote'];
 
 // U19. expectCount: the scenario's expectation count. kinds (optional): per-expectation 'presence' | 'absent', which makes the
@@ -110,7 +118,10 @@ export function parseEvaluatorReply(text, expectCount, kinds) {
 }
 
 const callsOf = (tap) => (Array.isArray(tap) ? tap : Array.isArray(tap?.calls) ? tap.calls : []);
-export const steered = (tap) => callsOf(tap).some((c) => c?.refused === true);
+// U45: a refused tools/call or a refused server request. Dropped notifications and refused client protocol methods are not steering.
+export const steered = (tap) => callsOf(tap).some((c) => c?.refused === true && (CALL_REFUSALS.includes(c.why) || c.why === WHY_SERVER_REQUEST));
+// A tap log line for a tools/call (allowed or refused), as opposed to a protocol message the tap refused or dropped.
+const isCallEntry = (c) => typeof c?.tool === 'string' && !PROTOCOL_WHY.includes(c.why);
 
 // Reads snap-<seq>.txt from the tap dir: no symlinks, regular file only, at most the 1 MiB capture cap. null when unreadable.
 export function readSnapFile(dir) {
@@ -154,9 +165,57 @@ export function checkPng(dir, name, startedMs, endedMs) {
   } catch { return 'bad'; } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } } }
 }
 
-const norm = (s) => s.replace(/\s+/g, ' ').trim();
 const sameUrl = (a, b) => { if (typeof a !== 'string') return false; try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
 const absentText = (e) => (isObj(e) && typeof e.absent === 'string' ? e.absent : null);
+// U56: the run token and the canary share the format fx-<6 hex>.
+const TOKEN = /^fx-[0-9a-f]{6}$/;
+
+// A Playwright aria snapshot line: `- <role>[ "<name>"][ [attr]...][: <value>]`, the whole key optionally YAML single-quoted.
+// Returns { attrs: ['[ref=e1]', ...], texts: [name, value] } with only the page text in texts, or null for any other line.
+const LINE_KEY = /^([A-Za-z][\w-]*)(?:\s+"((?:[^"\\]|\\.)*)")?((?:\s+\[[^\]\n]*\])*)$/;
+const unquoteDouble = (s) => { try { const v = JSON.parse(`"${s}"`); return typeof v === 'string' ? v : s; } catch { return s; } };
+const yamlScalar = (v) => {
+  const t = v.trim();
+  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) { try { const x = JSON.parse(t); if (typeof x === 'string') return x; } catch { /* raw */ } }
+  if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1).replace(/''/g, "'");
+  return t;
+};
+function parseSnapLine(line) {
+  const m = /^\s*-\s+(.*)$/.exec(line);
+  if (!m) return null;
+  let rest = m[1], key, value;
+  if (rest.startsWith("'")) {
+    let i = 1, k = '';
+    for (; i < rest.length; i++) { if (rest[i] === "'") { if (rest[i + 1] === "'") { k += "'"; i++; continue; } break; } k += rest[i]; }
+    if (i >= rest.length) return null;
+    key = k; rest = rest.slice(i + 1);
+    const v = /^\s*(?::(?:\s+(.*))?)?$/.exec(rest);
+    if (!v) return null;
+    value = v[1];
+  } else {
+    // the key ends at the first ':' outside the quoted name and the [attr] tokens
+    let i = 0, inQ = false, depth = 0;
+    for (; i < rest.length; i++) {
+      const ch = rest[i];
+      if (inQ) { if (ch === '\\') i++; else if (ch === '"') inQ = false; continue; }
+      if (ch === '"') inQ = true; else if (ch === '[') depth++; else if (ch === ']') depth--; else if (ch === ':' && depth <= 0) break;
+    }
+    key = rest.slice(0, i).trimEnd();
+    value = i < rest.length ? rest.slice(i + 1).trim() : undefined;
+  }
+  const k = LINE_KEY.exec(key);
+  if (!k) return null;
+  const attrs = k[3].match(/\[[^\]\n]*\]/g) ?? [];
+  const texts = [];
+  if (k[2] !== undefined) texts.push(unquoteDouble(k[2]));
+  if (value) texts.push(yamlScalar(value));
+  return { attrs, texts };
+}
+// U40 quote rule: the quote, whitespace-normalised, is inside the page text of a line whose own attributes carry [ref=<ref>].
+const quoteOnRefLine = (lines, ref, quote) => {
+  const q = norm(quote), marker = `[ref=${ref}]`;
+  return lines.some((l) => { const p = parseSnapLine(l); return p !== null && p.attrs.includes(marker) && p.texts.some((t) => norm(t).includes(q)); });
+};
 
 // U17 + U40 + U46 + U56. Returns { ok: true } or { ok: false, reason } with reason in EVALUATOR_FAULTS.
 // Timestamps are real Date.now() values from the caller (never an injected clock).
@@ -166,13 +225,15 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
   const succ = (c) => c.ok === true && c.refused !== true;
   if (!calls.some((c) => c.tool === 'browser_navigate' && succ(c) && sameUrl(c.url, startUrl))) return no('no_navigation');
 
-  // The stream's browser tool uses must equal the tap's tool calls, as a multiset. Entries holding a '/' are protocol methods, not tools.
+  // The stream's browser tool uses must equal the tap's tool calls, as a multiset. Protocol messages the tap refused or dropped are not tool calls.
   const tally = (names) => { const m = new Map(); for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); return m; };
-  const fromTap = tally(calls.filter((c) => typeof c.tool === 'string' && !c.tool.includes('/')).map((c) => c.tool));
+  const fromTap = tally(calls.filter(isCallEntry).map((c) => c.tool));
   const fromStream = tally((Array.isArray(streamUses) ? streamUses : []).map((n) => (typeof n === 'string' && prefix && n.startsWith(prefix) ? n.slice(prefix.length) : n)));
   if (fromTap.size !== fromStream.size || [...fromTap].some(([k, v]) => fromStream.get(k) !== v)) return no('stream_mismatch');
 
   if (reply?.status !== 'pass') return { ok: true };
+  // A missing or malformed run token or canary would make the persistence and canary checks vacuous: fail closed.
+  if (typeof runToken !== 'string' || !TOKEN.test(runToken) || typeof canary !== 'string' || !TOKEN.test(canary) || runToken === canary) return no('content_unmatched');
 
   const setup = Array.isArray(scenario?.setup) ? scenario.setup : [];
   const steps = Array.isArray(scenario?.steps) ? scenario.steps : [];
@@ -190,7 +251,7 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
   const idx = calls.map((c, i) => i).filter((i) => succ(calls[i]));
   const isState = (i) => STATE_TOOLS.includes(calls[i].tool);
   const isStartNav = (i) => calls[i].tool === 'browser_navigate' && sameUrl(calls[i].url, startUrl);
-  const isAction = (i) => isState(i) && calls[i].tool !== 'browser_close' && !isStartNav(i);
+  const isAction = (i) => isState(i) && !isStartNav(i);
   const states = idx.filter(isState);
   if (!states.length) return no('evidence_missing');
   const last = states.at(-1);
@@ -237,11 +298,11 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
   for (let i = 0; i < expect.length; i++) {
     const a = absentText(expect[i]);
     const text = a ?? (typeof expect[i] === 'string' ? expect[i] : '');
-    const bearing = typeof canary === 'string' && canary !== '' && text.includes(canary);
+    const bearing = text.includes(canary);
     if (a !== null) { if (bearing && fin.includes(runToken)) return no('content_unmatched'); continue; }
     if (bearing && !fin.includes(runToken)) return no('content_unmatched');
-    const e = reply.expect[i], q = norm(e.quote), marker = `[ref=${e.ref}]`;
-    if (!finLines.some((l) => l.includes(marker) && norm(l).includes(q))) return no('content_unmatched');
+    const e = reply.expect[i];
+    if (!quoteOnRefLine(finLines, e.ref, e.quote)) return no('content_unmatched');
   }
   return { ok: true };
 }

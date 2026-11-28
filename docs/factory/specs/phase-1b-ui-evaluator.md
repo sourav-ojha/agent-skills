@@ -489,6 +489,7 @@ U40 and U56 prove that setup data reached the server and that each presence clai
 - **Values typed in the steps and echoed client-side** without being stored. The persistence check covers setup values only. A decoy case measures this.
 - **Scenarios with no setup.** There is no token, and the builder can read the spec, so it can hard-code the right static text. The author rule (U6) sends persisted-data checks to scenarios with setup. What remains is "the page shows a fixed thing the spec describes", which a stub can always fake.
 - **Right words, wrong meaning:** for example, the quoted item is listed under the wrong heading.
+- **Absence on the wrong page.** The absence rule (U40) checks only that the run token is gone from the final snapshot. Nothing ties that snapshot to the page where the token was, so an evaluator that navigates to another same-origin page instead of doing the delete, or an app that shows an error page after the delete step, still meets every deterministic check. Tying the final URL to the persistence snapshot's would refuse honest flows that redirect after a delete, so this is left to the model's judgement and to the benchmark's absence cases (batch-1 review, I5).
 
 The PNG screenshots add an audit trail for people (U57). The driver does not inspect their content.
 
