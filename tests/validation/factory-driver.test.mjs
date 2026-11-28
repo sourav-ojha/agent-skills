@@ -1439,3 +1439,109 @@ test('N-1: a checkout whose github.account differs from the base config is ignor
   assert.equal(r.code, 0, r.out + r.err);
   assert.match(r.out, /FEATURE-001 scenarios: stored/);
 });
+
+// ---- factory hardening (first cli bench run) ----------------------------------------------------------------------------------------
+
+const authorPrompts = (w) => w.sessions().filter((s) => s.argv.includes('--tools')).map(promptOf);
+const BAD_COVERAGE = JSON.stringify({ scenarios: [{ id: 'S-1', covers: ['AC-1'], kind: 'api', request: { method: 'GET', path: '/api/items' }, assert: [{ status: 200 }] }] });
+
+test('factory scenarios: an invalid first author reply gets one retry carrying the lint problem lines; a valid second reply is stored', (t) => {
+  const w = world(t, { fake: { author: { 'FEATURE-001': [BAD_COVERAGE, AUTHOR_OK] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /FEATURE-001 scenarios: stored \(2\)/);
+  const prompts = authorPrompts(w);
+  assert.equal(prompts.length, 2, 'exactly one retry');
+  assert.ok(!/previous reply was rejected/.test(prompts[0]));
+  assert.match(prompts[1], /previous reply was rejected[\s\S]*corrected full set/);
+  assert.match(prompts[1], /- .*EC-1 is not covered/);
+  assert.equal(w.inHome(() => SC.loadScenarios('o__r', 'FEATURE-001')).scenarios.length, 2);
+});
+
+test('factory scenarios: two invalid author replies are rejected with the second reply\'s problems after exactly one retry', (t) => {
+  const w = world(t, { fake: { author: { 'FEATURE-001': [BAD_COVERAGE, 'not json at all'] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /FEATURE-001 scenarios rejected: 1 problem\(s\)/, 'the second reply (not JSON: one problem) decides');
+  assert.ok(!/EC-1 is not covered/.test(r.out));
+  assert.equal(authorPrompts(w).length, 2);
+  assert.equal(w.inHome(() => SC.loadScenarios('o__r', 'FEATURE-001')), null);
+});
+
+test('factory scenarios: a usage limit on the first author session is not retried', (t) => {
+  const w = world(t, { fake: { author: { 'FEATURE-001': ['usage', AUTHOR_OK] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 2, r.out + r.err);
+  assert.equal(authorPrompts(w).length, 1);
+});
+
+test('factory scenarios: the retry prompt caps the problem lines at 20, each at 200 characters', (t) => {
+  // A reply whose lint produces many problems: 30 scenarios that each cover nothing valid.
+  const many = JSON.stringify({ scenarios: Array.from({ length: 30 }, (_, i) => ({ id: `S-${i + 1}`, covers: [`AC-${i + 50}`], kind: 'api', request: { method: 'GET', path: '/api/items' }, assert: [{ status: 200 }] })) });
+  const w = world(t, { fake: { author: { 'FEATURE-001': [many, AUTHOR_OK] } } });
+  const r = w.factory(['scenarios', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 0, r.out + r.err);
+  const retry = authorPrompts(w)[1];
+  const tail = retry.slice(retry.indexOf('previous reply was rejected'));
+  const lines = tail.split('\n').filter((l) => l.startsWith('- '));
+  assert.ok(lines.length > 0 && lines.length <= 20, `${lines.length} lines`);
+  assert.ok(lines.every((l) => l.length <= 202));
+});
+
+test('settings refusal: the fix line says a claude login can add keys such as theme and to reset settings.json to {}, and the doc says it too', () => {
+  const src = fs.readFileSync(path.join(SCRIPTS, 'factory.mjs'), 'utf8');
+  const fix = /const SETTINGS_FIX = '((?:[^'\\]|\\.)*)'/.exec(src)[1];
+  assert.match(fix, /Logging in to claude in the factory home can add keys such as `theme`; after login reset the `settings\.json` in that home\\'s `\.claude` folder to `\{\}`/);
+  const doc = fs.readFileSync(path.join(SCRIPTS, '..', '..', 'references', 'factory-driver.md'), 'utf8');
+  assert.match(doc, /logging in to claude in the factory home can add keys such as `theme`/i);
+  assert.match(doc, /reset the `settings\.json` in that home's `\.claude` folder to `\{\}`/);
+  assert.ok(!/allowed.*theme/i.test(fix.replace(/Logging in[\s\S]*/, '')), 'theme stays refused');
+});
+
+test('settings refusal: a theme key still refuses the author session and the output carries the new fix sentence', (t) => {
+  const w = world(t);
+  fs.writeFileSync(path.join(w.home, '.claude', 'settings.json'), JSON.stringify({ theme: 'dark' }));
+  const r = w.factory(['scenarios']);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.out, /^FEATURE-001 author session: settings_unsafe$/m);
+  assert.match(r.out, /^fix: .*can add keys such as `theme`; after login reset the `settings\.json` in that home's `\.claude` folder to `\{\}`/m);
+});
+
+test('factory run: a failing deliver next prints the first output line as a redacted cause line', (t) => {
+  const w = ready(t);
+  // A stale local feature branch with other commits in the driver clone (what a closed PR leaves behind).
+  w.sh(w.clone, 'checkout', '-q', '-b', 'feat/feature-001-items-one');
+  w.sh(w.clone, '-c', 'user.email=t@x', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'stale work');
+  w.sh(w.clone, 'checkout', '-q', 'main');
+  const r = w.factory(['run', '--only', 'FEATURE-001']);
+  assert.equal(r.code, 2, r.out + r.err);
+  const lines = r.out.split('\n');
+  const i = lines.indexOf('stopped: deliver next failed');
+  assert.ok(i >= 0, r.out);
+  assert.match(lines[i + 1], /^cause: .*already exists locally with other commits; delete or rename it/);
+  assert.ok(!lines[i + 1].includes(w.root), 'paths are redacted');
+});
+
+test('redactLine: strips control characters, redacts credentialed URLs and paths (spaces too), caps at 200 characters', () => {
+  assert.equal(FX.redactLine('a\u0007b\u001bc\u0000d'), 'a b c d');
+  const url = FX.redactLine('fatal: https://user:s3cr3t@github.com/o/r.git denied');
+  assert.ok(!/s3cr3t|user:/.test(url), url);
+  assert.equal(FX.redactLine('cannot read /Users/me/proj/file.txt now'), 'cannot read <path> now');
+  const sp = FX.redactLine('open /Users/John Smith/my proj/x.txt failed');
+  assert.equal(sp, 'open <path> failed');
+  assert.ok(!/Smith|proj/.test(sp));
+  assert.equal(FX.redactLine('C:/Users/x/y.txt'), '<path>');
+  assert.equal(FX.redactLine('x'.repeat(500)).length, 200);
+  assert.equal(FX.redactLine(new Error('first\nsecond /a/b')), 'first');
+});
+
+test('factory main: the top-level error line goes through redactLine (control characters stripped, paths redacted)', async (t) => {
+  const w = world(t);
+  const orig = FX.COMMANDS.status;
+  FX.COMMANDS.status = () => { throw new Error('boom /Users/me/secret dir/file\u0007\u001b[31m token'); };
+  t.after(() => { FX.COMMANDS.status = orig; });
+  const lines = [];
+  const code = await FX.main(['status', '--dir', w.work], { out: (l) => lines.push(l), env: { ...w.env } });
+  assert.equal(code, 1);
+  assert.deepEqual(lines, ['error: boom <path> [31m token']);
+});
