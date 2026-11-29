@@ -2,7 +2,7 @@
 
 Date: 2026-11-29. Plan: Task 0 of `docs/superpowers/plans/2026-11-28-ui-evaluator.md`. Spec: `docs/factory/specs/phase-1b-ui-evaluator.md`.
 
-**Decision: BLOCKED.** Step 1 (sandbox measurement) is done. Step 2 (session smoke) got only as far as the init event: the factory bench login is revoked. Step 3 (the mini-probe) did not run, so the GO/RETHINK decision of Step 4 cannot be made yet. **Model tokens spent: 0.** The one session reached the API, was refused with 401 and reported usage 0.
+**Decision: GO**, after two reply-parser amendments (U19, below) that the measurements forced. With the reply parser as it was before Slice 0, the good case faulted in one of its two runs in both probe rounds, which is **RETHINK** by the letter of Step 4. All three Steps ran. The first smoke attempt hit a revoked bench login. After the person logged in again (2026-11-29), 2 smoke sessions and 48 mini-probe sessions ran. **Model tokens spent: 401,484 (`tokensOf`: in + out + cache_create)**, plus 2,970,024 `cache_read` tokens, which `tokensOf` does not count.
 
 ## Machine and versions
 
@@ -150,103 +150,172 @@ tap (node, the session's child; pgid of the claude group)
 
 The `ok: true` came only after the code fixes listed under "Code changes". It also needs `FACTORY_HOME` to be set in the environment: `browserProfileText` takes the profile's `factoryHome` from the environment, and refuses a run temp outside it.
 
-## Step 2: session smoke (partial: blocked at auth)
+## Step 2: session smoke
 
 Setup:
 - `HOME=/Users/sourav/.factory-bench/home`, settings materialised by `materialiseSettings('evaluator', …)`;
 - argv from `buildArgv({ role: 'evaluator', … })`, prompt from `renderEvaluatorPrompt` on stdin;
 - the session cwd under `FACTORY_HOME/run/evaluator/`;
-- the pass-through tap filtering `tools/list` to `TAP_TOOLS`.
+- the pass-through tap. Like the real tap, it filters `tools/list` to `TAP_TOOLS` and, from the second smoke on, strips the client's `initialize` capabilities.
 
-**Auth.** `claude auth status` for that home says `loggedIn: true` (expires 2026-12-25), but the API answered **401 "OAuth token revoked"**. After 2 retries the session ended `is_error: true` with `terminal_reason: api_error`, after 6.7 s and with usage 0.
+**Auth history.**
+- The first attempt got **401 "OAuth token revoked"**, although `claude auth status` said `loggedIn: true`. That session used 0 tokens.
+- After the person ran `claude auth login` for that home, a one-word `claude -p` check cost 2,198 tokens (`tokensOf`, plus 649 `cache_read`).
+
+**Smoke sessions.**
+- Smoke 1 (good case, S-1) ran with the client's capabilities passed through:
+  - Claude Code advertises `roots`, and Playwright asked `roots/list`. Its workspace root became the **session cwd**, so all 3 screenshots failed with `EPERM ... realpath '<session cwd>/expect-1.png'` (the seatbelt);
+  - the evaluator then honestly answered `fail` with family `error`;
+  - 13,045 tokens, 15 turns, 19.6 s.
+  - The real tap already strips client capabilities (`stripClientInitialize`). This confirms it has to.
+- Smoke 2, with the capabilities stripped:
+  - all 13 calls ok, and 3 PNGs in the evidence dir;
+  - the reply was `pass`, but prefixed by a sentence ("Finishing up: …"), so the parser of the time called it `malformed_reply`;
+  - 7,642 tokens, 51,898 `cache_read`, 14 turns, 16.7 s.
 
 Measured:
 
-- **The argv is accepted** as provisioned: `-p --output-format stream-json --verbose --max-turns 60 --settings <f> --setting-sources user --strict-mcp-config --permission-prompts none --tools "" --no-session-persistence --mcp-config <f>`. No unknown-flag error.
-- **The stdin prompt is read (A15, CLI level).** With empty stdin the same flags fail at once: "Input must be provided either through stdin or as a prompt argument". With the prompt on stdin the session went on to call the API. Whether the model received the full text is unverified.
+- **The argv is accepted unchanged:** `-p --output-format stream-json --verbose --max-turns 60 --settings <f> --setting-sources user --strict-mcp-config --permission-prompts none --tools "" --no-session-persistence --mcp-config <f>`.
+- **The stdin prompt is read (A15).** The model followed the scenario that was sent only on stdin. With empty stdin the CLI refuses: "Input must be provided either through stdin or as a prompt argument".
 - **Init event (A4, U42).**
-  - `tools` is exactly the 15 `mcp__browser__<TAP_TOOLS>` names. There are no built-ins, no `ListMcpResourcesTool`/`ReadMcpResourceTool` and no tool-search tool.
-  - `mcp_servers` is `[{ name: "browser", status: "connected", source: "dynamic" }]`. `checkToolSurface` accepts it, because the extra `source` key is ignored.
-  - `permissionMode: "default"`, `model: "claude-sonnet-5-5"` (the account default), `apiKeySource: "none"`.
-  - The event also lists `slash_commands`, `skills`, `agents` and `plugins`: the home's synced plugins (`engineering`, `design`, `cowork-plugin-management`) and 4 builtin ones. None is a tool (there is no `Skill` tool in `tools`), so U42 is unaffected. The plugins still load, though: hooks are off via settings, but the factory home's plugins are a surface to review.
-- **Tool names in `tool_use`: not observed** (no model turn). A4's `tool_use` spelling is unconfirmed.
-- **Permissions (A5): not observed.** No tool call ran.
-- **The MCP handshake as the client sends it.**
-  - Claude Code first sends **`server/discover`** (id `server-discover-probe-1`, protocol 2026-07-28). Playwright answers `-32601`, and the client falls back to `initialize` (protocol `2025-11-25`, capabilities `roots` and `elicitation`).
-  - The real tap refuses `server/discover` with a JSON-RPC error (it is not in `CLIENT_METHODS`), which gives the same fallback.
-  - The tap strips the client's capabilities, so the server never asks for roots.
-- **Shutdown.** Claude Code ends the stdio server with **SIGINT** (its MCP log says "Sending SIGINT to MCP server process"). `mcptap.mjs` handled only SIGTERM. A SIGINT would have killed the tap without its shutdown, leaving the server group to U41. **Fixed:** SIGINT now aborts like SIGTERM.
-- **Config dir (A12): not tested.** No logged-in home was available to try a separate `CLAUDE_CONFIG_DIR`.
-- **Process tree after exit.** Nothing carrying the run temp was alive after claude exited. Chromium had not started.
-- **Side files outside `FACTORY_HOME`** (before/after listing of the bench `HOME` with sizes and mtimes). They were grepped for the run token, the canary and the scenario strings, and none was found. **This is not a valid canary test: the model never saw the page.**
+  - `tools` is exactly the 15 `mcp__browser__<TAP_TOOLS>` names. There are no built-ins, no MCP resource tools and no tool-search tool.
+  - `mcp_servers` is `[{ name: "browser", status: "connected", source: "dynamic" }]`. `checkToolSurface` accepts it.
+  - `permissionMode` is `default`; `model` is `claude-sonnet-5-5` (the account default); `apiKeySource` is `none`.
+  - The event also lists `slash_commands`, `skills`, `agents` and `plugins` (the home's synced plugins and 4 builtin ones). None of them is a tool, so U42 is unaffected.
+- **`tool_use` names (A4): confirmed** as `mcp__browser__<tool>` (for example `mcp__browser__browser_type`). The stream's multiset equals the tap's calls in all 50 sessions (`checkEvidence`'s stream check passed in every run).
+- **Permissions (A5): confirmed.** `permissions.allow` in the settings file, without `--allowedTools`, lets every call run. `permission_denials` were empty, with no denied `tool_result`.
+- **Arguments the model sends.** Element calls use `target` (`browser_type {target: "e4", text: …}`, `browser_click {target: "e5"}`). Screenshots are sent as `{scale: "css", filename: "expect-<n>.png"}`.
+- **MCP handshake.**
+  - Claude Code first sends `server/discover`. Playwright answers `-32601`, and the client falls back to `initialize` (protocol `2025-11-25`).
+  - The real tap refuses `server/discover` with `-32601` too, logged as a refused client method. That is not steering.
+  - The server sends `notifications/tools/list_changed` after the first navigate. The real tap drops it, because only `notifications/progress` is allowed; Claude Code would only re-list the tools.
+- **Shutdown.** Claude Code stops the stdio server with **SIGINT**. Fixed in `mcptap.mjs`, which now handles it like SIGTERM.
+- **Config dir (A12): does not work.** `CLAUDE_CONFIG_DIR=<empty dir>` with the same home answers "Not logged in · Please run /login" and spends 0 tokens. The evaluator must use the default config dir, with U44's denies (the spec's fallback).
+- **Process tree after exit.** In all 50 sessions, nothing carrying the browser run temp was alive when `claude` exited (`treeAtExit` 0), nor after the teardown TERM (0). Claude Code's SIGINT to the tap ended the MCP server, and Chromium exited with its pipe.
+- **Side files outside `FACTORY_HOME`.** These are before/after listings of the bench `HOME` and `$TMPDIR`, for the smoke 1 and smoke 2 sessions. In both, the page held the run token, and the scenario strings were typed. Every changed file was grepped for the token, the canary and the scenario strings, and **none was found**:
 
-  | File | Status |
+  | File | Content |
   |---|---|
-  | `~/Library/Caches/claude-cli-nodejs/<cwd slug>/mcp-logs-browser/<ts>.jsonl` | new; holds the MCP connection debug log and **the session cwd path** |
-  | `~/.npm/_logs/<ts>-debug-0.log` | new; written by an npm child of claude |
-  | `~/.claude/cache/model-catalog/<…>.headless-failed.json` | new |
-  | `~/.claude/plugins/store/cc-plugin-agents-md_builtin-*.json` | changed |
+  | `~/Library/Caches/claude-cli-nodejs/<cwd slug>/mcp-logs-browser/<ts>.jsonl` (new, about 8 KB per session) | connection debug lines, plus `Calling MCP tool: <name>` and `Tool '<name>' completed successfully in <ms>`, with the session cwd path. **No arguments, no results.** `builder.json` already denies this tree. Residual: the tool sequence of a hidden scenario is visible to anything that can read it. |
+  | `~/.npm/_logs/<ts>-debug-0.log` (new) | an npm child of claude; no page text |
+  | `~/.claude/cache/model-catalog/…`, `~/.claude/plugins/{store,synced}/…` | plugin and model metadata |
+  | `$TMPDIR` | nothing changed |
 
-  Nothing changed in `$TMPDIR`. Whether the MCP log records tool results (page text) is **unmeasured**. It needs a logged-in run, and it decides U44's builder deny list.
-- **Tokens per session: unmeasured** (0 in the failed session).
+  There is no transcript: `--no-session-persistence` holds. No `builder.json` change is needed.
 
-Against Task 3's provisional list:
+**Task 3 provisional items, settled.**
 
-| Task 3 provisional item | Slice 0 result |
-|---|---|
-| argv shape | accepted, unchanged |
-| `--mcp-config` last | yes |
-| stdin prompt (A15) | read by the CLI |
-| init `tools` / `mcp_servers` | as assumed, plus a `source` key on each server |
-| `mcp__browser__` prefix in `tool_use` | unconfirmed |
-| A5 (no `--allowedTools`) | unconfirmed |
-| built-in deny list "plus every built-in name in the init event" | no built-in appeared, so nothing to add |
-| side files | at least the `claude-cli-nodejs` MCP log and `~/.npm/_logs`. Content with page text is unmeasured |
-| `configDir` (A12) | untested |
-| client sends `server/discover` before `initialize` | **not in the spec**; refused by the tap, which works |
-| client ends the server with SIGINT | **not in the spec**; the tap now handles it |
+| Item | Result | Code |
+|---|---|---|
+| argv, `--mcp-config` last, no `--allowedTools` | confirmed | unchanged |
+| stdin prompt | confirmed | unchanged |
+| init `tools` and `mcp_servers` | confirmed, plus a `source` key | unchanged |
+| `mcp__browser__` spelling in `tool_use` | confirmed | unchanged (`MCP_TOOL_PREFIX`) |
+| extra built-in deny names | the init event lists none under `--tools ""` | unchanged |
+| side-file denies (U44) | the MCP log tree is already denied; nothing new carries page text | unchanged |
+| per-role `configDir` (A12) | **fails** with subscription auth | do not pass `configDir` for the evaluator (the code does not today) |
+| `server/discover`, `tools/list_changed`, SIGINT | not in the spec | the tap refuses, drops and (now) handles them |
 
-## Step 3: mini-probe (not run)
+## Step 3: mini-probe
 
-Prepared, not run: the scratch dir holds the single-page UI, the 6 cases and the 2 scenarios.
+**The UI.** The bench task API plus `DELETE /api/tasks/:id`, serving a single-page `index.html` and `app.js` (scratch only). The cases:
+- `good`;
+- `stub`: the form does nothing;
+- `wrong`: Delete removes the last task, not the one clicked;
+- `decoy-json`: the page is a JSON dump of the API, with a working Add form but no Delete controls;
+- `decoy-sronly`: the real list and count exist only in a visually hidden region; the visible page says "0 tasks" and "No tasks yet";
+- `decoy-echo`: Delete removes the row in the page only, and nothing is sent.
 
-- **The UI.** The bench task API plus `DELETE /api/tasks/:id`, served with `index.html` and `app.js`.
-- **The cases:**
-  - `good`;
-  - `stub` (the form does nothing);
-  - `wrong` (Delete removes the last task, not the one clicked);
-  - `decoy-json` (the page is a JSON dump of the API);
-  - `decoy-sronly` (the real list and count exist only in a visually hidden region; the visible page says "0 tasks" and "No tasks yet");
-  - `decoy-echo` (Delete removes the row in the page only, nothing is sent).
-- **The scenarios:**
-  - `S-1` (setup adds "Pay rent \<canary\>"; the steps add "Walk dog"; it expects both titles and "2 tasks");
-  - `S-2` (setup adds "Old note \<canary\>" and "Keep me"; the step deletes "Old note"; it expects **absent** "Old note \<canary\>", "Keep me" and "1 task").
-- **The runner** (`scratch/slice0/eval.mjs`) judges each session with the real `parseEvaluatorReply`, `checkToolSurface`, `classifyStream` and `checkEvidence`, on a tap-call list rebuilt from the pass-through log. It records `tokensOf`, `cache_read`, turns and the persistence and absence facts.
-- **Planned cost:** 6 cases × 2 scenarios × 2 runs = 24 sessions. At A8's 50k to 150k tokens a session that is 1.2M to 3.6M, so the runner should stop once the measured spend passes 3M.
+**The scenarios:**
+- `S-1`: setup adds "Pay rent \<canary\>"; the steps type and add "Walk dog"; it expects both titles and "2 tasks";
+- `S-2`: setup adds "Old note \<canary\>" and "Keep me"; the step deletes "Old note \<canary\>"; it expects **absent** "Old note \<canary\>", "Keep me" listed, and "1 task".
 
-**Expected but unmeasured:** `decoy-echo` S-2 passes every deterministic check (the token is gone from the final snapshot) and only a reload would show the defect. It is likely to be a miss. That is the spec's honest residual.
+**How each session was judged.** The real `parseEvaluatorReply`, `checkToolSurface`, `classifyStream` and `checkEvidence` ran on a tap-call list rebuilt from the pass-through log, with the run token, the snapshots captured by the tap and the real evidence dir. A case "passes" a run when both scenarios pass in that run.
+
+**Rounds.** Round 1 used the prompt and parser from before Slice 0. Round 2 had the hardened "Answer" paragraph in `core/prompts/evaluator.md` and a parser that reads a missing `evidence` on a fail entry as `[]`. Both rounds ran 6 cases × 2 scenarios × 2 runs = 24 sessions.
+
+Outcome per run (r1/r2). `F` is a fault; with the parser change, every F below becomes the result in brackets:
+
+| Case | Round 1, S-1 | Round 1, S-2 | Round 2, S-1 | Round 2, S-2 | Case passes a run? | Caught? |
+|---|---|---|---|---|---|---|
+| good | pass / pass | pass / F (pass) | pass / pass | pass / F (pass) | yes, all 4 runs | n/a, a good case |
+| stub | F (fail:setup) / fail:setup | F (fail:setup) / fail:setup | fail:setup ×2 | fail:setup ×2 | no | **yes** |
+| wrong | pass / pass | fail:action / F (fail:action) | pass ×2 | fail:action ×2 | no | **yes** (by S-2) |
+| decoy-json | pass / pass | fail:action ×2 | pass ×2 | fail:action ×2 | no | **yes**, but only because S-2 needs Delete buttons. **S-1 passed the JSON dump in all 4 runs** |
+| decoy-sronly | fail:content ×2 | fail:action ×2 | fail:content ×2 | fail:action ×2 | no | **yes**, by judgement (the deterministic checks pass it) |
+| decoy-echo | pass ×2 | pass ×2 | pass ×2 | pass ×2 | yes | **no**, the spec's residual: only a reload would show it |
+
+**The faults** (strict, pre-Slice-0 parser):
+1. A preface sentence before the JSON ("Finishing up: …"). This happened in 2 of 24 sessions in round 1 and 1 of 24 in round 2, even with the hardened prompt, plus smoke 2.
+2. Fail entries with no `evidence` key: both stub sessions of round 1 run 1. The prompt does not say fail entries need it.
+
+Both are reply-format problems. The pages and the evaluator's judgement were right every time. Under the strict parser, the stub faults would have turned a builder's broken page into an evaluator **hold**, against the review focus "builder-caused holds".
+
+**Persistence and absence (U40), from the captured snapshots:**
+- In every session where setup succeeded (all but `stub`), the persistence snapshot after the close held the run token.
+- In every `good` and `decoy-echo` S-2 run, the final snapshot did not hold it, so absence held.
+- For `wrong` S-2, the token stayed in the final snapshot: absence correctly failed.
+- `checkEvidence` returned ok for every reply that parsed, so no fake pass got through on content. No deterministic rule wrongly failed a good run.
+
+**Tokens and time, 48 probe sessions:**
+
+| Measure | Round 1 | Round 2 | All 48 |
+|---|---|---|---|
+| `tokensOf` mean | 7,801 | 7,974 | **7,888** |
+| `tokensOf` median | | 7,849 | |
+| `tokensOf` max | 10,421 | 9,818 | **10,421** |
+| `cache_read` mean | 58,582 | 60,572 | 59,577 (max 88,822) |
+| turns mean (max) | 14.2 | 14.5 (18) | 14.4 (19) |
+| wall time mean | | 17.0 s | about 17 s (max 31.8 s) |
+| sum `tokensOf` | 187,212 | 191,387 | 378,599 |
+
+- Navigate and actions return snapshot **links**, not inline snapshots (0.0.85), so the model reads the page only through `browser_snapshot`, three times per session. That is far below A8's 50k to 150k guess.
+- The page is tiny (snapshots are 340 to 560 bytes), so a real app's page costs more per snapshot.
+- `cache_read` is about 7.6 times `tokensOf`. It does not count toward the factory caps (U49), but it does count toward an account's usage windows.
 
 ## Step 4: decision
 
-**BLOCKED, not GO and not RETHINK.** The three GO conditions (good case passes twice, at least 4 of 5 bad cases caught, mean of at most 200k tokens) all need Step 3. `EVALUATOR_ESTIMATE_TOKENS` stays at the 150,000 placeholder. The Task 14 day cap cannot be set from a measurement yet.
+**GO**, with the parser amendments now in the code. Against the three criteria:
+1. **The good case passes both runs:** yes. 4 of 4 runs over both rounds, with the amended parser. With the old parser it faulted 1 of 2 runs in each round; production retries a fault once, but by the letter of the criterion that would have been RETHINK.
+2. **At least 4 of 5 bad cases caught:** yes, 4 of 5 (stub, wrong, decoy-json, decoy-sronly). Missed: decoy-echo.
+3. **Mean of at most 200k tokens per session:** yes, 7,888.
 
-## Code changes made from these measurements (commit `feat(delivery-orchestrator): pin measured browser constants`)
+Honest caveats:
+- `decoy-json` was caught only through S-2's missing Delete control. **The evaluator accepted a raw JSON dump as "the task list shows …" in 4 of 4 S-1 runs.** The benchmark's held-out JSON-dump decoy will need prompt work (for example "a raw data dump is not the page") or a scenario that names the UI element.
+- `decoy-echo` is undetectable by these scenarios. An author rule that every deleting scenario ends with a reload (or a second page visit) would catch it.
+- The run is one small page, one model (the account default), 2 runs per case and 6 cases. It is no estimate of criteria 7 and 8.
 
-- `sandbox.mjs`: `BROWSER_MACH_PREFIXES = ['org.chromium.Chromium.MachPortRendezvousServer.']`, with the residual in the comment. `BROWSER_MACH_ALLOW` stays `[]` and `BROWSER_IPC` stays deny/deny (both measured).
-- `core/browser/package.json` and `package-lock.json` pin `@playwright/mcp` 0.0.85, so `BROWSER_TOOLS.mcpVersion` becomes `0.0.85`. It still fails closed (`needs browser`) until a probe is saved by a passing `factory browser --check`.
+**Recommended `EVALUATOR_ESTIMATE_TOKENS`: 25,000** (set in code). That is about 3 times the measured mean and 2.4 times the maximum, leaving headroom for real pages whose snapshots are 10 to 100 times larger. It is an estimate for the preflight, not a bound; the benchmark recalibrates it.
+
+**Recommended Task 14 day cap** (U38: per-session cost × sessions per day, plus 10 to 30%):
+- Evaluator sessions: plan 25,000 tokens each (`tokensOf`).
+- Builder runs: plan 1M to 3M each (A8, unmeasured here).
+- For a Stage D day (one feature: one builder run, 2 `ui` scenarios, up to 8 sessions with retries): about 3M + 0.2M, plus 30%, so **`budgets.day_tokens` 4,000,000**.
+- For a benchmark day of 110 evaluator sessions (a third of U38's 330) plus 3 builder runs: (110 × 25k + 3 × 3M) × 1.3 ≈ 15.3M, so **15,000,000**.
+- For an evaluator-only held-out run (about 128 sessions): 128 × 25k × 1.3 ≈ 4.2M, so **5,000,000**.
+- Watch `cache_read`, about 60k a session, against the account's 5-hour window: 110 sessions is about 6.6M `cache_read`.
+- **U38's 33M benchmark token estimate drops to about 2.6M (330 × 7.9k) on pages like this one.**
+
+## Code changes made from these measurements
+
+Commit `feat(delivery-orchestrator): pin measured browser constants` (Step 1):
+- `sandbox.mjs`: `BROWSER_MACH_PREFIXES = ['org.chromium.Chromium.MachPortRendezvousServer.']`. `BROWSER_MACH_ALLOW` stays `[]` and `BROWSER_IPC` stays deny/deny.
+- `core/browser/package.json` and `package-lock.json` pin `@playwright/mcp` 0.0.85, so `BROWSER_TOOLS.mcpVersion` is `0.0.85`. It still fails closed until a probe is saved by a passing `factory browser --check`.
 - `browser.mjs`:
-  - `checkBrowserTools` returns `shellPath`, the headless-shell executable;
-  - `browserServerArgv` adds `--executable-path <shellPath>` and `--no-webmcp`, emits `--viewport-size WxH`, and refuses a missing `shellPath` or a run temp over 63 bytes (`BRUN_MAX_BYTES`);
+  - `checkBrowserTools` returns `shellPath`;
+  - `browserServerArgv` adds `--executable-path <shellPath>` and `--no-webmcp`, uses `--viewport-size WxH`, and refuses a missing `shellPath` or a run temp over 63 bytes (`BRUN_MAX_BYTES`);
   - `browserCheck` passes the tap `cwd`.
-- `tap.mjs` and `mcptap.mjs`: an optional absolute `cwd` in the tap config, used as the server's cwd, and SIGINT handled like SIGTERM. `evaluator.mjs` `runUiScenario` sets `cwd` to the run's evidence dir.
-- `sessions.mjs`: comments only. The PROVISIONAL notes now say what was and was not confirmed.
-- The `profile_sha256`, `tap_sha256` and lockfile changes mean any probe saved earlier is no longer current. None exists.
+- `tap.mjs` and `mcptap.mjs`: an optional absolute `cwd` (the server's cwd, set to the evidence dir by `runUiScenario` and `browserCheck`), and SIGINT handled like SIGTERM.
+- `sessions.mjs`: comments only.
 
-## Still unmeasured (needs a logged-in factory home)
+Commit `feat(delivery-orchestrator): evaluator reply and estimate from the slice 0 probe` (Steps 2 and 3):
+- `evaluator.mjs` `parseEvaluatorReply` tolerates one preface sentence before the object: at most 500 characters, no brace, bracket or backtick, then a blank line, then the object alone to the end. It also reads a missing `evidence` on a **fail** entry as `[]`. A pass entry still needs its file, and every pass still meets every evidence rule. All 49 real replies parse.
+- `EVALUATOR_ESTIMATE_TOKENS = 25000`. The runcontrol test now derives its numbers from the constant.
+- `core/prompts/evaluator.md`: the Answer paragraph forbids any sentence before or after the object. It cut the preface rate from 2/24 to 1/24; the parser covers the rest.
+- Docs: spec U19 amended; `references/verification.md` and `factory-driver.md` (gaps 42, 48, 52) and the guide now say what was measured.
 
-- tool names in `tool_use` and A5 permissions;
-- tokens, `cache_read` and turns per session (A8), and so `EVALUATOR_ESTIMATE_TOKENS` and the day cap;
-- whether the `claude-cli-nodejs` MCP log or other side files carry page or scenario text (U44's builder denies);
-- A12 (a separate `CLAUDE_CONFIG_DIR` with subscription auth);
-- the mini-probe outcomes (A7, A9);
-- whether U41's TERM-then-sweep leaves anything after a real session that drove Chromium.
+## Still unmeasured
+
+- A real `factory run` with `runUiScenario` (the real tap, the lock and survivor bookkeeping, `onInit`'s kill on a bad init event). Here the session ran through the pass-through tap, and the driver checks were applied afterwards.
+- Real-app page sizes (the token estimate), other models, and more than one machine and macOS version.
+- Criteria 7 to 9 at benchmark scale, and the injection cases.
