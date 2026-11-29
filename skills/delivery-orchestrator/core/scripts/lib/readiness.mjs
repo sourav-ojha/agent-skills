@@ -1,4 +1,4 @@
-// Readiness checks C1-C9 (+ advisory A1), level computation and fix items. See docs/factory/specs/phase-0-foundations.md (P0.1).
+// Readiness checks C1-C10 (+ advisory A1), level computation and fix items. See docs/factory/specs/phase-0-foundations.md (P0.1).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +18,7 @@ export const CHECKS = [
   { id: 'C7', level: 4, runsCommands: true },
   { id: 'C8', level: 4, runsCommands: true },
   { id: 'C9', level: 4, runsCommands: true },
+  { id: 'C10', level: 4, runsCommands: true },
   { id: 'A1', level: 0, runsCommands: false }, // advisory: never part of the level
 ];
 
@@ -25,14 +26,14 @@ export const SECRET_PATTERNS = [/^\.env$/, /^\.env\..+$/, /\.pem$/, /\.key$/, /^
 
 // Highest L such that every check at levels 1..L passed. Missing, skip, fail and unstable all count as not passing, with two
 // exceptions at level 4: C9 may be skip or missing (the project has no app.cli), and with { cliOnly: true } (app.cli set, app.start
-// not) C6, C7 and C8 may be skip when C9 passed (there is no app to start).
+// not) C6, C7 and C8 may be skip when C9 passed (there is no app to start). C10 (app.ui) may be skip or missing the same way as C9.
 export function computeLevel(results, { cliOnly = false } = {}) {
   const status = new Map(results.map((r) => [r.id, r.status]));
   const c9 = status.get('C9');
   const ok = (id) => {
     const s = status.get(id);
     if (s === 'pass') return true;
-    if (id === 'C9') return s === 'skip' || s === undefined;
+    if (id === 'C9' || id === 'C10') return s === 'skip' || s === undefined;
     return cliOnly && s === 'skip' && c9 === 'pass' && ['C6', 'C7', 'C8'].includes(id);
   };
   let level = 0;
@@ -52,8 +53,16 @@ const HELP = {
   C7: { change: 'app.logs_dir', help: 'Make the running app write log files under app.logs_dir.' },
   C8: { change: 'app.seed / app.env_example', help: 'Make app.seed exit 0 from a clean checkout, or declare no seed and let the app start with env_example alone.' },
   C9: { change: 'app.cli / app.setup', help: 'Make app.setup succeed from a clean checkout and app.cli.command start, run in an empty folder with no arguments and exit (any exit code) within app.cli.timeout_s, leaving no process behind.' },
+  C10: { change: 'app.ui / app.base_url', help: 'Make the app serve app.ui.entry as an HTML page (a 2xx with content-type text/html, after at most 3 redirects within the same origin) at app.base_url once it is ready.' },
   A1: { change: 'GitHub branch protection or rulesets for the base branch', help: 'Advisory: enable branch protection or a ruleset on the base branch that lists required status checks. Not available on every plan.' },
 };
+// Is a check listed as something to fix? Every check below the pass bar is, except a skipped or missing C10: an app without a UI has
+// nothing to fix there.
+export function needsFix(check, status) {
+  const s = status.get(check.id)?.status;
+  if (check.id === 'C10' && (s === 'skip' || s === undefined)) return false;
+  return check.level > 0 && s !== 'pass';
+}
 export function fixItem(id, result) {
   const h = HELP[id] || { change: 'unknown', help: 'No help text for this check.' };
   return { id, what: result?.reason ?? '', change: h.change, help: h.help };
@@ -224,7 +233,38 @@ const snapshot = (dir) => {
   return m;
 };
 
-// One attempt at C6/C7/C8 in a fresh worktree. `final` marks failures a retry cannot be trusted to change (port conflicts, leaks).
+// C10 (U27): GET base_url + entry, up to 3 redirects that stay on the same origin, then a 2xx with content-type text/html. Reasons are one line.
+const UI_REDIRECTS = 3;
+const UI_PAGE_TIMEOUT_MS = 10000;
+async function uiPageLoads(app) {
+  if (!app.base_url) return res('fail', 'app.ui is set but app.base_url is not: there is no address to load the entry page from');
+  let url;
+  try { url = new URL(app.ui.entry, app.base_url); } catch { return res('fail', 'app.base_url and app.ui.entry do not form a URL'); }
+  const origin = url.origin;
+  try {
+    for (let hops = 0; ; hops++) {
+      const r = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(UI_PAGE_TIMEOUT_MS) });
+      if (r.status >= 300 && r.status < 400 && r.headers.get('location')) {
+        await r.body?.cancel().catch(() => {});
+        if (hops >= UI_REDIRECTS) return res('fail', `${app.ui.entry} redirects more than ${UI_REDIRECTS} times`);
+        let next;
+        try { next = new URL(r.headers.get('location'), url); } catch { return res('fail', `${app.ui.entry} redirects to an unusable address`); }
+        if (next.origin !== origin) return res('fail', `${app.ui.entry} redirects to another origin (${next.origin})`);
+        url = next;
+        continue;
+      }
+      await r.body?.cancel().catch(() => {});
+      if (r.status < 200 || r.status >= 300) return res('fail', `${app.ui.entry} answered ${r.status}, not 2xx`);
+      const type = r.headers.get('content-type') || '';
+      if (!/^text\/html\b/i.test(type)) return res('fail', `${app.ui.entry} answered content-type ${type ? JSON.stringify(type.slice(0, 60)) : '(none)'}, not text/html`);
+      return res('pass', `${app.ui.entry} loaded as HTML${hops ? ` after ${hops} redirect${hops > 1 ? 's' : ''}` : ''}`);
+    }
+  } catch (e) {
+    return res('fail', e?.name === 'TimeoutError' || e?.name === 'AbortError' ? `${app.ui.entry} did not answer within ${UI_PAGE_TIMEOUT_MS / 1000}s (timed out)` : `${app.ui.entry} could not be loaded: ${String(e?.cause?.code || e?.message || e).slice(0, 100)}`);
+  }
+}
+
+// One attempt at C6/C7/C8 (and C10) in a fresh worktree. `final` marks failures a retry cannot be trusted to change (port conflicts, leaks).
 async function appAttempt(ctx, sha) {
   const { app } = ctx.config;
   const out = {};
@@ -251,6 +291,7 @@ async function appAttempt(ctx, sha) {
     running = startApp(app.start, { cwd: wt.dir, env });
     const ready = await waitReady(app.ready, running);
     let grew = false;
+    const c10 = app.ui && ready ? await uiPageLoads(app) : null; // while the app is up: inside the C6 start
     if (logsDir) for (const [f, n] of snapshot(logsDir)) if (!before.has(f) || n > before.get(f)) grew = true;
     const tail = running.output().split('\n').slice(-40).join('\n');
     await stopApp(running, { stopArgv: app.stop, cwd: wt.dir, env });
@@ -258,6 +299,7 @@ async function appAttempt(ctx, sha) {
     if (!ready) out.C6 = res('fail', `app did not become ready within ${app.ready.timeout_s}s${tail ? `\n${tail}` : ''}`);
     else if (port !== null && await portInUse(port, host)) out.C6 = { ...res('fail', `a process is still listening on port ${port} after stop`), final: true };
     else out.C6 = res('pass', 'app became ready and stopped cleanly');
+    out.C10 = !app.ui ? res('skip', 'app.ui is not configured') : !ready ? res('skip', 'the app did not become ready') : c10;
     out.C7 = res('skip', 'app.logs_dir is not configured');
     if (logsDir) out.C7 = grew ? res('pass', `log files written under ${app.logs_dir}`) : res('fail', `no file under ${app.logs_dir} was created or grew while the app ran`);
     if (!out.C8) out.C8 = out.C6.status === 'pass' ? res('pass', 'no seed declared; app ready with env_example alone') : res('fail', 'no seed declared and the app did not start with env_example alone');
@@ -322,7 +364,7 @@ export async function runChecks(ctx, { only } = {}) {
   const timed = async (id, fn) => { const t0 = Date.now(); let r; try { r = await fn(); } catch (e) { r = res('fail', `check crashed: ${e.message}`); } const { final, ...rest } = r; results.push({ id, ...rest, ms: Date.now() - t0 }); };
   const sync = { C1: c1, C2: c2, C4: c4, C5: c5, A1: a1 };
   for (const id of ['C1', 'C2']) if (want(id)) await timed(id, () => sync[id](ctx));
-  const sha = ['C3', 'C6', 'C7', 'C8', 'C9'].some(want) ? baseSha(ctx) : null;
+  const sha = ['C3', 'C6', 'C7', 'C8', 'C9', 'C10'].some(want) ? baseSha(ctx) : null;
   const noBase = () => res('fail', `cannot resolve ${baseRef(ctx)}`);
   if (want('C3')) {
     await timed('C3', async () => {
@@ -333,28 +375,31 @@ export async function runChecks(ctx, { only } = {}) {
     });
   }
   for (const id of ['C4', 'C5']) if (want(id)) await timed(id, () => sync[id](ctx));
-  if (['C6', 'C7', 'C8'].some(want)) {
+  if (['C6', 'C7', 'C8', 'C10'].some(want)) {
     const app = ctx.config?.app || {};
     const t0 = Date.now();
     let r = {};
     if (app.start && app.ready) {
-      if (!sha) r = { C6: noBase(), C7: noBase(), C8: noBase() };
+      if (!sha) r = { C6: noBase(), C7: noBase(), C8: noBase(), C10: noBase() };
       else {
         try {
           const a = await appAttempt(ctx, sha);
           const bad = Object.values(a).some((x) => x.status === 'fail' && !x.final);
           const b = bad ? await appAttempt(ctx, sha) : null;
           for (const id of ['C6', 'C7', 'C8']) r[id] = merge(a[id], b?.[id]);
-        } catch (e) { r = Object.fromEntries(['C6', 'C7', 'C8'].map((id) => [id, res('fail', `check crashed: ${e.message}`)])); }
+          r.C10 = merge(a.C10 ?? res('skip', 'the app did not start'), b?.C10);
+        } catch (e) { r = Object.fromEntries(['C6', 'C7', 'C8', 'C10'].map((id) => [id, res('fail', `check crashed: ${e.message}`)])); }
       }
     } else {
       r.C6 = res('skip', 'app.start and app.ready are not both configured');
       r.C7 = res('skip', 'app.start and app.ready are not both configured');
+      r.C10 = res('skip', 'app.start and app.ready are not both configured');
     }
     if (!r.C7) r.C7 = res('skip', 'app.logs_dir is not configured');
     if (!r.C8) r.C8 = res('skip', 'no seed declared and no app to start');
+    if (!r.C10) r.C10 = res('skip', 'app.ui is not configured');
     const ms = Date.now() - t0;
-    for (const id of ['C6', 'C7', 'C8']) if (want(id)) { const { final, ...rest } = r[id]; results.push({ id, ...rest, ms }); }
+    for (const id of ['C6', 'C7', 'C8', 'C10']) if (want(id)) { const { final, ...rest } = r[id]; results.push({ id, ...rest, ms }); }
   }
   if (want('C9')) {
     await timed('C9', async () => {

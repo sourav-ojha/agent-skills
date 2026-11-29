@@ -62,7 +62,7 @@ const sh = (cwd, ...a) => { const r = spawnSync('git', a, { cwd, encoding: 'utf8
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
 const res = (id, status) => ({ id, status });
 const ALL = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8'];
-const CHECK_IDS = [...ALL, 'C9'];
+const CHECK_IDS = [...ALL, 'C9', 'C10'];
 
 // A work clone with a bare origin; `files` are committed on main and pushed. Returns a ctx over the real git, a fake gh, and a tracked worktree list.
 function mkRepo({ files = {}, config, gh = {} } = {}) {
@@ -89,7 +89,7 @@ const only = async (r, ...ids) => Object.fromEntries((await rd.runChecks(r.ctx, 
 
 test('readiness: CHECKS table and computeLevel', () => {
   assert.deepEqual(rd.CHECKS.map((x) => x.id), [...CHECK_IDS, 'A1']);
-  assert.deepEqual(rd.CHECKS.filter((x) => x.runsCommands).map((x) => x.id), ['C3', 'C6', 'C7', 'C8', 'C9']);
+  assert.deepEqual(rd.CHECKS.filter((x) => x.runsCommands).map((x) => x.id), ['C3', 'C6', 'C7', 'C8', 'C9', 'C10']);
   assert.equal(rd.CHECKS.find((x) => x.id === 'A1').level, 0);
   const allPass = ALL.map((id) => res(id, 'pass'));
   const with_ = (id, status) => allPass.map((r) => (r.id === id ? res(id, status) : r));
