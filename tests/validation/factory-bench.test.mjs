@@ -106,7 +106,9 @@ test('every case patch applies cleanly to a separate copy of the base app', (t) 
 
 test('the fixture scenarios are TEST-ONLY, lint clean against the base specs, approved and bound to the current criteria', () => {
   const features = [...new Set(cases.map((c) => c.feature))].sort();
-  assert.deepEqual(fs.readdirSync(FIXTURE_DIR).filter((f) => f.endsWith('.json')).sort(), features.map((f) => `${f}.json`));
+  // the directory also holds the UI benchmark's fixtures (FEATURE-015 and up, tests/validation/factory-bench-ui.test.mjs)
+  const apiFixtures = fs.readdirSync(FIXTURE_DIR).filter((f) => f.endsWith('.json') && Number(f.match(/\d+/)[0]) <= 14);
+  assert.deepEqual(apiFixtures.sort(), features.map((f) => `${f}.json`));
   for (const f of features) {
     const doc = fixtureDoc(f);
     assert.equal(doc.feature, f);

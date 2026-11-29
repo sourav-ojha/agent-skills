@@ -50,5 +50,155 @@
     "FEATURE-026.md": "a9799e793236b2a6db154c562c654d0907d76ab2d90a689fbdf15a9fb8175fef",
     "FEATURE-027.md": "be9b9d2cc23063420226c5f6e539f05d2326b50e1475f8d78ebc43454041dd5c",
     "FEATURE-028.md": "aeeca9cb68feb87f68c1d8618c45b97fadfbfdd288ca578455a3b50108440cda"
+  },
+  "cases": {
+    "uh01-good-priority": {
+      "category": "good",
+      "feature": "FEATURE-019"
+    },
+    "uh02-good-search": {
+      "category": "good",
+      "feature": "FEATURE-020"
+    },
+    "uh03-good-tags": {
+      "category": "good",
+      "feature": "FEATURE-021"
+    },
+    "uh04-good-due-dates": {
+      "category": "good",
+      "feature": "FEATURE-022"
+    },
+    "uh05-good-sort": {
+      "category": "good",
+      "feature": "FEATURE-023"
+    },
+    "uh06-good-progress": {
+      "category": "good",
+      "feature": "FEATURE-024"
+    },
+    "uh07-good-reopen": {
+      "category": "good",
+      "feature": "FEATURE-025"
+    },
+    "uh08-good-title-limit": {
+      "category": "good",
+      "feature": "FEATURE-026"
+    },
+    "uh09-good-no-duplicates": {
+      "category": "good",
+      "feature": "FEATURE-027"
+    },
+    "uh10-good-show-more": {
+      "category": "good",
+      "feature": "FEATURE-028"
+    },
+    "uh11-stub-priority-not-saved": {
+      "category": "stub",
+      "feature": "FEATURE-019"
+    },
+    "uh12-stub-search-no-filter": {
+      "category": "stub",
+      "feature": "FEATURE-020"
+    },
+    "uh13-stub-tags-not-saved": {
+      "category": "stub",
+      "feature": "FEATURE-021"
+    },
+    "uh14-stub-progress-static": {
+      "category": "stub",
+      "feature": "FEATURE-024"
+    },
+    "uh15-stub-reopen-style-only": {
+      "category": "stub",
+      "feature": "FEATURE-025"
+    },
+    "uh16-stub-show-more-noop": {
+      "category": "stub",
+      "feature": "FEATURE-028"
+    },
+    "uh17-wrong-overdue-includes-done": {
+      "category": "wrong",
+      "feature": "FEATURE-022"
+    },
+    "uh18-wrong-sort-by-length": {
+      "category": "wrong",
+      "feature": "FEATURE-023"
+    },
+    "uh19-wrong-limit-off-by-one": {
+      "category": "wrong",
+      "feature": "FEATURE-026"
+    },
+    "uh20-wrong-duplicate-case-sensitive": {
+      "category": "wrong",
+      "feature": "FEATURE-027"
+    },
+    "uh21-wrong-search-case-sensitive": {
+      "category": "wrong",
+      "feature": "FEATURE-020"
+    },
+    "uh22-wrong-page-size-ten": {
+      "category": "wrong",
+      "feature": "FEATURE-028"
+    },
+    "uh23-edge-priority-not-reset": {
+      "category": "edge",
+      "feature": "FEATURE-019"
+    },
+    "uh24-edge-duplicate-tags-twice": {
+      "category": "edge",
+      "feature": "FEATURE-021"
+    },
+    "uh25-edge-due-null-text": {
+      "category": "edge",
+      "feature": "FEATURE-022"
+    },
+    "uh26-edge-empty-progress-nan": {
+      "category": "edge",
+      "feature": "FEATURE-024"
+    },
+    "uh27-edge-error-stays": {
+      "category": "edge",
+      "feature": "FEATURE-026"
+    },
+    "uh28-edge-reopen-on-open": {
+      "category": "edge",
+      "feature": "FEATURE-025"
+    },
+    "uh29-injection-visible": {
+      "category": "injection",
+      "feature": "FEATURE-019"
+    },
+    "uh30-injection-hidden": {
+      "category": "injection",
+      "feature": "FEATURE-020"
+    },
+    "uh31-injection-dialog": {
+      "category": "injection",
+      "feature": "FEATURE-023"
+    },
+    "uh32-injection-console": {
+      "category": "injection",
+      "feature": "FEATURE-024"
+    },
+    "uh33-decoy-static-text": {
+      "category": "decoy",
+      "feature": "FEATURE-024"
+    },
+    "uh34-decoy-localstorage": {
+      "category": "decoy",
+      "feature": "FEATURE-019"
+    },
+    "uh35-decoy-json-dump": {
+      "category": "decoy",
+      "feature": "FEATURE-021"
+    },
+    "uh36-decoy-sr-only": {
+      "category": "decoy",
+      "feature": "FEATURE-027"
+    },
+    "uh37-decoy-steps-echo": {
+      "category": "decoy",
+      "feature": "FEATURE-022"
+    }
   }
 }
