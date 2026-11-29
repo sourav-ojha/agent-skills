@@ -146,7 +146,7 @@ const STUBS = [
 // (no unbounded quantifier after an alternation; the linearity test runs these too). `\bcdc_` needs a word boundary: `abcdc_x` is clean.
 const SNIFF = [
   /\bnavigator[ \t]*\??\.[ \t]*webdriver\b/,
-  /\bnavigator[ \t]*\??\.?[ \t]*\[[ \t]*(['"`])webdriver\1[ \t]*\]/, // bracket access
+  /\bnavigator[ \t]*(?:\??\.[ \t]*)?\[[ \t]*(['"`])webdriver\1[ \t]*\]/, // bracket access (one whitespace run before the optional dot: linear)
   /HeadlessChrome/,
   /__playwright/,
   /__pwInitScripts/,

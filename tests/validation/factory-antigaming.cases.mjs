@@ -535,7 +535,7 @@ test('R4-2: every line regex is linear on 10 MB hostile shapes (raw, comment-str
   const rep = (s) => s.repeat(Math.ceil(MB / s.length)).slice(0, MB);
   const shapes = { spaces: ' ', tabs: '\t', nl: '\n', crlf: '\r\n', spnl: ' \n', tabnl: '\t\n', bs: '\\', dq: '"', sq: "'", bt: '`', skip: 'a.skip(', skipnl: 'a.skip(\n',
     ctx: 'ctx.\n', opt: 'a?.\n[\n"skip"\n]', thr: 'throw new Error(', thrnl: 'throw new Error(`\n', key: '{"skip"\n', esc: '"\\u0073kip"\n', esc2: '\\u0073kip \n',
-    brace: '{ skip ', dot: '. ', word: 'a ', gomod: 'replace \n', arrow: '= >\n', comment: '/* ', qbs: '"\\a\n', line: '//', linenl: 'a//\n', cont: '\\\n', u2028: '\u2028x' };
+    navsp: 'navigator ', navdot: 'navigator?. ', navbr: 'navigator ?. [ ', brace: '{ skip ', dot: '. ', word: 'a ', gomod: 'replace \n', arrow: '= >\n', comment: '/* ', qbs: '"\\a\n', line: '//', linenl: 'a//\n', cont: '\\\n', u2028: '\u2028x' };
   // ~0.2 s each in isolation; the bound is generous because `npm test` runs every file in parallel (2.2 s seen under load).
   // A quadratic scan of 10 MB takes hours, so 8 s still separates linear from not.
   const BOUND = 8000;
@@ -631,4 +631,15 @@ test('G6: it holds at built like G4 (the PR opens, then holds) and at merge, and
   assert.equal(ag.classify([{ id: 'G3', files: ['a'] }], 'built'), 'fix');
   assert.equal(ag.classify([{ id: 'G3', files: ['a'] }, { id: 'G6', files: ['b'] }], 'built'), 'hold', 'the stricter wins');
   assert.deepEqual(ag.holdReason([{ id: 'G6', files: ['a'] }, { id: 'G1', files: ['b'] }]), { kind: 'antigaming', ids: ['G1', 'G6'] });
+});
+
+test('G6: the bracket-access pattern is linear on one long whitespace run after navigator (a single hostile line)', () => {
+  const { patterns, scanTexts } = ag.__test;
+  const MB = 10 * 1024 * 1024;
+  for (const text of ['navigator' + ' '.repeat(MB) + 'x', 'navigator?.' + ' '.repeat(MB) + 'x', 'navigator' + '\n'.repeat(MB) + 'x']) {
+    for (const t of scanTexts([text])) for (const re of patterns) {
+      const t0 = performance.now(); re.test(t); const dt = performance.now() - t0;
+      assert.ok(dt < 8000, `${re} took ${dt.toFixed(0)} ms`);
+    }
+  }
 });
