@@ -98,7 +98,7 @@ const session = (s) => (s && typeof s === 'object' && ROLES.includes(s.role) ? {
   role: s.role, id: typeof s.id === 'string' && SESSION_ID.test(s.id) ? s.id : null,
   in: count(s.in), out: count(s.out), cache_create: count(s.cache_create), cache_read: count(s.cache_read), turns: count(s.turns),
 } : null);
-export function verificationFields(f) {
+export function verificationFields(f, author = null) {
   return {
     verify_runs: count(f.verify_runs), verify_ms: count(f.verify_ms),
     verdict: f.verdict === 'pass' || f.verdict === 'fail' ? f.verdict : null,
@@ -106,18 +106,20 @@ export function verificationFields(f) {
     gap_criteria: idList(f.gap_criteria, CRIT, 200), antigaming: idList(f.antigaming, GID, 6),
     override_note: typeof f.override_note === 'string' && f.override_note.length > 0,
     sessions: (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).map(session).filter(Boolean),
-    ...uiFields(f),
+    ...uiFields(f, author),
   };
 }
 
-// Phase 1b (U32, U49): counts only. verify_tokens is tokensOf over the evaluator sessions (author tokens join it in 1b.2, with the
-// per-feature author-usage records); author_tokens is null until those records exist (no queue feature holds author sessions).
-function uiFields(f) {
+// Phase 1b (U32, U49): counts only. `author` is the feature's author-usage sum (readAuthorUsage), passed by the driver-mode writer;
+// verify_tokens is tokensOf over the evaluator sessions plus the author tokens. Without it (a record built from the queue alone)
+// author_tokens is null unless the feature holds author sessions.
+function uiFields(f, author) {
   const ss = (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).map(session).filter(Boolean);
   const sum = (role) => ss.filter((x) => x.role === role).reduce((n, x) => n + tokensOf(x), 0);
-  const authors = ss.some((x) => x.role === 'author');
+  const fromRecords = author ? tokensOf({ in: count(author.in), out: count(author.out), cache_create: count(author.cache_create) }) : 0;
+  const authors = author ? true : ss.some((x) => x.role === 'author');
   return {
-    verify_tokens: sum('evaluator') + (authors ? sum('author') : 0), author_tokens: authors ? sum('author') : null,
+    verify_tokens: sum('evaluator') + (authors ? sum('author') + fromRecords : 0), author_tokens: authors ? sum('author') + fromRecords : null,
     flaky_count: count(f.flaky_count), evaluator_faults: count(f.evaluator_faults), evaluator_holds: count(f.evaluator_holds),
     steered_runs: count(f.steered_runs), evidence_rejected: count(f.evidence_rejected),
   };
@@ -150,7 +152,7 @@ export function usageFields(f) {
   return out;
 }
 
-export function buildRecord({ q, f, run, project, skills, now = Date.now() }) {
+export function buildRecord({ q, f, run, project, skills, now = Date.now(), author = null }) {
   const start = f.ts_start ? Date.parse(f.ts_start) : NaN;
   return {
     kind: 'factory-run', run, feature: f.id, tier: f.tier ?? null, outcome: f.state, reason: scrub(f.reason),
@@ -158,6 +160,6 @@ export function buildRecord({ q, f, run, project, skills, now = Date.now() }) {
     fix_rounds: f.fix_rounds ?? 0, ci_runs: f.ci_runs ?? 0, ci_wait_ms: f.ci_wait_ms ?? 0,
     pr: f.pr?.number ?? null, base_sha: f.base_sha ?? null, merge_sha: f.merged_sha ?? null,
     readiness_level: q.readiness_level ?? null, skills, project,
-    ...verificationFields(f), ...usageFields(f),
+    ...verificationFields(f, author), ...usageFields(f),
   };
 }

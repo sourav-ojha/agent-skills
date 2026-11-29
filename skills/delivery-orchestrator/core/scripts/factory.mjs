@@ -38,7 +38,7 @@ import { loadLocalConfig } from './lib/localconfig.mjs';
 import { CLASSIFIER_STATUS } from './lib/limits.mjs';
 import { browserCheck, saveBrowserProbe, browserStatus } from './lib/browser.mjs';
 import { EvaluatorFault, VerifyInterrupted, EVALUATOR_ESTIMATE_TOKENS } from './lib/evaluator.mjs';
-import { addUsage, dayUsage, featureUsage, verifyUsage, UsageError } from './lib/usage.mjs';
+import { addUsage, dayUsage, featureUsage, verifyUsage, appendAuthorUsage, readAuthorUsage, UsageError } from './lib/usage.mjs';
 import { checkBudget } from './lib/budget.mjs';
 import { addAttention, listAttention, resolveAttention } from './lib/attention.mjs';
 import { loadProbeResult, whyUnproven, HARD_STOPS, builderSettingsSha, PROBE_RUN } from './lib/hardstops.mjs';
@@ -369,6 +369,8 @@ function recordUsage(ctx, entry) {
   if (!ctx.lock?.owned()) throw new Error('the factory lock is no longer ours');
   addUsage(ctx.fh, ctx.key, new Date(ctx.deps.clock.now()), entry);
 }
+// The author tokens of a feature (U49), from the per-feature records; unreadable records count as none (they can only lower the count).
+const authorUsage = (ctx, f) => (f?.id ? readAuthorUsage(ctx.fh, ctx.key, f.id) : null);
 const capOk = (x) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
 // The feature caps: the raised cap of the feature (f.budget_cap, set by --raise-budget) or the base policy's budgets.feature. A
 // malformed cap throws: a budget never fails open.
@@ -397,7 +399,7 @@ export function enforceBudget(ctx, f, role) {
   let verify;
   if (role === 'evaluator') {
     if (caps.verify_tokens === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
-    verify = { used: verifyUsage(f), cap: caps.verify_tokens };
+    verify = { used: verifyUsage(f, authorUsage(ctx, f)), cap: caps.verify_tokens };
   }
   const feat = role === 'builder' && f ? builderUsage(f) : null;
   if (!feat) caps = { tokens: Infinity, turns: Infinity };
@@ -607,7 +609,11 @@ async function authorOnce(ctx, spec, bc, extra) {
     if (pgid) try { ctx.lock.forgetGroup(pgid); } catch { /* kept: killed on the next start */ }
     fs.rmSync(cwd, { recursive: true, force: true });
   }
-  if (r) recordUsage(ctx, usageEntry('author', r));
+  if (r) {
+    const u = usageEntry('author', r);
+    recordUsage(ctx, u);
+    try { appendAuthorUsage(ctx.fh, ctx.key, { at: new Date(ctx.deps.clock.now()).toISOString(), feature: spec.id, in: u.in, out: u.out, cache_create: u.cache_create, cache_read: u.cache_read, turns: u.turns }); } catch { /* the daily store above has it; the per-feature count is best effort */ }
+  }
   const s = sessionResult(r, { status: 'done' });
   if (s.kind !== 'done') return { status: 'error', kind: s.kind, limit: s.limit, resetAt: s.resetAt, usage: usageEntry('author', r) };
   if (ctx.waits?.id === `author:${spec.id}`) ctx.waits = null;
@@ -1306,7 +1312,7 @@ function stepPush(ctx, f) {
 function verifyPreflight(ctx, f, nUi) {
   const cap = featureCaps(ctx, f).verify_tokens;
   if (cap === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
-  const used = verifyUsage(f);
+  const used = verifyUsage(f, authorUsage(ctx, f));
   return nUi * 2 * EVALUATOR_ESTIMATE_TOKENS > cap - used ? { step: 'session', kind: 'budget', scope: 'feature', dim: 'verify_tokens', used, cap } : null;
 }
 const EVIDENCE_FAULTS = new Set(['evidence_missing', 'evidence_untracked', 'evidence_bad_file', 'content_unmatched']);
@@ -1591,7 +1597,7 @@ function planRaise(ctx, spec) {
   if (from === 'ci_passed') {
     if (cur.verify_tokens === null || orig.verify_tokens === null) refuse(`the verification budget cap of ${f.id} is malformed`, `fix budgets.feature.verify_tokens in ${CONFIG_PATH}`);
     const caps = { tokens: cur.tokens, turns: cur.turns, verify_tokens: m[2] !== undefined ? Number(m[2]) : cur.verify_tokens + orig.verify_tokens };
-    const usedV = verifyUsage(f);
+    const usedV = verifyUsage(f, authorUsage(ctx, f));
     const what = `the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) is not above what it used (verify_tokens ${usedV})`;
     // No builder turn check here (final review I2): verification uses no builder turns, a builder session can overshoot the turn cap
     // (enforceBudget checks before a session only), and a later fix round is checked before its builder session anyway.
@@ -1893,7 +1899,7 @@ export function statusFacts(ctx) {
     let caps = null;
     try { caps = featureCaps({ policy: q.policy }, f); } catch { caps = null; }
     // usage: what the builder caps count (evaluator tokens and turns go to the verification cap, U48); verify_tokens: that cap's.
-    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: { ...builderUsage(f), verify_tokens: verifyUsage(f) }, caps });
+    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: { ...builderUsage(f), verify_tokens: verifyUsage(f, authorUsage(ctx, f)) }, caps });
     out.counts[f.state] = (out.counts[f.state] || 0) + 1;
   }
   let dayCap = null;

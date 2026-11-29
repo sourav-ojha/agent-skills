@@ -3,7 +3,7 @@
 // prompt, and integration through the shared harness with the REAL verifier and runUiScenario: the fake claude's evaluator mode, the
 // real tap and the fake browser MCP server against an in-process page (factory-harness `ui`). The run-control paths (usage limit,
 // budget holds at ci_passed, --raise-budget, stop) are in ui-scenarios-driver-runcontrol.test.mjs. No model, no download, no browser.
-// Deferred to 1b.2 (Slice 1 scope): the per-feature author-usage records (author_tokens stays null).
+// The per-feature author-usage records (1b.2, U49) are in ui-author-usage.test.mjs.
 import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -74,7 +74,7 @@ test('enforceBudget: evaluator sessions are checked against verify_tokens and th
 });
 
 // ---- run record --------------------------------------------------------------------------------------------------------------------
-test('run record: verify_tokens (tokensOf over evaluator sessions), the ui counts, author_tokens null until 1b.2, up to 1000 sessions', () => {
+test('run record: verify_tokens (tokensOf over evaluator sessions), the ui counts, author_tokens null without the author records, up to 1000 sessions', () => {
   const sessions = [ses('builder', 100, 1), ...Array.from({ length: 999 }, () => ses('evaluator', 10, 1)), ses('evaluator', 5, 1)];
   const f = { id: 'FEATURE-001', state: 'merged', sessions, flaky_count: 1, evaluator_faults: 3, evaluator_holds: 1, steered_runs: 2, evidence_rejected: 'x' };
   const r = RR.buildRecord({ q: {}, f, run: 'r1', project: 'p', skills: {} });
