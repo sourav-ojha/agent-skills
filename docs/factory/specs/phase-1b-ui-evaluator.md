@@ -195,7 +195,7 @@ The tap log is **authoritative**: its calls, and the snapshot text it captured. 
 
 #### Evaluator report and trust
 
-- Decision: **U19** The reply is one JSON object (one code fence is tolerated, at most 64 KiB):
+- Decision: **U19** The reply is one JSON object (one code fence is tolerated, at most 64 KiB). **(Amended by Slice 0.)** One preface sentence is also tolerated: at most 500 characters with no brace, bracket or backtick, then a blank line, then the object alone. Real sessions wrote one in about 1 in 10 runs. A `fail` entry may leave out `evidence`, which is read as `[]`. Without this, an honest fail of a stub page was an evaluator fault, so a builder defect became a hold.
   ```json
   {"status": "pass"|"fail"|"blocked", "family": <word>|null,
    "expect": [{"n": <1..>, "status": "pass"|"fail", "evidence": ["expect-<n>.png"], "ref": "<snapshot ref>", "quote": "<4-120 chars>"}]}

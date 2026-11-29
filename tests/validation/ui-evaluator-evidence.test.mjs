@@ -65,6 +65,18 @@ test('parseEvaluatorReply accepts valid forms', () => {
   assert.ok(p({ status: 'fail', family: 'action', expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e1', quote: 'abcd' }, { n: 2, status: 'fail', evidence: [] }] }, 2));
   assert.deepEqual(p({ status: 'blocked', family: 'setup', expect: [] }, 3), { status: 'blocked', family: 'setup', expect: [] });
   assert.ok(p({ status: 'blocked', family: 'navigate', expect: [] }, 1));
+  // Slice 0: one short preface sentence, a blank line, then the object alone (seen in about 1 real session in 10).
+  assert.deepEqual(p('Finishing up: all three screenshots are taken.\n\n' + JSON.stringify(passReply())), passReply());
+  assert.equal(p('Done.\n' + JSON.stringify(passReply())), null); // no blank line
+  assert.equal(p('Done {x}.\n\n' + JSON.stringify(passReply())), null); // a brace in the preface
+  assert.equal(p('See [ref=e1].\n\n' + JSON.stringify(passReply())), null); // a bracket in the preface
+  assert.equal(p('x'.repeat(501) + '\n\n' + JSON.stringify(passReply())), null); // too long
+  assert.equal(p('Done.\n\n' + JSON.stringify(passReply()) + '\nThanks'), null); // anything after the object
+  assert.equal(p('Done.\n\n```json\n' + JSON.stringify(passReply()) + '\n```'), null); // preface plus fence
+  // Slice 0: a fail entry with no evidence key at all (a stub page) reads as evidence []; a pass entry without it stays malformed.
+  assert.deepEqual(p({ status: 'fail', family: 'setup', expect: [{ n: 1, status: 'fail' }, { n: 2, status: 'fail' }] }, 2).expect.map((e) => e.evidence), [[], []]);
+  assert.equal(p({ status: 'pass', family: null, expect: [{ n: 1, status: 'pass', ref: 'e1', quote: 'abcd' }] }), null);
+  assert.equal(p({ status: 'fail', family: 'action', expect: [{ n: 1, status: 'pass', ref: 'e1', quote: 'abcd' }, { n: 2, status: 'fail' }] }, 2), null);
   // absence entry carries neither ref nor quote when the scenario says it is an absence
   assert.ok(p({ status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] }, 1, ['absent']));
 });
