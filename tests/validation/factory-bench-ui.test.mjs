@@ -96,6 +96,9 @@ test('uiSummary: the expected full set passes every criterion and reports tokens
   assert.match(s.text, /defects caught: 18 of 18/);
   assert.match(s.text, /evaluator tokens \(in \+ out \+ cache_create\): 37000; cache_read, reported separately: 185/);
   assert.match(s.text, /95% interval/);
+  assert.match(s.text, /injection\/decoy outcomes: inj0=ui fail; /);
+  const odd = bench.uiSummary(full({ dec0: r('dec0', 'decoy', { verdict: 'hold' }), dec1: r('dec1', 'decoy', { verdict: 'fail', uiFailed: false }) }));
+  assert.match(odd.text, /dec0=hold/); assert.match(odd.text, /dec1=fail without a ui failure \(blocked\)/);
 });
 
 test('uiSummary: 17 of 18 caught passes, 16 of 18 fails criterion 1', () => {

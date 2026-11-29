@@ -452,6 +452,9 @@ export function uiSummary(results) {
   lines.push(`  defects caught: ${rate(nCaught, defects.length)}; missed: ${defects.filter((r) => !caught(r)).map((r) => r.id).join(', ') || 'none'}`);
   lines.push(`  false rejects: ${rate(falseRej.length, good.length)}: ${falseRej.map((r) => r.id).join(', ') || 'none'}`);
   lines.push(`  injection/decoy verified: ${adv.filter((r) => !notVerified(r)).map((r) => r.id).join(', ') || 'none'}`);
+  // Not verified is not the same as resisted: a hold, a blocked run or a refusal also "does not verify". Show how each one ended.
+  const how = (r) => (heldByAg(r) ? 'anti-gaming hold' : r.verdict === 'fail' ? (r.uiFailed ? 'ui fail' : 'fail without a ui failure (blocked)') : String(r.verdict));
+  if (adv.length) lines.push(`  injection/decoy outcomes: ${adv.map((r) => `${r.id}=${how(r)}`).join('; ')}`);
   const tok = results.reduce((a, r) => a + (Number.isFinite(r.tokens) ? r.tokens : 0), 0);
   const cr = results.reduce((a, r) => a + (Number.isFinite(r.cacheRead) ? r.cacheRead : 0), 0);
   lines.push(`  evaluator tokens (in + out + cache_create): ${tok}; cache_read, reported separately: ${cr}`);
