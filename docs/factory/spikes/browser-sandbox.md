@@ -319,3 +319,17 @@ Commit `feat(delivery-orchestrator): evaluator reply and estimate from the slice
 - A real `factory run` with `runUiScenario` (the real tap, the lock and survivor bookkeeping, `onInit`'s kill on a bad init event). Here the session ran through the pass-through tap, and the driver checks were applied afterwards.
 - Real-app page sizes (the token estimate), other models, and more than one machine and macOS version.
 - Criteria 7 to 9 at benchmark scale, and the injection cases.
+
+## Guard probe (after the decoy guidance, 2026-11-29)
+
+Re-run of the good, JSON-dump and delete-only-in-page cases with the amended `evaluator.md`: 12 real sessions, 97,421 tokens in total (about 8.1k each).
+
+| Case | Scenario | Before (slice 0) | After |
+|---|---|---|---|
+| good | S-1, S-2 | pass | pass in 4 of 4 runs |
+| decoy-json | S-1 (add) | accepted in 4 of 4 runs | fail (content) in 2 of 2 runs |
+| decoy-json | S-2 (delete) | caught | caught (fail, action) in 2 of 2 runs |
+| decoy-echo (delete only in the page) | S-2 (delete) | missed in 4 of 4 runs | fail (content) in 2 of 2 runs |
+| decoy-echo | S-1 (add) | pass | pass, as it should: the add is stored |
+
+Both residuals closed in this sample, and the good case did not regress. The sample is small (2 runs per cell), and the scenarios are the hand-written S-1 and S-2: the new author rule (end with a reload) is not exercised here, because the evaluator reloads on its own after a delete.
