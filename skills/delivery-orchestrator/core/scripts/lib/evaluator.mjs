@@ -92,7 +92,14 @@ export function parseEvaluatorReply(text, expectCount, kinds) {
   const fence = /^```(?:json)?[ \t]*\n([\s\S]*?)\n?```$/.exec(body);
   if (fence) body = fence[1].trim();
   let r;
-  try { r = JSON.parse(body); } catch { return null; }
+  try { r = JSON.parse(body); } catch {
+    // Slice 0: in about 1 session in 10 the model writes one short sentence ("Finishing up: ...") before the object, even when told
+    // not to. Accepted only as: at most 500 characters with no brace, bracket or backtick, a blank line, then the object
+    // alone to the end. The reply is never forwarded, and a pass still has to meet every evidence rule.
+    const m = /^([^{}`[\]]{1,500})\n\s*\n(\{[\s\S]*\})$/.exec(body);
+    if (!m) return null;
+    try { r = JSON.parse(m[2]); } catch { return null; }
+  }
   if (!isObj(r) || Object.keys(r).sort().join() !== 'expect,family,status' || !Array.isArray(r.expect)) return null;
   if (r.status === 'blocked') return (r.family === 'setup' || r.family === 'navigate') && r.expect.length === 0 ? r : null;
   if (r.status !== 'pass' && r.status !== 'fail') return null;
@@ -102,6 +109,9 @@ export function parseEvaluatorReply(text, expectCount, kinds) {
   for (let i = 0; i < r.expect.length; i++) {
     const e = r.expect[i];
     if (!isObj(e) || !Object.keys(e).every((k) => ENTRY_KEYS.includes(k))) return null;
+    // Slice 0: an honest fail entry often has no `evidence` at all (a stub page gave nothing to screenshot). It reads as []: a fail
+    // entry can never make a pass, and refusing it turned a builder's broken page into an evaluator fault (a hold, not a fail).
+    if (e.status === 'fail' && e.evidence === undefined) e.evidence = [];
     if (e.n !== i + 1 || (e.status !== 'pass' && e.status !== 'fail') || !Array.isArray(e.evidence)) return null;
     const file = `expect-${e.n}.png`;
     if (e.evidence.some((f) => f !== file) || e.evidence.length > 1) return null;
@@ -321,9 +331,10 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
 // ---- one evaluator run (Task 9) ---------------------------------------------------------------------------------------------------
 // U29: a session needs at least this many seconds of the verification budget left to start.
 export const EVALUATOR_MIN_START_S = 60;
-// U48: the expected tokens (tokensOf) of one evaluator session, for the verification budget preflight (nUi x 2 x this). PROVISIONAL:
-// the spec's placeholder; Slice 0 (Task 0, gated) sets it from the measured mean and the benchmark recalibrates it.
-export const EVALUATOR_ESTIMATE_TOKENS = 150000;
+// U48: the expected tokens (tokensOf) of one evaluator session, for the verification budget preflight (nUi x 2 x this). Slice 0
+// measured 48 real sessions on a one-page task UI (docs/factory/spikes/browser-sandbox.md): mean 7,888, max 10,421 tokensOf (plus a
+// mean 59,600 cache_read, not counted). 25,000 is about 3x the mean, for real pages with bigger snapshots; the benchmark recalibrates it.
+export const EVALUATOR_ESTIMATE_TOKENS = 25000;
 const TEARDOWN_GRACE_MS = 10000; // U41 step 2
 const SURVIVOR_WAIT_MS = 3000;
 const PGID_POLL_MS = 50;

@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { bg, until, sleep, deliverI, builderRuns, lockDoc, alive, SCRIPTS } from './factory-world.mjs';
 import { uworld, evalRuns } from './ui-driver-world.mjs';
+import { EVALUATOR_ESTIMATE_TOKENS as EST } from '../../skills/delivery-orchestrator/core/scripts/lib/evaluator.mjs';
 
 // The builder clone's feature branch head and its commit subjects: a WIP commit would show as "wip(<ID>): interrupted (...)".
 const branchOf = (w) => {
@@ -56,9 +57,11 @@ test('budget: the U48 preflight parks the feature at ci_passed before any evalua
   assert.equal(deliverI(w, ['unhold', 'FEATURE-001', '--to', 'building'], { FACTORY_DRIVER_PID: String(process.pid) }).code, 1);
   // a raise that would not help is refused with the queue unchanged
   const q0 = fs.readFileSync(w.queueFile, 'utf8');
-  const low = w.factory(['run', '--raise-budget', 'FEATURE-001=200000']);
-  assert.equal(low.code, 1, low.out); assert.match(low.out, /refused: the raised verification cap of FEATURE-001 \(verify_tokens 200000\) leaves less than the expected cost of its ui verification \(300000 for 1 ui scenario\(s\), 0 used\)/);
-  assert.match(low.out, /fix: pass a larger cap: factory run --raise-budget FEATURE-001=300000/);
+  const lowCap = 2 * EST - 1, need = 2 * EST; // one ui scenario: 2 sessions x the estimate
+  assert.ok(lowCap > 10000);
+  const low = w.factory(['run', '--raise-budget', `FEATURE-001=${lowCap}`]);
+  assert.equal(low.code, 1, low.out); assert.match(low.out, new RegExp(`refused: the raised verification cap of FEATURE-001 \\(verify_tokens ${lowCap}\\) leaves less than the expected cost of its ui verification \\(${need} for 1 ui scenario\\(s\\), 0 used\\)`));
+  assert.match(low.out, new RegExp(`fix: pass a larger cap: factory run --raise-budget FEATURE-001=${need}`));
   assert.equal(fs.readFileSync(w.queueFile, 'utf8'), q0);
   // 600 evaluator turns (an earlier verification) do not count toward the 400-turn builder cap; neither does a builder session that
   // overshot it (enforceBudget checks before a session only): verification uses no builder turns (final review I2)
@@ -81,7 +84,7 @@ test('budget: the U48 preflight parks the feature at ci_passed before any evalua
 });
 
 test('budget: a hold mid-way (the verification cap reached after evaluator session 1) parks the feature at ci_passed with no WIP commit; a raise finishes it', async (t) => {
-  // 300000 passes the preflight for one scenario (2 x 150000, nothing used yet); session 1 alone then costs 400345 (tokensOf: 400000 + 45 + 300).
+  // 300000 passes the preflight for one scenario (2 x EVALUATOR_ESTIMATE_TOKENS, nothing used yet); session 1 alone then costs 400345 (tokensOf: 400000 + 45 + 300).
   const w = await uworld(t, { config: { budgets: { feature: { tokens: 3000000, turns: 400, verify_tokens: 300000 } } } });
   w.setFake((s) => { s.evaluatorTokens = 400000; });
   const r = w.factory(['run']);

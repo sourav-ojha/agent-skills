@@ -34,7 +34,7 @@ The scenario is one JSON object. `setup` (optional) lists actions that create th
 
 ## Answer
 
-Reply with ONE JSON object and nothing else (no prose, no code fence):
+Reply with ONE JSON object and nothing else (no prose, no code fence). Your final message starts with `{` and ends with `}`: write no sentence before or after it, not even one saying you are done or what you found.
 
 {"status": "pass" | "fail" | "blocked", "family": <word> | null,
  "expect": [{"n": 1, "status": "pass" | "fail", "evidence": ["expect-1.png"], "ref": "<snapshot ref>", "quote": "<4 to 120 characters of page text>"}]}
