@@ -1,5 +1,5 @@
 // factory probe: isolation probe reports per-route denied|leaked|error and never prints file contents.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

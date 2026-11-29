@@ -1,5 +1,5 @@
 // factory driver: per-repo lock (pid + start time, process groups, stale takeover) and the pure driver decision table.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

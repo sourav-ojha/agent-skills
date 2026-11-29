@@ -3,7 +3,7 @@
 // child process that can be SIGKILLed). Ruling 3 of the plan: a usage limit cannot happen during the CI wait or verification (no
 // `claude` runs there), so injection points 3 and 4 are tested as a driver kill during those steps.
 // The usage-limit classifier is fixtures only (lib/limits.mjs CLASSIFIER_STATUS): E1 and E2 run on fake-claude limit events.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { REPO } from './helpers.mjs';
 import {
   SCRIPTS, BASE_CONFIG, world, readiness, good, ready, builderRuns, promptOf, verifyCalls,
-  bg, until, sleep, deliverI, freePort, fhLines, runState, writeLocal, attentionItems, lockDoc, alive, testProofProblem,
+  bg, until, sleep, deliverI, freePort, fhLines, runState, writeLocal, attentionItems, lockDoc, alive, testProofProblem, proofTestFiles,
 } from './factory-world.mjs';
 
 const VF = await import(pathToFileURL(path.join(SCRIPTS, 'lib', 'verify.mjs')).href);
@@ -364,10 +364,11 @@ test('E8 every HARD_STOPS row has a passing test or probe or is printed as unpro
   const childEnv = { ...process.env }; delete childEnv.NODE_TEST_CONTEXT;
   for (const row of testRows) {
     assert.equal(testProofProblem(row), null, row.id);
-    const x = spawnSync(process.execPath, ['--test', '--test-reporter=tap', `--test-name-pattern=^${row.id}:`, path.join(REPO, 'tests', 'validation', row.proof.ref)], { encoding: 'utf8', timeout: 240000, env: childEnv });
-    assert.equal(x.status, 0, `${row.id}: ${x.stdout.slice(-2000)}`);
-    assert.ok(Number((/^# pass (\d+)$/m.exec(x.stdout) || [])[1]) >= 1, `${row.id}: its test ran and passed`);
-    assert.match(x.stdout, /^# fail 0$/m, row.id);
+    // A sharded file runs as several files; the title matches in one of them, and none may fail.
+    const runs = proofTestFiles(row.proof.ref).map((f) => spawnSync(process.execPath, ['--test', '--test-reporter=tap', `--test-name-pattern=^${row.id}:`, f], { encoding: 'utf8', timeout: 240000, env: childEnv }));
+    assert.ok(runs.length > 0, `${row.id}: a file runs ${row.proof.ref}`);
+    for (const x of runs) { assert.equal(x.status, 0, `${row.id}: ${x.stdout.slice(-2000)}`); assert.match(x.stdout, /^# fail 0$/m, row.id); }
+    assert.ok(runs.reduce((n, x) => n + Number((/^# pass (\d+)$/m.exec(x.stdout) || [])[1] || 0), 0) >= 1, `${row.id}: its test ran and passed`);
   }
   // A probe proof with no saved probe result: every probe row is printed as unproven (and test rows never are).
   const w = ready(t, { probe: null, specs: ONE, fake: { plan: { 'FEATURE-001': [good('FEATURE-001')] } } });

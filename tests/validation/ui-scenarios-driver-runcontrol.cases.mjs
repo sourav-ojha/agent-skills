@@ -2,7 +2,7 @@
 // --raise-budget releasing a ci_passed hold (the verification cap, evaluator turns outside the turn cap), and no WIP commit at
 // ci_passed. Through the shared harness with the real verifier, runUiScenario, the fake claude's evaluator mode, the real tap and the
 // fake browser MCP server. The checkpoint (reusing finished runs after an interruption) is 1b.2: --continue verifies from scratch here.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

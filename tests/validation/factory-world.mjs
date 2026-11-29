@@ -130,10 +130,20 @@ export const writeLocal = (w, doc) => fs.writeFileSync(path.join(w.fhome, 'confi
 export const attentionItems = (w) => { const f = path.join(w.fhome, 'attention', 'o__r.json'); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []; };
 export const lockDoc = (w) => { const f = path.join(w.fhome, 'locks', 'o__r.lock'); return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null; };
 export const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// The files that run a named test file's tests: itself, or its shards when it is sharded (see shard.mjs).
+export function proofTestFiles(ref) {
+  const dir = path.join(REPO, 'tests', 'validation');
+  if (fs.existsSync(path.join(dir, ref))) return [path.join(dir, ref)];
+  const base = ref.replace(/\.test\.mjs$/, '');
+  return fs.readdirSync(dir).filter((f) => f.startsWith(`${base}.s`) && /\.s\d+of\d+\.test\.mjs$/.test(f)).map((f) => path.join(dir, f));
+}
 // A HARD_STOPS test proof: the named test file exists and has a test( / it( whose title starts with "<row id>:".
 export function testProofProblem(row) {
   if (!/^[\w.-]+\.test\.mjs$/.test(row.proof.ref)) return `${row.id}: ${row.proof.ref} is not a test file name`;
-  const file = path.join(REPO, 'tests', 'validation', row.proof.ref);
+  // A sharded test file lives as <name>.cases.mjs (see shard.mjs); the proof names the file it had before.
+  let file = path.join(REPO, 'tests', 'validation', row.proof.ref);
+  const cases = file.replace(/\.test\.mjs$/, '.cases.mjs');
+  if (!fs.existsSync(file) && fs.existsSync(cases)) file = cases;
   if (!fs.existsSync(file)) return `${row.id}: ${row.proof.ref} is missing`;
   const title = new RegExp(`^\\s*(?:test|it)\\(\\s*(['"\`])${row.id}:`, 'm');
   return title.test(fs.readFileSync(file, 'utf8')) ? null : `${row.id}: no test( / it( title in ${row.proof.ref} starts with the row id`;

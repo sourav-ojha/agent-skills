@@ -1,5 +1,5 @@
 // factory verification gate (Phase 1a, P1.3): anti-gaming diff checks G1-G5 against a real git repo with a bare origin.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
