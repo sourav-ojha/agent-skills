@@ -81,6 +81,7 @@ Every key is optional. An unknown key or a wrong type is an error, so a typo can
 | `app.base_url` | Where the running app answers, on localhost or 127.0.0.1 only. Must be http://localhost:<port> or http://127.0.0.1:<port>. Never https and never another host. factory run: needs a port. | a local http URL | `null` |
 | `app.ready` | How to tell the app is up: a local URL or a log pattern, plus a timeout. Exactly one of url or log_pattern (a regex up to 200 characters). timeout_s is 1-600 and defaults to 120. factory run: a url must use the same port as app.base_url. | { url or log_pattern, timeout_s } | `null` |
 | `app.cli` (sensitive) | The command verification runs to exercise a CLI, as an argument list, plus a timeout. The command is a program on PATH or a path starting with ./ inside the repository, up to 10 arguments, never an absolute path or a ".." segment. Scenarios append their own arguments. timeout_s is 1-120 and defaults to 30. factory run: a command-line project sets this instead of app.start, base_url and ready. | an object { command, timeout_s } | `null` |
+| `app.ui` | Opts in to browser verification of a web UI, with the page the app opens on. entry is a page path starting with "/" (default "/"), up to 256 characters, with no "//", "..", query, fragment or placeholder. The browser is only ever sent to the app at app.base_url. factory run: needs app.start, app.base_url and app.ready. | an object { entry } | `null` |
 | `app.logs_dir` | Folder inside the repository where the app writes logs. A relative path with no "..". Verification reads app logs from here. | a relative path inside the repository | `null` |
 | `app.seed` (sensitive) | Command that seeds the app with data, as an argument list. Run after the app is up so scenarios start from known data. | an argument list (array of strings) | `null` |
 | `app.env_example` | Path of the example environment file inside the repository. A relative path with no "..". Used to tell the app which variables it needs. | a relative path inside the repository | `null` |
@@ -99,6 +100,7 @@ Every key is optional. An unknown key or a wrong type is an error, so a typo can
 | Key | Meaning | Allowed | Default |
 |---|---|---|---|
 | `budgets.feature.tokens` (sensitive) | Token cap per feature for factory run. A runaway guard. Tokens counted are input, output and cache creation. Raising it lets a feature spend more. See [run-control.md](run-control.md). | an integer, 10000 to 1000000000 | `3000000` |
+| `budgets.feature.verify_tokens` | Token cap per feature for the browser evaluator. Evaluator sessions are counted here, not against the builder cap. Raising it lets a UI feature spend more on verification. | an integer, 10000 to 1000000000 | `2000000` |
 | `budgets.feature.turns` (sensitive) | Agent turn cap per feature for factory run. A runaway guard. Raising it lets a feature run longer before it is stopped. | an integer, 10 to 5000 | `400` |
 
 **verification**
@@ -111,8 +113,11 @@ Every key is optional. An unknown key or a wrong type is an error, so a typo can
 | `verification.session_timeout_s.author` | Time limit in seconds for one scenario author session. A session that runs longer is stopped. | an integer, 60 to 7200 | `900` |
 | `verification.max_turns.builder` | Turn limit for one builder agent session. Stops a session that loops without finishing. | an integer, 5 to 1000 | `200` |
 | `verification.max_turns.author` | Turn limit for one scenario author session. Stops a session that loops without finishing. | an integer, 5 to 1000 | `40` |
+| `verification.session_timeout_s.evaluator` | Time limit in seconds for one browser evaluator session. A session that runs longer is stopped. | an integer, 60 to 7200 | `900` |
+| `verification.max_turns.evaluator` | Turn limit for one browser evaluator session. Stops a session that loops without finishing. | an integer, 5 to 1000 | `60` |
 | `verification.model.builder` | Model name for the builder session, or empty for the default. Letters, digits and . _ : - only, up to 80 characters. | text, up to 80 characters | `null` |
 | `verification.model.author` | Model name for the scenario author session, or empty for the default. Letters, digits and . _ : - only, up to 80 characters. | text, up to 80 characters | `null` |
+| `verification.model.evaluator` | Model name for the browser evaluator session, or empty for the default. Letters, digits and . _ : - only, up to 80 characters. | text, up to 80 characters | `null` |
 
 **readiness**
 

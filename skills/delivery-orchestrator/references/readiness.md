@@ -26,6 +26,7 @@ Status is `pass`, `fail`, `skip` (the config key is absent) or `unstable`. Every
 | C7 | 4 | Logs on disk | a file under `app.logs_dir` is created or grows while the app runs |
 | C8 | 4 | Seed | `app.seed` exits 0, or no seed is declared and the app reaches ready with `app.env_example` alone |
 | C9 | 4 | CLI runs | `app.cli` is set: `app.setup`, then `app.cli.command` with no arguments in an empty folder (own `HOME` and `TMPDIR`, no stdin) exits with any exit code within `app.cli.timeout_s`, and no process it started is left running. `skip` when `app.cli` is not set |
+| C10 | 4 | UI page loads | **Not built yet (1b.2).** Planned: with `app.ui` set, `GET <base_url><entry>` inside the C6 app start, up to 3 same-origin redirects, a 2xx with `content-type: text/html`; `skip` without `app.ui`. Until it exists a `ui` set is checked only at verification (`needs app.ui`, `needs browser`) |
 | A1 | advisory | Branch protection | protection or a ruleset on the base lists required checks (`pass`, `fail` or `unknown` when the plan or token cannot read it). Never part of the level |
 
 ## Levels

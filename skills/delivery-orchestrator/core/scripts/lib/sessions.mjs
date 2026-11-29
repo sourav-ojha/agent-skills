@@ -1,4 +1,4 @@
-// `claude -p` sessions for the factory roles (builder, scenario author), their settings files, and the builder result.
+// `claude -p` sessions for the factory roles (builder, scenario author, UI evaluator), their settings files, and the builder result.
 // Zero dependencies. Never logs: callers print counts, ids and status only (a session's stream can hold spec or scenario
 // text, so nothing from it is written anywhere by this module; `result` is returned to the caller and nothing else).
 //
@@ -17,7 +17,7 @@ import { registerCleanup } from './proc.mjs';
 import { writeJsonAtomic } from './factoryhome.mjs';
 
 const CORE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const ROLES = ['builder', 'author'];
+const ROLES = ['builder', 'author', 'evaluator'];
 const FEATURE = /^FEATURE-\d{1,9}$/;
 const CTRL = /[\u0000-\u001f\u007f]/;
 
@@ -344,30 +344,83 @@ const DEFAULT_MAX_LINE_CHARS = 8 * 1024 * 1024; // UTF-16 chars per stream line 
 const MAX_RESULT = 1024 * 1024;
 const MAX_SETTINGS = 256 * 1024;
 const MAX_IDS = 10000;
+const MAX_INIT_TOOLS = 500;
+const MAX_INIT_SERVERS = 50;
+const MAX_USES = 10000;
 const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/;
 const absNoCtrl = (v) => typeof v === 'string' && path.isAbsolute(v) && !CTRL.test(v) && path.normalize(v) === v;
 const bad = (msg) => { throw new TypeError(msg); };
 
-const OPTIONS = ['role', 'cwd', 'prompt', 'settingsFile', 'configDir', 'maxTurns', 'timeoutS', 'model', 'claudeBin', 'baseEnv', 'killGraceMs', 'maxLineChars', 'onSpawn', 'tmpDir', 'home', 'shouldAbort', 'abortPollMs', 'now'];
+// ------------------------------------------------------------------------------------------------ evaluator MCP config
+
+// The host's spelling of a browser tool name. core/evaluator.mjs takes it as a parameter (it names no host); this adapter-side file
+// supplies it. Slice 0 smoke (claude 2.1.332): the init event lists exactly `mcp__browser__<tool>` for the 15 filtered tools and
+// mcp_servers [{ name: 'browser', status: 'connected', source: 'dynamic' }]. A tool_use name was NOT observed (the session was refused
+// at auth), so A4's tool_use spelling is still unconfirmed.
+export const MCP_SERVER = 'browser';
+export const MCP_TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
+export const TAP_ENTRY = path.join(CORE, 'scripts', 'mcptap.mjs');
+const MAX_MCP_CONFIG = 64 * 1024;
+
+// The evaluator's MCP config names exactly one stdio server, `browser`: { command: <node>, args: [<tap entry>, <abs tap config>] },
+// with no env, url, type or other key. Returns a list of problems (empty = acceptable).
+export function checkMcpConfig(obj, { tapEntry = TAP_ENTRY, nodeBin = process.execPath } = {}) {
+  const p = [];
+  if (!isObj(obj)) return ['mcp config is not an object'];
+  for (const k of Object.keys(obj)) if (k !== 'mcpServers') p.push(`unknown key ${keyName(k)}`);
+  const servers = obj.mcpServers;
+  if (!isObj(servers)) return [...p, 'mcpServers must be an object'];
+  const names = Object.keys(servers);
+  if (names.length !== 1 || names[0] !== MCP_SERVER) return [...p, `mcpServers must hold exactly one server named ${MCP_SERVER}`];
+  const b = servers[MCP_SERVER];
+  if (!isObj(b)) return [...p, 'the browser server must be an object'];
+  for (const k of Object.keys(b)) if (k !== 'command' && k !== 'args') p.push(`unknown server key ${keyName(k)}`);
+  if (b.command !== nodeBin) p.push('command must be the node binary');
+  const a = b.args;
+  if (!Array.isArray(a) || a.length !== 2 || !a.every((x) => typeof x === 'string')) p.push('args must be [tap entry, tap config]');
+  else {
+    if (a[0] !== tapEntry) p.push('args[0] must be the tap entry');
+    if (!absNoCtrl(a[1])) p.push('args[1] must be an absolute tap config path');
+  }
+  return p;
+}
+function checkMcpFile(file) {
+  if (!absNoCtrl(file)) bad('mcpConfig must be an absolute path');
+  let lst; try { lst = fs.lstatSync(file); } catch { bad('mcpConfig does not exist'); }
+  if (!lst.isFile()) bad('mcpConfig must be a regular file (not a symlink)');
+  if ((lst.mode & 0o777) !== 0o600) bad('mcpConfig must have mode 0600');
+  if (lst.size > MAX_MCP_CONFIG) bad('mcpConfig too large');
+  let obj; try { obj = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { bad('mcpConfig is not JSON'); }
+  const problems = checkMcpConfig(obj);
+  if (problems.length) bad(`mcpConfig failed checks: ${problems.join('; ')}`);
+}
+
+const OPTIONS = ['role', 'cwd', 'prompt', 'settingsFile', 'configDir', 'maxTurns', 'timeoutS', 'model', 'claudeBin', 'baseEnv', 'killGraceMs', 'maxLineChars', 'onSpawn', 'tmpDir', 'home', 'shouldAbort', 'abortPollMs', 'now', 'mcpConfig', 'stdinPrompt', 'onInit'];
 function checkArgs(o) {
   if (!o || typeof o !== 'object') bad('runSession needs an options object');
   for (const k of Object.keys(o)) if (!OPTIONS.includes(k)) bad(`unknown option ${cleanKey(k)}`);
-  if (!ROLES.includes(o.role)) bad('role must be builder or author');
+  if (!ROLES.includes(o.role)) bad('role must be builder, author or evaluator');
   if (!absNoCtrl(o.cwd)) bad('cwd must be an absolute path');
   let st; try { st = fs.statSync(o.cwd); } catch { bad('cwd does not exist'); }
   if (!st.isDirectory()) bad('cwd is not a directory');
   // One argv string: Linux caps a single argument at 128 KiB (MAX_ARG_STRLEN). Long input goes in a file (--fix-brief).
   if (typeof o.prompt !== 'string' || !o.prompt || Buffer.byteLength(o.prompt) > 100000) bad('prompt must be a non-empty string of at most 100000 bytes');
-  if (o.prompt.startsWith('-')) bad('prompt must not start with "-" (it would be parsed as an option)');
+  // On stdin (evaluator) a leading "-" is just text; in argv it would be parsed as an option.
+  if (o.stdinPrompt !== true && o.prompt.startsWith('-')) bad('prompt must not start with "-" (it would be parsed as an option)');
   if (o.prompt.includes('\0')) bad('prompt contains NUL');
   if (!Number.isInteger(o.maxTurns) || o.maxTurns < 1 || o.maxTurns > 1000) bad('maxTurns must be an integer 1-1000');
   if (typeof o.timeoutS !== 'number' || !Number.isFinite(o.timeoutS) || o.timeoutS <= 0 || o.timeoutS > 86400) bad('timeoutS must be a number of seconds');
   if (o.shouldAbort !== undefined && o.shouldAbort !== null && typeof o.shouldAbort !== 'function') bad('shouldAbort must be a function');
   if (o.abortPollMs !== undefined && (!Number.isInteger(o.abortPollMs) || o.abortPollMs < 10 || o.abortPollMs > 3600000)) bad('abortPollMs must be an integer of at least 10 ms');
   if (o.model !== undefined && o.model !== null && (typeof o.model !== 'string' || !MODEL.test(o.model))) bad('bad model name');
+  // stdinPrompt: the evaluator's prompt is the holdout, so it goes on stdin and never in argv (U51). PROVISIONAL (A15): if the
+  // Gate G-B smoke run shows `claude -p` does not read stdin, the evaluator falls back to argv and this check changes.
+  if (o.role === 'evaluator' ? o.stdinPrompt !== true : o.stdinPrompt !== undefined) bad(o.role === 'evaluator' ? 'the evaluator needs stdinPrompt: true' : 'stdinPrompt is for the evaluator role only');
+  if (o.onInit !== undefined && o.onInit !== null && typeof o.onInit !== 'function') bad('onInit must be a function');
+  if (o.role === 'evaluator') checkMcpFile(o.mcpConfig); else if (o.mcpConfig !== undefined) bad('mcpConfig is for the evaluator role only');
   if (o.configDir !== undefined && o.configDir !== null) {
-    if (o.role !== 'author') bad('configDir is for the author role only');
+    if (o.role !== 'author' && o.role !== 'evaluator') bad('configDir is for the author and evaluator roles only');
     if (!absNoCtrl(o.configDir)) bad('configDir must be an absolute path');
   }
   if (o.claudeBin !== undefined && o.claudeBin !== 'claude' && !absNoCtrl(o.claudeBin)) bad('claudeBin must be "claude" or an absolute path');
@@ -386,12 +439,18 @@ function checkArgs(o) {
   if (problems.length) bad(`settingsFile failed checks: ${problems.join('; ')}`);
 }
 
-export function buildArgv({ role, prompt, settingsFile, maxTurns, model }) {
-  const argv = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--max-turns', String(maxTurns),
+// PARTLY CONFIRMED (Slice 0, docs/factory/spikes/browser-sandbox.md): claude 2.1.332 accepts this argv, connects the browser server
+// and emits the init event; it read the stdin prompt far enough to call the API (which refused the revoked login). Still PROVISIONAL
+// until a logged-in run: A5 (permissions.allow without --allowedTools lets the calls run) and A15 (the model saw the stdin prompt).
+// No prompt in argv (stdin, A15); no --allowedTools (A5); --mcp-config last.
+export function buildArgv({ role, prompt, settingsFile, maxTurns, model, mcpConfig }) {
+  const argv = ['-p', ...(role === 'evaluator' ? [] : [prompt]), '--output-format', 'stream-json', '--verbose', '--max-turns', String(maxTurns),
     '--settings', settingsFile, '--setting-sources', 'user', '--strict-mcp-config', '--permission-prompts', 'none'];
   if (model) argv.push('--model', model);
   // The author needs no tool; its transcript would hold the scenarios, so it is not persisted.
   if (role === 'author') argv.push('--tools', '', '--no-session-persistence');
+  // The evaluator's only tools are the MCP ones: built-ins off, nothing persisted (its transcript would hold the scenario).
+  if (role === 'evaluator') argv.push('--tools', '', '--no-session-persistence', '--mcp-config', mcpConfig);
   return argv;
 }
 
@@ -405,28 +464,50 @@ const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 // eat the budget) -> SIGTERM to the process group, SIGKILL after killGraceMs.
 export async function runSession(opts) {
   checkArgs(opts);
-  const { role, cwd, configDir, timeoutS, claudeBin = 'claude', baseEnv = process.env, killGraceMs = 5000, maxLineChars = DEFAULT_MAX_LINE_CHARS, onSpawn, tmpDir, shouldAbort, abortPollMs = 5000, now: nowMs } = opts;
+  const { role, cwd, configDir, timeoutS, claudeBin = 'claude', baseEnv = process.env, killGraceMs = 5000, maxLineChars = DEFAULT_MAX_LINE_CHARS, onSpawn, onInit, tmpDir, shouldAbort, abortPollMs = 5000, now: nowMs } = opts;
   const argv = buildArgv(opts);
   // The clock the limit classifier reads a "resets 3:45pm" text against: the caller's (the factory's injectable clock), else the real one.
   const classifyNow = new Date(Number.isFinite(nowMs) ? nowMs : Date.now());
   // `home` (default: the parent's HOME, as materialiseSettings uses) becomes the child's HOME and the lint's home.
   const home = opts.home ?? defaultHome(baseEnv);
-  const env = scrubEnv({ ...baseEnv, HOME: home }, { configDir: role === 'author' ? configDir : undefined, tmpDir, cwd });
-  const early = (failure) => ({ ok: false, sessionId: null, result: null, usage: { in: 0, out: 0, cache_create: 0, cache_read: 0 }, turns: 0, costUsd: null, failure, timedOut: false, truncated: false, exitCode: null, signal: null });
-  const unsafe = lintUserSettings(env, role === 'author' ? configDir : undefined, { cwd, tmpDir });
+  const env = scrubEnv({ ...baseEnv, HOME: home }, { configDir: role === 'builder' ? undefined : configDir, tmpDir, cwd });
+  const early = (failure) => ({ ok: false, sessionId: null, result: null, usage: { in: 0, out: 0, cache_create: 0, cache_read: 0 }, turns: 0, costUsd: null, failure, timedOut: false, truncated: false, exitCode: null, signal: null, init: null, tools: { uses: [], errors: 0, truncated: false } });
+  const unsafe = lintUserSettings(env, role === 'builder' ? undefined : configDir, { cwd, tmpDir });
   if (unsafe.length) return early({ kind: 'settings_unsafe', resetAt: null, keys: unsafe });
   const resolved = resolveBin(claudeBin, env.PATH, cwd);
   if (resolved.error) return early({ kind: resolved.error, resetAt: null });
 
   return new Promise((resolve) => {
-    const st = { sessionId: null, last: null, rejected: null, ids: new Map(), truncated: false };
-    let partial = ''; let dropping = false; let timedOut = false; let stopped = false; let done = false;
+    const st = { sessionId: null, last: null, rejected: null, ids: new Map(), truncated: false, init: null, uses: [], useIds: new Set(), errors: 0, usesTruncated: false };
+    let partial = ''; let dropping = false; let timedOut = false; let stopped = false; let done = false; let surfaceKilled = false; let pgid;
     let child; let tick; let killTimer; let unregister = () => {};
 
+    // A bad tool surface (onInit said no, or a tool call came before any init event) kills the whole session group at once,
+    // synchronously from the line parser, so no tool call can reach the MCP tap after it. Later stream lines are ignored.
+    const killSurface = () => { surfaceKilled = true; if (pgid) killGroup(pgid, 'SIGKILL'); };
     const handle = (line) => {
-      if (!line.trim()) return;
+      if (surfaceKilled || !line.trim()) return;
       let e; try { e = JSON.parse(line); } catch { return; }
       if (!isObj(e)) return;
+      if (e.type === 'system' && e.subtype === 'init' && st.init === null) {
+        const tools = Array.isArray(e.tools) ? e.tools.slice(0, MAX_INIT_TOOLS).map((x) => (typeof x === 'string' ? x : '<non-string>')) : [];
+        const mcpServers = (Array.isArray(e.mcp_servers) ? e.mcp_servers : []).filter(isObj).slice(0, MAX_INIT_SERVERS)
+          .map((x) => ({ name: typeof x.name === 'string' ? x.name.slice(0, 128) : '<non-string>', status: typeof x.status === 'string' ? x.status.slice(0, 64) : '<non-string>' }));
+        st.init = { tools, mcpServers };
+        if (typeof onInit === 'function') { let ok = false; try { ok = onInit({ tools: [...tools], mcpServers: mcpServers.map((x) => ({ ...x })) }) === true; } catch { ok = false; } if (!ok) return killSurface(); }
+      }
+      if (e.type === 'assistant' && isObj(e.message) && Array.isArray(e.message.content)) {
+        for (const b of e.message.content) {
+          if (!isObj(b) || b.type !== 'tool_use') continue;
+          if (st.init === null) return killSurface();
+          const id = typeof b.id === 'string' ? b.id : null;
+          if (id !== null && st.useIds.has(id)) continue;
+          if (id !== null) st.useIds.add(id);
+          if (st.uses.length < MAX_USES) st.uses.push(typeof b.name === 'string' ? b.name.slice(0, 200) : '<non-string>'); else st.usesTruncated = true;
+        }
+      } else if (e.type === 'user' && isObj(e.message) && Array.isArray(e.message.content)) {
+        for (const b of e.message.content) if (isObj(b) && b.type === 'tool_result' && b.is_error === true) st.errors++;
+      }
       if (st.sessionId === null && typeof e.session_id === 'string' && SESSION_ID.test(e.session_id)) st.sessionId = e.session_id;
       if (e.type === 'result') st.last = e;
       else if (e.type === 'assistant' && isObj(e.message) && typeof e.message.id === 'string') {
@@ -458,9 +539,10 @@ export async function runSession(opts) {
       turns = r && Number.isInteger(r.num_turns) && r.num_turns >= 0 ? r.num_turns : st.ids.size;
       const result = r && typeof r.result === 'string' ? r.result.slice(0, MAX_RESULT) : null;
       const costUsd = r && typeof r.total_cost_usd === 'number' && Number.isFinite(r.total_cost_usd) ? r.total_cost_usd : null;
-      const ok = !timedOut && !stopped && !spawnFailed && Boolean(r) && r.is_error === false && r.subtype === 'success' && exitCode === 0;
+      const ok = !surfaceKilled && !timedOut && !stopped && !spawnFailed && Boolean(r) && r.is_error === false && r.subtype === 'success' && exitCode === 0;
       let failure = null;
-      if (timedOut) failure = { kind: 'timeout', resetAt: null };
+      if (surfaceKilled) failure = { kind: 'tool_surface', resetAt: null };
+      else if (timedOut) failure = { kind: 'timeout', resetAt: null };
       else if (stopped) failure = { kind: 'stopped', resetAt: null };
       else if (spawnFailed) failure = { kind: 'spawn_failed', resetAt: null };
       else if (!ok) {
@@ -479,13 +561,15 @@ export async function runSession(opts) {
         } else if (!r) failure = { kind: 'no_result', resetAt: null };
         else failure = { kind: 'other', resetAt: null };
       }
-      resolve({ ok, sessionId: st.sessionId, result, usage, turns, costUsd, failure, timedOut, truncated: st.truncated, exitCode, signal });
+      resolve({ ok, sessionId: st.sessionId, result, usage, turns, costUsd, failure, timedOut, truncated: st.truncated, exitCode, signal, init: st.init, tools: { uses: st.uses, errors: st.errors, truncated: st.usesTruncated } });
     };
 
     try {
-      child = spawn(resolved.bin, argv, { cwd, env, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(resolved.bin, argv, { cwd, env, shell: false, detached: true, stdio: [role === 'evaluator' ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch { return finish({ spawnFailed: true }); }
-    const pgid = child.pid;
+    pgid = child.pid;
+    // The evaluator's prompt goes in on stdin and stdin is closed. A child that does not read it (or exits first) must not crash us.
+    if (role === 'evaluator') { child.stdin.on('error', () => {}); child.stdin.end(opts.prompt); }
     if (pgid) {
       unregister = registerCleanup(() => { killGroup(pgid, 'SIGKILL'); });
       try { onSpawn?.({ pgid }); } catch { /* caller bug must not leak the process */ }

@@ -49,7 +49,7 @@ test('autonomy: L2 names Phase 6, L3 names Phase 8, anything else is a generic e
   assert.match(c.parseConfig({ autonomy: 'L1' }).errors.join('\n'), /autonomy: expected an object/);
 });
 test('budgets.feature: defaults and bounds', () => {
-  assert.deepEqual(c.parseConfig({}).config.budgets, { feature: { tokens: 3000000, turns: 400 } });
+  assert.deepEqual(c.parseConfig({}).config.budgets, { feature: { tokens: 3000000, turns: 400, verify_tokens: 2000000 } });
   const ok = (b) => c.parseConfig({ budgets: { feature: b } });
   for (const [k, good, bad] of [['tokens', [10000, 1000000000], [9999, 1000000001]], ['turns', [10, 5000], [9, 5001]]]) {
     for (const v of good) { const r = ok({ [k]: v }); assert.deepEqual(r.errors, [], `${k}=${v}`); assert.equal(r.config.budgets.feature[k], v); }

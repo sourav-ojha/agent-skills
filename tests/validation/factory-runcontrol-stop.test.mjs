@@ -418,9 +418,11 @@ test('status --json fields and counts match a seeded queue, usage and attention'
   assert.equal(s.next_resume, reset);
   assert.deepEqual(s.pause, { kind: 'usage_limit', limit: 'session', reset_at: reset, estimated: false });
   assert.deepEqual(s.features, [
-    { id: 'FEATURE-001', state: 'awaiting_human', hold_kind: 'budget', usage: { tokens: 200, turns: 4 }, caps: { tokens: 20000, turns: 800 } },
-    { id: 'FEATURE-002', state: 'building', hold_kind: null, usage: { tokens: 10, turns: 2 }, caps: { tokens: 10000, turns: 400 } },
-    { id: 'FEATURE-003', state: 'merged', hold_kind: null, usage: { tokens: 0, turns: 0 }, caps: { tokens: 10000, turns: 400 } },
+    // Phase 1b: usage is what the builder caps count, plus the evaluator's verify_tokens; caps carry the verification cap (none in
+    // this seeded policy: null)
+    { id: 'FEATURE-001', state: 'awaiting_human', hold_kind: 'budget', usage: { tokens: 200, turns: 4, verify_tokens: 0 }, caps: { tokens: 20000, turns: 800, verify_tokens: null } },
+    { id: 'FEATURE-002', state: 'building', hold_kind: null, usage: { tokens: 10, turns: 2, verify_tokens: 0 }, caps: { tokens: 10000, turns: 400, verify_tokens: null } },
+    { id: 'FEATURE-003', state: 'merged', hold_kind: null, usage: { tokens: 0, turns: 0, verify_tokens: 0 }, caps: { tokens: 10000, turns: 400, verify_tokens: null } },
   ]);
   assert.deepEqual(s.counts, { awaiting_human: 1, building: 1, merged: 1 });
   assert.deepEqual(s.day, { tokens: 1300, turns: 10, cap: 50000 });

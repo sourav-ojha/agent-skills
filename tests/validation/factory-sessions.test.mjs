@@ -55,6 +55,10 @@ for (const d of CRED_DIRS) READ_PAIRS.push([`~/${d}/**`, `~/${d}`], [`/{{HOME}}/
 for (const f of CRED_FILES) READ_PAIRS.push([`~/${f}`, `~/${f}`], [`/{{HOME}}/${f}`, `{{HOME}}/${f}`]);
 for (const d of CLAUDE_DIRS) READ_PAIRS.push([`~/.claude*/${d}/**`, `~/.claude*/${d}`], [`/{{CLAUDE_DIR}}/${d}/**`, `{{CLAUDE_DIR}}/${d}`]);
 for (const f of CLAUDE_FILES) READ_PAIRS.push([`~/.claude*/${f}`, `~/.claude*/${f}`], [`/{{CLAUDE_DIR}}/${f}`, `{{CLAUDE_DIR}}/${f}`]);
+// U44 (PROVISIONAL until the Gate G-B side-file inventory): where the evaluator's Claude Code session may leave prompt or page text.
+const SIDE_DIRS = ['Library/Caches/claude-cli-nodejs', '.cache/claude-cli-nodejs'];
+for (const d of SIDE_DIRS) READ_PAIRS.push([`~/${d}/**`, `~/${d}`], [`/{{HOME}}/${d}/**`, `{{HOME}}/${d}`]);
+READ_PAIRS.push(['~/.claude*/logs/**', '~/.claude*/logs'], ['/{{CLAUDE_DIR}}/logs/**', '{{CLAUDE_DIR}}/logs']);
 const REQUIRED_BUILDER_DENY = [
   ...READ_PAIRS.map(([r]) => `Read(${r})`),
   'Edit(/{{FACTORY_HOME}}/**)', 'Write(/{{FACTORY_HOME}}/**)',
@@ -163,12 +167,12 @@ test('checkSettings: an allow rule that widens a deny, bypass mode, escape hatch
 });
 
 test('settingsTemplate: absolute path under the skill dir', () => {
-  for (const role of ['builder', 'author']) {
+  for (const role of ['builder', 'author', 'evaluator']) {
     const p = S.settingsTemplate(role);
     assert.ok(path.isAbsolute(p));
     assert.ok(p.startsWith(path.join(SKILL_DIR, 'core', 'settings') + path.sep));
   }
-  assert.throws(() => S.settingsTemplate('evaluator'), /role/);
+  assert.throws(() => S.settingsTemplate('referee'), /role/);
 });
 
 test('materialiseSettings: substitutes FACTORY_HOME, HOME and REPO as absolute paths, writes a private file under FACTORY_HOME', (t) => {

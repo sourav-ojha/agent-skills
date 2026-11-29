@@ -13,13 +13,24 @@
 //   frozen: true                       sleep never advances the fake clock (a clock that never reaches the wait's end).
 //   classifierReal: true               treat the usage-limit classifier as validated (lets config.json turn wait_for_reset on).
 //   timeoutS: <s>                      overrides every builder session's timeout (timeout tests; the policy minimum is 60 s).
+//   browserCheck: { ok, version, problems }  stub the `factory browser --check` self-test (no browser is ever started here).
+//   browserVersion: "<v>"              the browser tools version the driver checks the saved probe against (deps.browserVersion; the
+//                                       real one is "unpinned" until the tools are committed, so no probe is current without it).
+//   ui: { html, port }                 ui verification runs the REAL verifyFeature and runUiScenario with the fake claude's evaluator
+//                                       mode, the real tap and the fake browser MCP server (unsandboxed, scrubbed env), against an
+//                                       in-process http server on <port> serving <html> in place of the app start (no app sandbox
+//                                       start, seed or stop); every other scenario kind still uses the verify stub.
+//                                       ui.stateful: the app is fake-ui-app.mjs instead (rows kept in FACTORY_HOME/ui-app-rows.json, so
+//                                       they survive the app stop and start); ui.server: extra fake browser server flags (--submit, --linger).
 // Always: notifications are recorded to FACTORY_HOME/notify.log ("<event> <count>") instead of osascript; keep-awake is recorded to
 // FACTORY_HOME/awake.log (its argv) instead of spawning caffeinate, with the platform reported as darwin.
 // The local bare origin is reached through a per-process url.<path>.insteadOf (GIT_CONFIG_* in this process's env), passed to the
 // driver's network git as extraEnv, with the local file transport allowed (allowFile). Both are test-only seams.
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { startStatefulApp } from './fake-ui-app.mjs';
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'skills', 'delivery-orchestrator', 'core', 'scripts');
 const imp = (p) => import(pathToFileURL(path.join(SCRIPTS, p)).href);
@@ -47,6 +58,35 @@ async function verifyStub({ repoKey, id, sha, scenarios, criteriaHash, git }) {
   return { verdict: status, doc, brief: status === 'pass' ? [] : VF.symptomBrief(results.map((r) => ({ ...r, failed: families?.[r.id] })), scenarios, scenarios.canary), reused: false, ...(families ? { families } : {}) };
 }
 
+// The real verifier for a set with ui scenarios (cfg.ui); the stub for the rest.
+async function uiOrStub(args, seams) {
+  if (!args.scenarios.scenarios.some((s) => s.kind === 'ui')) return verifyStub(args);
+  return VF.verifyFeature(args, seams);
+}
+const FAKE_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'fake-browser-mcp', 'server.mjs');
+function uiSeams() {
+  let srv = null;
+  return {
+    serverArgv: ({ brun }) => ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', `HOME=${brun}/home`, `TMPDIR=${brun}`, process.execPath, FAKE_SERVER, '--output-dir', `${brun}/evidence`, ...(cfg.ui.server || [])],
+    profileText: () => '(version 1)\n',
+    teardownGraceMs: 2000,
+    startSandboxed: () => {
+      const app = { up: true };
+      if (cfg.ui.stateful) {
+        const a = startStatefulApp({ port: cfg.ui.port, file: path.join(process.env.FACTORY_HOME, 'ui-app-rows.json') });
+        srv = a.server; app.listening = a.listening;
+        return app;
+      }
+      srv = http.createServer((req, res) => { res.setHeader('content-type', 'text/html'); res.end(cfg.ui.html || '<html><title>t</title><h1>Hello World</h1><button>Add</button></html>'); });
+      app.listening = new Promise((res) => srv.listen(cfg.ui.port, '127.0.0.1', res));
+      return app;
+    },
+    waitReady: async (_, app) => { await app.listening; return true; },
+    stopApp: async (app) => { await new Promise((res) => { srv.closeAllConnections?.(); srv.close(res); }); app.up = false; },
+    alive: (app) => Boolean(app?.up),
+  };
+}
+
 let fakeNow = Number.isFinite(cfg.now) ? cfg.now : null;
 let sleeps = 0;
 const fhLog = (name, line) => fs.appendFileSync(path.join(process.env.FACTORY_HOME, name), `${line}\n`);
@@ -65,7 +105,10 @@ const deps = {
   keepAwake: (argv) => { fhLog('awake.log', argv.join(' ')); return { kill: () => fhLog('awake.log', 'killed') }; },
   platform: 'darwin',
   netGitOpts: { extraEnv, allowFile: true },
-  verifyFeature: verifyStub,
+  verifyFeature: cfg.ui ? uiOrStub : verifyStub,
+  ...(cfg.ui ? { verifySeams: uiSeams() } : {}),
+  ...(cfg.browserVersion ? { browserVersion: cfg.browserVersion } : {}),
+  ...(cfg.browserCheck ? { browserCheck: async () => ({ ok: cfg.browserCheck.ok, problems: cfg.browserCheck.problems || [], manifestSha: 'a'.repeat(64), version: cfg.browserCheck.version }) } : {}),
   ciArgs: cfg.ciArgs || ['--interval', '0', '--grace', '0', '--timeout', '1'],
   afterAction: (act) => { if (cfg.killAfter && act === cfg.killAfter) process.kill(process.pid, 'SIGKILL'); },
 };

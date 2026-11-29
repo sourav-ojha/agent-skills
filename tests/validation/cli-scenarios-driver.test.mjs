@@ -8,13 +8,15 @@ import { world, readiness, fspec, BASE_CONFIG, AUTHOR_OK, good, builderRuns, pro
 
 const CLI_CONFIG = { ...BASE_CONFIG, app: { cli: { command: ['node', './cli.mjs'], timeout_s: 10 } } };
 const cliSpec = (id, title) => fspec(id, title).replace(/## HTTP contract[\s\S]*$/, '## CLI contract\n\n- `seo about`\n- `seo about --json`\n');
+// A spec whose only contract is a UI contract: ui scenarios lint clean only against one (U4).
+const uiSpec = (id, title) => fspec(id, title).replace(/## HTTP contract[\s\S]*$/, '## UI contract\n\n- `/`\n');
 const bothSpec = (id, title) => `${cliSpec(id, title)}\n## HTTP contract\n\n- \`GET /api/items\`\n- \`POST /api/items\`\n`;
 const cliReply = JSON.stringify({ scenarios: [
   { id: 'S-1', covers: ['AC-1'], kind: 'cli', setup: { files: [{ path: 'in.txt', text: 'cli-hidden-xyz fx-000000' }] }, run: { args: ['about', '--json'] }, assert: [{ exit: 0 }, { stdout: { contains: 'cli-expected-value' } }] },
   { id: 'S-2', covers: ['EC-1'], kind: 'cli', run: { args: ['about'] }, assert: [{ exit: 0 }] },
 ] });
 const uiReply = JSON.stringify({ scenarios: [
-  { id: 'S-1', covers: ['AC-1'], kind: 'ui', setup: ['fx-000000'], steps: ['open'], expect: ['see'] },
+  { id: 'S-1', covers: ['AC-1'], kind: 'ui', setup: ['fx-000000'], steps: ['open'], expect: ['see fx-000000'] },
   { id: 'S-2', covers: ['EC-1'], kind: 'ui', steps: ['open'], expect: ['see'] },
 ] });
 
@@ -50,26 +52,28 @@ test('factory scenarios: cli scenarios without app.cli are stored as unverifiabl
   assert.equal(w.sessions().filter((s) => !s.argv.includes('--tools')).length, 0, 'no builder session started');
 });
 
-test('factory scenarios: ui scenarios are stored unverifiable (ui scenarios); factory run refuses them and --only runs the other feature', (t) => {
+test('factory scenarios: ui scenarios without app.start are stored unverifiable (needs app.start); factory run refuses them', (t) => {
   const w = world(t, { config: CLI_CONFIG, fake: { author: { 'FEATURE-001': CANARY_FIX(uiReply), 'FEATURE-002': AUTHOR_OK } } });
+  put(w, { 'FEATURE-001': uiSpec('FEATURE-001', 'One') });
   readiness(w);
   const s = w.factory(['scenarios']);
   assert.equal(s.code, 0, s.out + s.err);
-  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(ui scenarios\)/);
+  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(needs app\.start\)/); // ui set, config has only app.cli
   assert.match(s.out, /FEATURE-002 scenarios: stored \(2\), approved: auto, unverifiable \(needs app\.start\)/); // api set, config has only app.cli
   const run = w.factory(['run']);
   assert.equal(run.code, 1, run.out + run.err);
-  assert.match(run.out + run.err, /refused: FEATURE-001 has scenarios the verifier cannot run \(ui scenarios\)/);
-  assert.match(run.out + run.err, /fix: UI scenarios need Phase 1b; re-author the feature's scenarios as api or cli/);
+  assert.match(run.out + run.err, /refused: FEATURE-001 has scenarios the verifier cannot run \(needs app\.start\)/);
+  assert.match(run.out + run.err, /fix: set app\.start, app\.base_url and app\.ready on the base branch/);
   assert.equal(w.sessions().filter((x) => !x.argv.includes('--tools')).length, 0);
 });
 
 test('factory run --only starts a feature with verifiable scenarios while another is unverifiable', (t) => {
   const cfg = { ...BASE_CONFIG, app: { start: ['node', 'x.mjs'], base_url: 'http://127.0.0.1:3000', ready: { url: 'http://127.0.0.1:3000/' } } };
   const w = world(t, { config: cfg, fake: { author: { 'FEATURE-001': CANARY_FIX(uiReply), 'FEATURE-002': AUTHOR_OK }, plan: { 'FEATURE-002': [good('FEATURE-002')] } } });
+  put(w, { 'FEATURE-001': uiSpec('FEATURE-001', 'One') });
   readiness(w);
   const s = w.factory(['scenarios']);
-  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(ui scenarios\)/);
+  assert.match(s.out, /FEATURE-001 scenarios: stored \(2\), approved: auto, unverifiable \(needs app\.ui\)/);
   assert.ok(!/FEATURE-002 scenarios: .*unverifiable/.test(s.out), s.out);
   const run = w.factory(['run', '--only', 'FEATURE-002']);
   assert.ok(!/cannot run/.test(run.out + run.err), run.out + run.err);
@@ -98,8 +102,9 @@ test('the author prompt has the cli shape, the kind choice, and the spec CLI con
   assert.match(p, /"kind": "cli"/);
   assert.match(p, /"run": \{"args"/);
   assert.match(p, /Use `cli` when the spec has a CLI contract and no HTTP contract/);
-  assert.match(p, /Use `api` when the spec has an HTTP contract \(also when it has both contracts\)/);
-  assert.match(p, /Use `ui` only when the spec has neither contract/);
+  assert.match(p, /Use `api` when the spec has an HTTP contract \(also when it has both an HTTP and a CLI contract\)/);
+  assert.match(p, /Use `ui` when the spec has a UI contract, or when it has no contract at all/);
+  assert.match(p, /### UI contract\n\(none\)/);
   assert.match(p, /### CLI contract \(arguments after the program name\)\n- `about`\n- `about --json`/);
   assert.match(p, /### HTTP contract\n\(none\)/);
 });

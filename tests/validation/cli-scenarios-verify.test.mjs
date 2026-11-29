@@ -348,8 +348,9 @@ test('refusals before anything runs: mixed kinds, ui, a cli set without app.cli,
   const noCli = { ...w.config, app: { ...w.config.app, cli: null } };
   for (const [over, re] of [
     [{ scenarios: cscenarios({ scenarios: [...cscenarios().scenarios, apiScenario] }) }, /mixes/],
-    [{ scenarios: cscenarios({ scenarios: [...cscenarios().scenarios, uiScenario] }) }, /UI scenarios need the Phase 1b evaluator/],
-    [{ scenarios: cscenarios({ scenarios: [apiScenario, uiScenario] }) }, /UI scenarios/],
+    // Phase 1b: cli with ui is mixed; an api+ui set needs app.start like an api set (and app.ui, see ui-scenarios-verify)
+    [{ scenarios: cscenarios({ scenarios: [...cscenarios().scenarios, uiScenario] }) }, /mixes/],
+    [{ scenarios: cscenarios({ scenarios: [apiScenario, uiScenario] }) }, /app\.start is required/],
     [{ config: noCli }, /app\.cli is required/],
     [{ config: { ...w.config, app: { ...w.config.app, cli: { command: ['node', './bin/cli.mjs'], timeout_s: 0 } } } }, /app\.cli\.timeout_s/],
     [{ scenarios: cscenarios({ scenarios: [apiScenario] }) }, /app\.start is required/],
@@ -361,11 +362,12 @@ test('refusals before anything runs: mixed kinds, ui, a cli set without app.cli,
   assert.deepEqual(w.log, []);
 });
 
-test('scenarioPlan: kind and list; throws for ui, mixed, unknown, empty, over the limit', () => {
+test('scenarioPlan: kind and list; throws for cli+ui, mixed, unknown, empty, over the limit', () => {
   assert.deepEqual(VF.scenarioPlan(cscenarios(), VCH), { kind: 'cli', list: cscenarios().scenarios });
   assert.deepEqual(VF.scenarioPlan(cscenarios({ scenarios: [apiScenario] }), VCH), { kind: 'api', list: [apiScenario] });
   assert.throws(() => VF.scenarioPlan(cscenarios({ scenarios: [apiScenario, ...cscenarios().scenarios] }), VCH), /mixes/);
-  assert.throws(() => VF.scenarioPlan(cscenarios({ scenarios: [uiScenario] }), VCH), /Phase 1b/);
+  assert.deepEqual(VF.scenarioPlan(cscenarios({ scenarios: [uiScenario] }), VCH), { kind: 'ui', list: [uiScenario] });
+  assert.throws(() => VF.scenarioPlan(cscenarios({ scenarios: [uiScenario, ...cscenarios().scenarios] }), VCH), /mixes/);
   assert.throws(() => VF.scenarioPlan(cscenarios({ scenarios: [] }), VCH), /no runnable/);
   assert.throws(() => VF.scenarioPlan(null, VCH), /no scenarios array/);
   const many = cscenarios({ scenarios: Array.from({ length: 1001 }, (_, i) => ({ ...cscenarios().scenarios[0], id: `S-${i + 1}` })) });
@@ -377,8 +379,8 @@ test('verifiable: each why value, and ok, without throwing', () => {
   const api = CFG.parseConfig({ app: { start: ['node', 's.mjs'], base_url: 'http://127.0.0.1:4100', ready: { url: 'http://127.0.0.1:4100/h' } } }).config;
   assert.deepEqual(VF.verifiable(cscenarios(), base), { ok: true });
   assert.deepEqual(VF.verifiable(cscenarios({ scenarios: [apiScenario] }), api), { ok: true });
-  assert.deepEqual(VF.verifiable(cscenarios({ scenarios: [uiScenario] }), base), { ok: false, why: 'ui scenarios' });
-  assert.deepEqual(VF.verifiable(cscenarios({ scenarios: [...cscenarios().scenarios, uiScenario] }), base), { ok: false, why: 'ui scenarios' });
+  assert.deepEqual(VF.verifiable(cscenarios({ scenarios: [uiScenario] }), base), { ok: false, why: 'needs app.start' });
+  assert.deepEqual(VF.verifiable(cscenarios({ scenarios: [...cscenarios().scenarios, uiScenario] }), base), { ok: false, why: 'mixed kinds' });
   assert.deepEqual(VF.verifiable(cscenarios({ scenarios: [...cscenarios().scenarios, apiScenario] }), { app: { ...api.app, cli: base.app.cli } }), { ok: false, why: 'mixed kinds' });
   assert.deepEqual(VF.verifiable(cscenarios(), api), { ok: false, why: 'needs app.cli' });
   assert.deepEqual(VF.verifiable(cscenarios(), { app: { cli: { command: ['/usr/bin/node', 'x'], timeout_s: 5 } } }), { ok: false, why: 'needs app.cli' });

@@ -17,7 +17,7 @@ test('config: app/tests/readiness parse with defaults', () => {
 });
 test('config: defaults for app/tests/readiness', () => {
   const d = c.defaults();
-  assert.deepEqual(d.app, { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null, cli: null });
+  assert.deepEqual(d.app, { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null, cli: null, ui: null });
   assert.deepEqual(d.tests, { setup: null, all: null, timeout_s: 900 });
   assert.equal(d.readiness, null);
 });

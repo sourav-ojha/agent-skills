@@ -15,10 +15,24 @@ export const localDay = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pa
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : 0);
 export const tokensOf = (e) => num(e?.in) + num(e?.out) + num(e?.cache_create);
 
-export function featureUsage(f) {
+// featureUsage(f, { turnsExclude, tokensExclude, tokenRoles }): `turnsExclude` drops those roles' turns (the turn cap is a builder
+// runaway guard, U48: evaluator turns are bounded by max_turns x sessions instead); `tokensExclude` drops those roles' tokens and
+// `tokenRoles`, when given, counts only those roles' tokens (evaluator tokens go to the verification cap, not the builder's). The
+// builder cap uses the exclude form, so a session of no known role still counts (fail closed). No options: every session.
+export function featureUsage(f, { turnsExclude = [], tokensExclude = [], tokenRoles = null } = {}) {
   let tokens = 0; let turns = 0;
-  for (const s of Array.isArray(f?.sessions) ? f.sessions : []) { tokens += tokensOf(s); turns += num(s?.turns); }
+  for (const s of Array.isArray(f?.sessions) ? f.sessions : []) {
+    if ((!tokenRoles || tokenRoles.includes(s?.role)) && !tokensExclude.includes(s?.role)) tokens += tokensOf(s);
+    if (!turnsExclude.includes(s?.role)) turns += num(s?.turns);
+  }
   return { tokens, turns };
+}
+// The verification usage of a feature against budgets.feature.verify_tokens (U48): evaluator tokens. Author tokens join it in 1b.2
+// with the per-feature author-usage records (there is no queue feature at authoring time, so f.sessions never holds them).
+export function verifyUsage(f) {
+  let tokens = 0;
+  for (const s of Array.isArray(f?.sessions) ? f.sessions : []) if (s?.role === 'evaluator') tokens += tokensOf(s);
+  return tokens;
 }
 
 // Same convention as privateDir in factory.mjs: 0700, a real directory, owned by this user.

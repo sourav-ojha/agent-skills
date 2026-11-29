@@ -18,7 +18,8 @@ export const RESULTS = Object.freeze({
   ci: Object.freeze(['passed', 'unverified-allowed', 'failed', 'timeout', 'unconfirmed', 'error', 'stopped']),
   fix: Object.freeze(['ok', 'error']),
   push: Object.freeze(['ok', 'error']),
-  verify: Object.freeze(['pass', 'fail', 'threw']),
+  // evaluator_fault: a ui run faulted twice in a row (U21, U34): no verdict, no fix round; the feature is held (the second time, blocked: U52).
+  verify: Object.freeze(['pass', 'fail', 'threw', 'evaluator_fault']),
   verified: Object.freeze(['ok', 'error']),
   merge: Object.freeze(['merged', 'stale', 'updated', 'held', 'blocked', 'error']),
   block: Object.freeze(['ok', 'error']),
@@ -226,6 +227,14 @@ function decide(f, lastResult, run) {
       if (is(last, 'verify', 'pass')) return { do: 'verified' };
       if (is(last, 'verify', 'fail')) return fixOrBlock(f, run, 'verification');
       if (is(last, 'verify', 'threw')) return hold('verification', 'verification could not run to a verdict (busy port, app did not exit, escaped process or unsupported scenario): no fix round used');
+      if (is(last, 'verify', 'evaluator_fault')) {
+        // U52: f.evaluator_holds counts the evaluator holds of this feature across shas; the second one blocks instead, so a builder
+        // cannot cycle a feature through holds.
+        const n = f.evaluator_holds ?? 0;
+        if (!isCount(n)) return hold('limits', 'evaluator hold counter unknown');
+        if (n >= 1) return block('the UI evaluator could not verify this feature twice');
+        return hold('evaluator', 'the UI evaluator faulted twice in a row (environment or reply format): a person looks at it; no fix round used');
+      }
       return hold('inconsistent', `a ${last.step} ${last.kind} result for a feature in ci_passed`);
 
     case 'verify_failed':

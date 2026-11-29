@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { tokensOf } from './usage.mjs';
 
 // The hash skill-insights computes from a transcript folder name (the project path with non-alphanumerics as "-").
 export const projectHash = (absPath) => crypto.createHash('sha1').update(String(absPath).replace(/[^A-Za-z0-9]/g, '-')).digest('hex').slice(0, 6);
@@ -91,6 +92,8 @@ const GID = /^G[1-5]$/;
 const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
 const ROLES = ['builder', 'author', 'evaluator'];
 const idList = (v, re, max) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && re.test(x)))].sort().slice(0, max) : []);
+// U32: a ui verification can add 40 sessions, so a record keeps up to 1000.
+const MAX_SESSIONS = 1000;
 const session = (s) => (s && typeof s === 'object' && ROLES.includes(s.role) ? {
   role: s.role, id: typeof s.id === 'string' && SESSION_ID.test(s.id) ? s.id : null,
   in: count(s.in), out: count(s.out), cache_create: count(s.cache_create), cache_read: count(s.cache_read), turns: count(s.turns),
@@ -102,7 +105,21 @@ export function verificationFields(f) {
     verdict_sha: typeof f.verdict_sha === 'string' && SHA.test(f.verdict_sha) ? f.verdict_sha : null,
     gap_criteria: idList(f.gap_criteria, CRIT, 200), antigaming: idList(f.antigaming, GID, 5),
     override_note: typeof f.override_note === 'string' && f.override_note.length > 0,
-    sessions: (Array.isArray(f.sessions) ? f.sessions.slice(0, 200) : []).map(session).filter(Boolean),
+    sessions: (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).map(session).filter(Boolean),
+    ...uiFields(f),
+  };
+}
+
+// Phase 1b (U32, U49): counts only. verify_tokens is tokensOf over the evaluator sessions (author tokens join it in 1b.2, with the
+// per-feature author-usage records); author_tokens is null until those records exist (no queue feature holds author sessions).
+function uiFields(f) {
+  const ss = (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).map(session).filter(Boolean);
+  const sum = (role) => ss.filter((x) => x.role === role).reduce((n, x) => n + tokensOf(x), 0);
+  const authors = ss.some((x) => x.role === 'author');
+  return {
+    verify_tokens: sum('evaluator') + (authors ? sum('author') : 0), author_tokens: authors ? sum('author') : null,
+    flaky_count: count(f.flaky_count), evaluator_faults: count(f.evaluator_faults), evaluator_holds: count(f.evaluator_holds),
+    steered_runs: count(f.steered_runs), evidence_rejected: count(f.evidence_rejected),
   };
 }
 
@@ -117,7 +134,7 @@ export function usageFields(f) {
     tokens[x.role] = (tokens[x.role] || 0) + x.in + x.out + x.cache_create + x.cache_read;
     turns[x.role] = (turns[x.role] || 0) + x.turns;
   }
-  const raw = (Array.isArray(f.sessions) ? f.sessions.slice(0, 200) : []).filter((s) => s && typeof s === 'object' && ROLES.includes(s.role));
+  const raw = (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).filter((s) => s && typeof s === 'object' && ROLES.includes(s.role));
   for (const s of raw) { const c = num(s.cost_usd); if (c !== null) { cost[s.role] = Math.round(((cost[s.role] || 0) + c) * 1e6) / 1e6; anyCost = true; } }
   const ints = (Array.isArray(f.interruptions) ? f.interruptions.slice(0, 100) : []).filter((x) => x && typeof x === 'object' && typeof x.kind === 'string' && INT_KIND.test(x.kind)).map((x) => ({
     kind: x.kind, step: typeof x.step === 'string' && STEP.test(x.step) ? x.step : null, minutes_waited: count(x.minutes_waited),

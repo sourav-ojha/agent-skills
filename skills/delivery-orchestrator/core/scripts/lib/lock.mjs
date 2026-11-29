@@ -14,11 +14,15 @@ import { factoryHome } from './factoryhome.mjs';
 import { checkRepoKey } from './scenarios.mjs';
 import { registerCleanup } from './proc.mjs';
 
-const MAX_BYTES = 64 * 1024;
+const MAX_BYTES = 256 * 1024; // 1000 groups and 2 x 300 markers fit
 const MAX_GROUPS = 1000;
 const MAX_PID = 2 ** 31 - 1;
 const TOKEN = /^[0-9a-f]{32}$/;
 const DOC_KEYS = ['v', 'pid', 'start', 'token', 'groups', 'orphans'];
+// Optional (Phase 1b, U55): `markers`, the browser run temps this holder created (absolute paths); `orphan_markers`, those of a dead
+// holder taken over, which the next start sweeps (kills what still carries one in TMPDIR/HOME, then removes the dir).
+const OPT_KEYS = ['markers', 'orphan_markers'];
+const MAX_MARKERS = 300;
 const GROUP_KEYS = ['pgid', 'start'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const LSTART = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (0?[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):([0-5]\d):([0-5]\d) (\d{4})$/;
@@ -145,9 +149,15 @@ const plain = (o, keys) => o !== null && typeof o === 'object' && !Array.isArray
   && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
 const validGroup = (g) => plain(g, GROUP_KEYS) && isPid(g.pgid) && (g.start === null || validStart(g.start));
 const validGroups = (a) => Array.isArray(a) && a.length <= MAX_GROUPS && a.every(validGroup);
+const validMarker = (m) => typeof m === 'string' && m.length <= 256 && path.isAbsolute(m) && !/[\u0000-\u001f]/.test(m);
+const validMarkers = (a) => a === undefined || (Array.isArray(a) && a.length <= MAX_MARKERS && a.every(validMarker));
+// The required keys, plus only the optional marker keys.
+const lockShape = (o) => o !== null && typeof o === 'object' && !Array.isArray(o) && Object.getPrototypeOf(o) === Object.prototype
+  && DOC_KEYS.every((k) => Object.hasOwn(o, k)) && Object.keys(o).every((k) => DOC_KEYS.includes(k) || OPT_KEYS.includes(k));
 export function validLock(doc) {
-  return plain(doc, DOC_KEYS) && doc.v === 1 && isPid(doc.pid) && validStart(doc.start)
-    && typeof doc.token === 'string' && TOKEN.test(doc.token) && validGroups(doc.groups) && validGroups(doc.orphans);
+  return lockShape(doc) && doc.v === 1 && isPid(doc.pid) && validStart(doc.start)
+    && typeof doc.token === 'string' && TOKEN.test(doc.token) && validGroups(doc.groups) && validGroups(doc.orphans)
+    && validMarkers(doc.markers) && validMarkers(doc.orphan_markers);
 }
 
 const lockDir = (home) => path.join(home, 'locks');
@@ -216,6 +226,7 @@ const held = (file, doc) => new LockError('LOCK_HELD', `another factory run hold
 const unreadable = (file) => new LockError('LOCK_UNREADABLE', `the lock ${file} cannot be read or is not a valid lock; it is treated as held. Make sure no factory run is active, then remove it by hand`);
 
 const dedupe = (groups) => { const m = new Map(); for (const g of groups) m.set(g.pgid, g); return [...m.values()].slice(-MAX_GROUPS); };
+const dedupeMarkers = (list) => [...new Set(list)].slice(-MAX_MARKERS);
 
 // acquire(repoKey, { home?, sys? }) -> handle. Throws LockError: LOCK_HELD | LOCK_UNREADABLE | LOCK_UNSAFE | LOCK_PS.
 // Creating: the content is written to a private file first and hard-linked to the lock path (link fails if the path exists), so
@@ -264,6 +275,9 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
   const mine = (d) => d.token === token && d.pid === pid && d.start === start;
   const ownsFile = (p) => { try { const r = readLock(p); return r.state === 'ok' && mine(r.doc); } catch { return false; } };
   let released = false;
+  // Open holds (hold()): a browser teardown not yet confirmed. A release while one is open keeps the lock file, so its recorded
+  // groups and markers survive an exit or signal for the next start to sweep (it takes the stale lock over: U41, U55).
+  const holds = new Set();
   // Removes only what this acquire created: its temp files, the takeover marker when it is ours, the lock when it is ours.
   const release = () => {
     if (released) return false;
@@ -271,12 +285,13 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
     unregister();
     rmQuiet(newPath); rmQuiet(tmpPath);
     if (ownsFile(marker)) rmQuiet(marker);
+    if (holds.size) return false; // an unconfirmed teardown: the record stays
     if (!ownsFile(file)) return false; // never remove someone else's lock
     rmQuiet(file);
     return true;
   };
   const unregister = register(() => { release(); });
-  const fresh = (orphans) => ({ v: 1, pid, start, token, groups: [], orphans });
+  const fresh = (orphans, orphanMarkers = []) => ({ v: 1, pid, start, token, groups: [], orphans, ...(orphanMarkers.length ? { orphan_markers: orphanMarkers } : {}) });
   // Writes `doc` privately and hard-links it to `target`: true when created, false when `target` already exists.
   const create = (target, doc) => {
     writeNew(newPath, doc);
@@ -305,7 +320,7 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
       try {
         const again = readLock(file);
         if (again.state !== 'ok' || again.doc.token !== holder.token) continue; // changed meanwhile: look again
-        writeNew(newPath, fresh(dedupe([...holder.orphans, ...holder.groups])));
+        writeNew(newPath, fresh(dedupe([...holder.orphans, ...holder.groups]), dedupeMarkers([...(holder.orphan_markers || []), ...(holder.markers || [])])));
         fs.renameSync(newPath, file);
         done = true;
       } finally { rmQuiet(newPath); rmQuiet(marker); }
@@ -344,6 +359,22 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
     forgetGroup(pgid) {
       update((d) => ({ ...d, groups: d.groups.filter((g) => g.pgid !== pgid) }));
     },
+    // U55: a browser run temp, recorded when it is created (before anything starts with it as TMPDIR). A later driver that takes this
+    // lock over sweeps it (orphanMarkers / forgetOrphanMarkers).
+    recordMarker(dir) {
+      if (!validMarker(dir)) throw new TypeError('a marker must be an absolute path');
+      update((d) => ({ ...d, markers: dedupeMarkers([...(d.markers || []), dir]) }));
+    },
+    orphanMarkers() { return [...(current().orphan_markers || [])]; },
+    // The swept ones leave the lock; the rest stay recorded (a later start retries them).
+    forgetOrphanMarkers(done) {
+      const gone = new Set(done);
+      update((d) => {
+        const left = (d.orphan_markers || []).filter((m) => !gone.has(m));
+        const { orphan_markers: _drop, ...rest } = d;
+        return left.length ? { ...rest, orphan_markers: left } : rest;
+      });
+    },
     // Signals each orphan group only when it is provably the recorded group and not this process's own: returns
     // [{ pgid, outcome }] with outcome killed | gone | reused | self | unverified | failed. `failed` and `unverified` ones stay
     // recorded (a later call retries them until they are gone); the others are not this lock's to signal.
@@ -358,6 +389,8 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
       update((d) => ({ ...d, orphans: d.orphans.filter((g) => keep.has(g.pgid)) }));
       return out;
     },
+    // Returns an idempotent unhold: call it once the teardown it covers is confirmed.
+    hold() { const h = {}; holds.add(h); return () => { holds.delete(h); }; },
     release,
   };
 }

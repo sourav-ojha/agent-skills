@@ -1,0 +1,70 @@
+{
+  "permissions": {
+    "defaultMode": "default",
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "mcp__browser__browser_navigate",
+      "mcp__browser__browser_navigate_back",
+      "mcp__browser__browser_snapshot",
+      "mcp__browser__browser_click",
+      "mcp__browser__browser_type",
+      "mcp__browser__browser_fill_form",
+      "mcp__browser__browser_select_option",
+      "mcp__browser__browser_press_key",
+      "mcp__browser__browser_hover",
+      "mcp__browser__browser_wait_for",
+      "mcp__browser__browser_handle_dialog",
+      "mcp__browser__browser_take_screenshot",
+      "mcp__browser__browser_console_messages",
+      "mcp__browser__browser_network_requests",
+      "mcp__browser__browser_close"
+    ],
+    "deny": [
+      "Bash",
+      "Read",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "Glob",
+      "Grep",
+      "WebFetch",
+      "WebSearch",
+      "Agent",
+      "Task",
+      "MultiEdit",
+      "TodoWrite",
+      "BashOutput",
+      "KillShell",
+      "KillBash",
+      "Skill",
+      "SlashCommand",
+      "ExitPlanMode",
+      "EnterPlanMode",
+      "AskUserQuestion",
+      "ListMcpResourcesTool",
+      "ReadMcpResourceTool",
+      "Read(/{{FACTORY_HOME}}/**)",
+      "Edit(/{{FACTORY_HOME}}/**)",
+      "Read(~/.claude*/projects/**)",
+      "Read(/{{CLAUDE_DIR}}/projects/**)"
+    ]
+  },
+  "disableAllHooks": true,
+  "enableAllProjectMcpServers": false,
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "excludedCommands": [],
+    "filesystem": {
+      "denyRead": [
+        "{{FACTORY_HOME}}",
+        "~/.claude*/projects",
+        "{{CLAUDE_DIR}}/projects"
+      ]
+    },
+    "network": {
+      "allowedDomains": []
+    }
+  }
+}

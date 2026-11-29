@@ -117,7 +117,9 @@ export function validateSpec(text, ctx = {}) {
   errors.push(...layout.map((p) => `layout: ${p}`));
   const cr = extractCriteria(text);
   for (const e of cr.errors) if (!layout.includes(e)) errors.push(`criteria: ${e}`);
-  if (cr.contract.length && cr.cliContract.length) warnings.push('the spec has both an HTTP contract and a CLI contract; the factory verifies one kind per feature in this phase, so split the feature or keep one contract');
+  // U5: an HTTP contract with a UI contract is allowed (api plus ui). A CLI contract with either is "mixed contracts".
+  const kinds = [['an HTTP contract', cr.contract], ['a CLI contract', cr.cliContract], ['a UI contract', cr.uiContract]].filter(([, c]) => c.length).map(([n]) => n);
+  if (cr.cliContract.length && kinds.length > 1) warnings.push(`the spec has both ${kinds.join(' and ')}; the factory cannot verify a CLI contract together with another contract in one feature (mixed contracts), so split the feature or keep one contract`);
   if (has('superseded_by')) {
     for (const d of parseDeps(fm.superseded_by)) {
       if (!FEATURE_ID.test(d)) errors.push(`superseded_by has invalid id "${d}"`);

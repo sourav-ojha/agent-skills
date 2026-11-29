@@ -2,7 +2,7 @@
 
 `factory` means `node <skill-dir>/core/scripts/factory.mjs`. It is a plain Node process (no LLM) that runs verified delivery: it starts each LLM role as its own `claude -p` session, runs `deliver` as a subprocess for every queue step, verifies, and merges only on a passing verdict. The gate itself (scenarios, verdicts, G-checks): [verification.md](verification.md).
 
-Code: `core/scripts/factory.mjs`, `core/scripts/lib/driver.mjs` (decision table, pure), `core/scripts/lib/lock.mjs`, `core/scripts/lib/sessions.mjs`. Settings: `core/settings/builder.json`, `core/settings/author.json`. Author prompt: `core/prompts/scenario-author.md`.
+Code: `core/scripts/factory.mjs`, `core/scripts/lib/driver.mjs` (decision table, pure), `core/scripts/lib/lock.mjs`, `core/scripts/lib/sessions.mjs`; the UI evaluator: `core/scripts/lib/evaluator.mjs`, `core/scripts/lib/tap.mjs`, `core/scripts/mcptap.mjs`, `core/scripts/lib/browser.mjs`. Settings: `core/settings/builder.json`, `core/settings/author.json`, `core/settings/evaluator.json`. Prompts: `core/prompts/scenario-author.md`, `core/prompts/evaluator.md`.
 
 ## Commands
 
@@ -12,6 +12,8 @@ Code: `core/scripts/factory.mjs`, `core/scripts/lib/driver.mjs` (decision table,
 | `factory scenarios --approve ID --by NAME [--dir D] [--base B]` | Approves current scenarios (`scenario_approval: human`) |
 | `factory run [--only IDS] [--limit N] [--continue] [--raise-budget ID[=TOKENS]] [--dir D] [--base B]` | Runs the queue: build, PR, CI, verification, merge. Resumes a queue in progress; `--only` and `--limit` (1-1000) apply to a new run only. `--continue` clears a stop flag; `--raise-budget` releases a budget hold ([run-control.md](run-control.md)) |
 | `factory stop [--now]`, `factory status [--json]` | Stop the running driver; show run state, usage against caps and attention ([run-control.md](run-control.md#stop-continue-status)) |
+| `factory browser --check` | Self-test of the UI evaluator's browser tools; no repository, no lock, no model. Prints `browser: ok (mcp <version>)` and saves `FACTORY_HOME/probes/browser.json`, or `browser: not ready` with `problem:` and `fix:` lines and exit 1 ([verification.md](verification.md#browser-tools-install-and-check)). **The browser tools are not pinned yet, so it reports `not ready` today** |
+| `factory evidence ID [--dir D]` | The ui evidence of the feature's latest verification: one line per scenario run with its status, its directory under `FACTORY_HOME/evidence/` and its evidence file names (never their contents). No lock |
 
 `--dir` is a checkout of the repository (default: the current directory). Only its identity is used: `gh repo view` names the repository and its `origin` URL must point to the same one. `--base` overrides the base; otherwise `base` from the config on the default branch, else the default branch.
 
@@ -41,6 +43,7 @@ All read from `.product/delivery.json` on `origin/<base>`; each prints a fix lin
 | no live orphan process group or leftover work dir from an earlier run | stop them first. A new run refuses (exit 1); a queue in progress stops before `deliver next` or any session (exit 2, attention for an active feature) |
 | a stored queue, if any, is for this repository and base | otherwise reset it (`DELIVER_QUEUE=<queue> node deliver.mjs reset --yes`) |
 | a repository name without `__` | the repo key `<owner>__<repo>` must round-trip |
+| for a picked feature with `ui` scenarios: `app.ui`, a startable app and a current browser check | otherwise `unverifiable (needs app.ui)` or `(needs browser)`, with the fix line (`factory browser --check`) |
 
 Also refused: a `FACTORY_HOME` that is a symlink, owned by another user or group/world writable; a lock held by a live run; an untrusted driver clone (below). Merging still needs `merge.mode: "squash"` in the base config: the driver never passes `--merge`. Every start prints a warning that `factory/verified` is a plain commit status (see [verification.md](verification.md#factoryverified)).
 
@@ -69,6 +72,10 @@ Measured on a real repository (Claude Code 2.1, git 2.52, macOS). Each item stop
 | `FACTORY_HOME/work/<key>/<ID>-<sha>` | verification worktrees |
 | `FACTORY_HOME/tmp/`, `trash/` | run temps and bundles; quarantine before deletion |
 | `FACTORY_HOME/run/author/`, `run/settings/` | empty author cwd per session; per-run settings files (0600) |
+| `FACTORY_HOME/run/evaluator/<rand>/` | per evaluator run: an empty `cwd`, the tap dir (`tap.json`, the call log, `server.pgid`) and `mcp.json` (0600); moved to `evidence/` after the run |
+| `FACTORY_HOME/tools/browser/<version>/` | the installed browser tools (npm packages and the Chromium headless shell) |
+| `FACTORY_HOME/evidence/<key>/<ID>/<sha>/<S-n>/r<k>/` | the ui evidence of each run (PNGs, tap log, snapshots, reply, `run.json`); the latest sha per feature is kept |
+| `FACTORY_HOME/tmp/<rand>` | also the browser run temps (home and evidence dir inside), each recorded in the lock as a marker |
 | `FACTORY_HOME/attention/<key>.jsonl` | attention event log `{at, feature, state, kind}`; `<key>.json` and `<key>.md` hold the current rows and view (Phase 2) |
 | `FACTORY_HOME/runs/`, `usage/<day>/`, `stop/`, `records/`, `probes/`, `config.json` | run state, usage, stop flags, run records, probe result, local config ([run-control.md](run-control.md#where-things-live)) |
 | `FACTORY_HOME/readiness/<key>.json` | stored readiness result |
@@ -95,7 +102,9 @@ Then (`factory run` only): `FACTORY_HOME/trash` is emptied; each `work/<key>/*` 
 |---|---|---|---|---|
 | Builder | the builder clone | the brief (below), the repo | the repo (commits on its branch), `.implementation/<ID>/`, `.delivery/pr-<ID>.md` | `core/settings/builder.json` |
 | Scenario author | an empty dir under `FACTORY_HOME/run/author/` | the spec items as data | nothing: returns JSON | `core/settings/author.json` |
-| Evaluator | Phase 1b; not implemented | | | |
+| Evaluator | an empty dir under `FACTORY_HOME/run/evaluator/<rand>/cwd` | one scenario as data, on stdin | nothing: browser tools only, through the tap; returns JSON | `core/settings/evaluator.json` |
+
+The evaluator's tools, process model and checks: [verification.md](verification.md#ui-scenarios-phase-1b). Its argv, settings and init-event shape are **provisional** (see Running a session and known gap 48).
 
 Briefs (prompt; fix briefs are also written to `.implementation/<ID>/fix-brief.md` in the builder clone, because the builder cannot read `FACTORY_HOME`):
 
@@ -119,7 +128,9 @@ claude -p <prompt> --output-format stream-json --verbose --max-turns N --setting
 # author only: --tools "" --no-session-persistence
 ```
 
-Turn and time limits come from `verification.max_turns` and `verification.session_timeout_s` (defaults: builder 200 turns / 1800 s, author 40 / 900); models from `verification.model`.
+The evaluator's argv is `claude -p --output-format stream-json --verbose --max-turns N --settings <file> --setting-sources user --strict-mcp-config --permission-prompts none [--model M] --tools "" --no-session-persistence --mcp-config <file>` (`--mcp-config` last), with the prompt written to **stdin** (never argv, which same-user `ps` can read) and stdin then closed. **This argv is PROVISIONAL**: it is written from the spec's assumptions (A4, A5, A15), not from a real `claude -p` evaluator run (gate G-B). In particular it is unconfirmed that `claude -p` reads the prompt from stdin, that `--tools ""` keeps MCP tools, that `permissions.allow` entries let the browser calls run under `--permission-prompts none` (if not, every call is denied but still appears in the stream, so every run would be a `stream_mismatch` fault), and what the init event lists. The MCP config names exactly one stdio server, `browser`: node running `mcptap.mjs` with an absolute, 0600 tap config; it may not carry `env`.
+
+Turn and time limits come from `verification.max_turns` and `verification.session_timeout_s` (defaults: builder 200 turns / 1800 s, author 40 / 900, evaluator 60 / 900); models from `verification.model`.
 
 - Argv only, never a shell. stdin is `/dev/null`. The process gets its own process group, registered with the proc cleanup registry (killed when the driver exits or gets SIGINT/SIGTERM/SIGHUP) and recorded in the lock.
 - Timeout: measured with `process.hrtime` (monotonic; on macOS it does not advance while the machine sleeps). On timeout: SIGTERM to the group, SIGKILL after a grace period.
@@ -132,7 +143,7 @@ Turn and time limits come from `verification.max_turns` and `verification.sessio
 - The binary is resolved to an absolute path once. `PATH` keeps absolute entries only and drops any entry inside the session's cwd. A `claude` inside the cwd is refused (`unsafe_binary`); a missing one is `spawn_failed`. Unknown options throw. `home` (default: the parent's `HOME`) is the child's `HOME` and the home whose user settings are linted; the driver passes the same `home` to `materialiseSettings`.
 - Arguments that look like options are refused: a prompt starting with `-`, a model name outside `[A-Za-z0-9._:[\]-]`, a settings path that is relative, a symlink, not JSON, or fails `checkSettings`.
 
-Environment: only `PATH`, `HOME`, `LANG`, `TMPDIR`, `USER`, `LOGNAME` and `SHELL` reach claude, plus `CLAUDE_CONFIG_DIR` when the caller passes `configDir` (author only; the driver does not). `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `ANTHROPIC_API_KEY` and the rest are never passed. Measured on macOS with Claude Code 2.1.325: subscription auth is in the login keychain and needs `USER`, `LOGNAME` and `SHELL` as well (which of the first two was not isolated).
+Environment: only `PATH`, `HOME`, `LANG`, `TMPDIR`, `USER`, `LOGNAME` and `SHELL` reach claude, plus `CLAUDE_CONFIG_DIR` when the caller passes `configDir` (author and evaluator roles may; the driver passes it for neither, gap 9). `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `NPM_TOKEN`, `ANTHROPIC_API_KEY` and the rest are never passed. Measured on macOS with Claude Code 2.1.325: subscription auth is in the login keychain and needs `USER`, `LOGNAME` and `SHELL` as well (which of the first two was not isolated).
 
 ### Settings files
 
@@ -148,6 +159,8 @@ Builder (candidate A of `docs/factory/spikes/sandbox-deny.md`):
 - Deny `Bash` for `gh`, `git push` (also with options before `push`), `*factory.mjs*` and `*deliver.mjs*`. Deny `WebFetch` and `WebSearch`.
 - `disableAllHooks: true`, `enableAllProjectMcpServers: false`, no MCP servers.
 - Sandbox: `enabled`, `failIfUnavailable`, `allowUnsandboxedCommands: false`, `autoAllowBashIfSandboxed`, no `excludedCommands`, no allowed network domains (`allowLocalBinding` for tests that open a port).
+
+Evaluator (`core/settings/evaluator.json`, **provisional**): denies the author's eleven built-in names plus extra names written from memory (`MultiEdit`, `TodoWrite`, `BashOutput`, `KillShell`, `KillBash`, `Skill`, `SlashCommand`, `ExitPlanMode`, `EnterPlanMode`, the user-question tool, `ListMcpResourcesTool`, `ReadMcpResourceTool`; the smoke run should replace them with the names the real init event lists), allows exactly the tap's tools under the host's `browser` server name, turns hooks off and denies reads of `FACTORY_HOME`. Deny-by-name is belt and braces: **the authority is the init-event check** (`tools` must be a subset of the allowed browser tools and `mcp_servers` exactly `browser`, enforced by killing the session at once).
 
 Author: every built-in tool denied (`Bash`, `Read`, `Edit`, `Write`, `NotebookEdit`, `Glob`, `Grep`, `WebFetch`, `WebSearch`, `Agent`, `Task`) plus `--tools ""`; hooks off; no network; nothing persisted (`--no-session-persistence`, so the scenarios never land in a transcript the builder could read).
 
@@ -174,6 +187,8 @@ Author: every built-in tool denied (`Bash`, `Read`, `Edit`, `Write`, `NotebookEd
 | ci_passed | verify pass | post `factory/verified`, then → `verified` |
 | ci_passed, verify_failed | verify fail | → `verify_failed`, `deliver fix`, builder session (`symptom_fix`); no rounds left → block |
 | ci_passed | verify threw | hold `verification` (no fix round) |
+| ci_passed | `evaluator_fault` (a ui run faulted twice) | hold `evaluator` (no fix round); `f.evaluator_holds` counts it. When it is already 1 the feature is blocked instead ("the UI evaluator could not verify this feature twice") |
+| ci_passed | verification interrupted (usage limit, stop, budget) | session-result rows below; a verification-cap budget hold parks the feature at `ci_passed` and `--raise-budget` returns it there |
 | verified | verified ok | `deliver merge` |
 | awaiting_human | ci unconfirmed | stop `ci_unconfirmed`; attention |
 | awaiting_human | merge held | attention (kind = the feature's `hold_kind`, else `merge`), next feature |
@@ -182,7 +197,7 @@ Author: every built-in tool denied (`Bash`, `Read`, `Edit`, `Write`, `NotebookEd
 | any | settings_unsafe / spawn_failed / unsafe_binary | hold `settings_unsafe` / `environment` |
 | any | a step's `error` | hold `error` |
 
-CI and verification share `max_fix_rounds`. A `hold` goes through `deliver hold` when the state can go to `awaiting_human` (anti-gaming holds carry `--sha` and `--ids`, so `retry --note` can override exactly those); otherwise (queued, building, built, ci_failed, fixing, verify_failed) the run writes an attention entry and stops, leaving the state. The driver writes three transitions itself: `ci_passed → verified`, `ci_passed → verify_failed`, and the reopen to `pr_open`.
+CI and verification share `max_fix_rounds`. A `hold` goes through `deliver hold` when the state can go to `awaiting_human` (anti-gaming holds carry `--sha` and `--ids`, so `retry --note` can override exactly those); otherwise (queued, building, built, ci_failed, fixing, verify_failed) the run writes an attention entry and stops, leaving the state. A ui verification faults, is interrupted or is budget-held without writing a verdict, and nothing it did is kept (the checkpoint is 1b.2). The driver writes three transitions itself: `ci_passed → verified`, `ci_passed → verify_failed`, and the reopen to `pr_open`.
 
 Unexpected throws in a step (a gitSafe refusal in the builder clone, a missing branch, a lost lock) write an attention entry and stop the run with exit 2. A process from a builder session still alive in the builder clone or its run dir (scanned before every git call there and before verification) stops the run as `leftovers`.
 
@@ -207,7 +222,7 @@ Way out of `resume_loop`: in `building`, `built`, `fixing` and the other states 
 
 ## Run records
 
-Each record in `.skill-runs/factory-runs.jsonl` (in the driver clone; see [readiness.md](readiness.md)) also carries, from `verificationFields`, re-validated so a forged queue value is dropped: `verify_runs`, `verify_ms`, `verdict` (`pass`/`fail`/null), `verdict_sha`, `gap_criteria` (criterion IDs that passed CI but failed verification), `antigaming` (G-ids that fired), `override_note` (boolean: a person overrode a G-hold), `sessions` (`[{role, id, in, out, cache_create, cache_read, turns}]`, builder sessions only). IDs and counts only.
+Each record in `.skill-runs/factory-runs.jsonl` (in the driver clone; see [readiness.md](readiness.md)) also carries, from `verificationFields`, re-validated so a forged queue value is dropped: `verify_runs`, `verify_ms`, `verdict` (`pass`/`fail`/null), `verdict_sha`, `gap_criteria` (criterion IDs that passed CI but failed verification), `antigaming` (G-ids that fired), `override_note` (boolean: a person overrode a G-hold), `sessions` (`[{role, id, in, out, cache_create, cache_read, turns}]`; builder and evaluator sessions, up to 1000). Phase 1b adds `verify_tokens`, `author_tokens` (null: see gap 25), `flaky_count`, `evaluator_faults`, `evaluator_holds`, `steered_runs` and `evidence_rejected`. IDs and counts only.
 
 ## Known gaps
 
@@ -222,7 +237,7 @@ Session isolation:
 6. **Textual Bash rules.** `Bash(gh *)` matches command text; a wrapper bypasses it. The barriers are no network domains, no `GH_TOKEN`, and the `~/.config/gh` read deny (step 7).
 7. **`--max-turns`, `--permission-prompts none`, `--tools ""`, `--no-session-persistence`** were accepted by a real run (measured); `--max-turns` is not in `claude --help` 2.1.325.
 8. **User plugins and skills load** under `--setting-sources user` (measured). Whether `disableAllHooks` stops plugin hooks is unverified, so non-empty `enabledPlugins` refuses the session.
-9. **`CLAUDE_CONFIG_DIR` and auth** (step 6): unverified, so `configDir` is not used and the author runs with `--no-session-persistence`.
+9. **`CLAUDE_CONFIG_DIR` and auth** (step 6): unverified, so `configDir` is not used and the author runs with `--no-session-persistence`. The evaluator role accepts a `configDir` (a per-role `FACTORY_HOME/run/evaluator-config`), but no caller passes one: whether subscription auth survives a separate config dir (A12) is for the smoke run (gate G-B), and until then the evaluator uses the factory home's own config and cache locations, covered by the denies in gap 48.
 10. **API-key or token auth** is not passed through.
 11. **Orphans if the driver is SIGKILLed.** Recorded groups are killed on the next start (tested). A process that leaves its group (`setsid`) is not reached by the kill; the survivor scan (by path, argv, environment and cwd) catches it and stops the run. A process that clears its environment, rewrites its argv and leaves the path is not found.
 12. **No network for the builder**: dependencies must already be installed in the clone ([Before the first run](#before-the-first-run)).
@@ -240,14 +255,14 @@ Driver and gate:
 22. **macOS only in practice.** Verification needs `sandbox-exec` and refuses elsewhere. The survivor scan needs `/bin/ps -E` and `/usr/sbin/lsof`; where either is missing or fails, every scan counts a survivor (fail closed), so the driver cannot run. The Linux `/proc` lock start time is unit-tested only, never run on Linux.
 23. **Large clones.** gitSafe's worktree walk stops at 100,000 entries and refuses; a builder clone with a big `node_modules` refuses every worktree-touching git call there (fail closed).
 24. **CI-fix brief has check names only**: `deliver ci` fetches no logs.
-25. **Not in run records:** author session usage (there is no queue at authoring time), `verify_tokens` and `flaky_count` from the spec.
+25. **Not in run records:** author session usage (there is no queue at authoring time; the per-feature author-usage records are Phase 1b.2, so `author_tokens` is null and `verify_tokens` counts evaluator tokens only).
 26. **Setup-phase network** reaches any host on ports 80/443, LAN and cloud-metadata addresses included (SBPL cannot express "public only").
 27. **tmp sweep** is skipped while any other repository's lock file exists, stale or not.
 28. **`deliver`'s own git is plain git** (not gitSafe), with the driver's environment, in the driver clone. It is protected only by the clone preflight before each `deliver` call (config allowlist, no hooks, metadata, origin pin); `deliver merge`'s gate and changed-file list do use gitSafe. A clone changed between the preflight and a git call inside one `deliver` run is not re-checked.
 29. **`local_checks` are refused** in factory runs rather than sandboxed (by design, until `deliver built` can sandbox them).
 
 Phase 2 (run control, [run-control.md](run-control.md)) additions:
-30. **`stop --now` during verification** does not interrupt it: the verification run in progress (it has its own timeouts) and short driver-only steps finish first. Sessions, waits and the CI wait are interrupted.
+30. **`stop --now` during verification** does not interrupt `api` and `cli` checks: the verification run in progress (it has its own timeouts) and short driver-only steps finish first. Sessions (ui evaluator sessions included, graceful or `--now`), waits and the CI wait are interrupted.
 31. **Unproven hard-stop rows.** Rows proven only by the isolation probe stay unproven (printed at start, one attention row) until you save a probe result. The network row needs a reachable host of your choice (`--net-host`); the tool-layer half (WebFetch, WebSearch, MCP) is a static check, not a live probe.
 32. **The usage-limit classifier is fixtures only**, so `wait_for_reset` cannot be turned on. Runs stop at a limit; `factory run --continue` resumes.
 33. **A plain `factory run` after a driver crash while paused** does not wait out the saved reset: it continues the interrupted step at once, hits the limit again and waits again (one extra short session). Only `--continue` waits out the saved `pause.reset_at`.
@@ -261,9 +276,20 @@ Phase 2 (run control, [run-control.md](run-control.md)) additions:
 CLI scenarios ([verification.md](verification.md#cli-scenarios)):
 40. **Readiness C9 runs unsandboxed**, like C6 to C8: it runs the reviewed base's `app.setup` and `app.cli.command` with your user's permissions and the allowlisted environment. Only verification runs the command in the sandbox with no network (except unix sockets inside its own run temp, item 46).
 41. **One kind per feature.** A feature's scenarios are all `api` or all `cli`; a mixed set, or a spec with both an HTTP and a CLI contract, is `unverifiable` and refuses a new `factory run`.
-42. **No UI.** `ui` scenarios are still refused (Phase 1b); a CLI whose spec has no CLI contract gets none.
+42. **UI scenarios are built but cannot run for real yet.** A `ui` set is verifiable only with `app.ui`, a startable app and a current browser check; the browser tools are not pinned, so it reads `needs browser` today (gap 48). A CLI whose spec has no CLI contract still gets no scenarios.
 43. **Fix-brief family words are in memory only.** The failed family (`exit`, `stdout`, `stderr`, `file`, `run`, `setup`) comes from the verification this driver process ran; after a restart the brief has the generic line.
 44. **The refusal is for new runs.** An unverifiable feature refuses `factory run` at start; resuming a run (`--continue`) does not re-check it, so such a feature is held at verification as before.
 45. **Sandbox IPC residual.** The profile denies POSIX shm, POSIX semaphores and SysV IPC (a sandboxed program could otherwise leave data in shared memory for an outside process). `com.apple.system.notification_center` stays allowed because libSystem needs it, so a sandboxed program can still post darwin notifications an outside same-user process could observe: a low-bandwidth channel, unverified beyond that (needs user step).
 46. **Cli programs may use unix sockets inside their own run temp.** The cli run phase's `none` network allows unix-socket bind, listen, accept and connect only for paths inside that run's temp (tsx opens `$TMPDIR/tsx-<uid>/<pid>.pipe`; without it every scenario of a tsx CLI failed with `EPERM`). Measured on macOS: a socket in another run's temp, in the worktree or at `/private/var/run/mDNSResponder` stays `EPERM`, as does a symlink or `..` path in the temp that resolves outside it; TCP and UDP stay denied. A server the program leaves listening there is a leftover process, and the survivor scan still covers it.
-47. **No shared memory or semaphores in the verifier.** The sandbox profile denies POSIX shm, POSIX semaphores and SysV IPC for every verifier profile, so programs that need them fail inside the verifier: Python `multiprocessing` locks and pools, PostgreSQL, Chromium and Playwright. Phase 1b UI scenarios will need a profile option for it.
+47. **No shared memory or semaphores in the verifier.** The sandbox profile denies POSIX shm, POSIX semaphores and SysV IPC for every verifier profile, so programs that need them fail inside the verifier: Python `multiprocessing` locks and pools, PostgreSQL, Chromium and Playwright. The `browser` sandbox role's IPC rule is a deny placeholder until a real Chromium run measures whether it needs any (gap 49).
+
+UI evaluator (Phase 1b, [verification.md](verification.md#ui-scenarios-phase-1b)). Everything here is **unverified (needs user step)**: the UI path has run only against a fake `claude` and a fake browser server.
+48. **The evaluator session contract is provisional (gate G-B).** The argv (`--tools ""`, no `--allowedTools`, `--mcp-config` last, prompt on stdin), the init event's `tools` and `mcp_servers` shape, the spelling of the browser tool names, the extra built-in deny names in `evaluator.json`, and the `tool_use` and `tool_result` block shapes are written from the spec's assumptions, not from a real run. The kill on a bad init relies on the tap sharing the session's process group, which only a real `claude` can confirm. The **side-file inventory** is also unmeasured: `builder.json` denies reads of `~/Library/Caches/claude-cli-nodejs`, `~/.cache/claude-cli-nodejs` and `<config dir>/logs` because Claude Code is believed to write session data there, but no before/after listing of the factory home was taken, so a file the list missed could hold a scenario or page text the builder could read. Changing `builder.json` changed its sha, so any saved isolation probe must be saved again.
+49. **The `browser` sandbox role is fail-closed placeholders (gate G-A).** `BROWSER_MACH_ALLOW`, `BROWSER_MACH_PREFIXES` and the IPC rule are empty / deny until measured with a real Chromium under `sandbox-exec` (`log stream`), so a real browser may well not start yet. Expected residuals once measured: Chromium runs with `--no-sandbox` (a nested seatbelt cannot be applied), so a renderer exploit gets the browser profile's rights; every allowed mach service is an unsandboxed attack surface (for example the font service parsing fonts the app serves); if Chromium's rendezvous service needs a name-prefix rule, a sandboxed browser can look up the same-named service of another running instance of that bundle (`chrome-headless-shell` has its own bundle id); if shared memory turns out to be needed, it is allowed for the browser tree only. The real-sandbox test that the app profile can neither read nor write the browser run temp, and the measured process tree behind the teardown (Chromium found by the `TMPDIR` and `HOME` the server's environment carries), are not done; the teardown was tested on the fake with a detached grandchild only.
+50. **Tools supply chain.** The browser tools come from npm (`@playwright/mcp`, `playwright-core`) and a Playwright download of a Chromium build, pinned by a lockfile that is **not committed yet**. Installs use `--ignore-scripts`, and the tree is hashed into a manifest saved in the probe at `factory browser --check`, but the packages and the browser are third-party code that renders untrusted pages. The manifest is **not re-hashed at each `factory run` start** (1b.2): a change after the check is not noticed until the next check.
+51. **macOS only.** The browser role is a `sandbox-exec` profile; Linux has no container fallback built (gap 22).
+52. **The 150,000-token estimate is a placeholder.** The preflight and the `verify_tokens` default (2,000,000) come from the spec's guess that a session costs 50k to 150k tokens; nothing measured it (Slice 0 was not run). A feature with several `ui` scenarios can spend the cap before it merges, and a session is bounded only by its turns and the model's context.
+53. **Not built (1b.2):** the checkpoint (a `--continue` or a raised budget re-runs both runs of every `ui` scenario, and the evidence of earlier runs of that verification is cleared), readiness C10, anti-gaming G6, per-feature author-usage records, the benchmark (`--kind ui`), and the tools-tree re-hash at start.
+54. **A restarted driver gives a skipped `ui` scenario the no-family brief.** When an `api` failure makes the `ui` scenarios `blocked` without sessions, the brief of that verification leaves them out; a brief recomputed from the stored verdict after a restart has the generic `ui` line (`a page did not show or do what was expected`) for them. Family words are in memory only, as for `cli` (gap 43).
+55. **`recordGroup` entries for browser server groups** are not forgotten after teardown; the next start drops them as gone.
+56. **What the deterministic checks do not catch** (right words in the wrong place, a JSON dump, hidden text, values echoed client-side, scenarios with no setup, absence on the wrong page) is listed in [verification.md](verification.md#what-the-checks-do-not-catch). The evaluator's judgement is the only defence there, and its accuracy is unmeasured. Both runs see the same page, so the second does not stop an injection that fools the first.

@@ -62,6 +62,14 @@ Non-goals: {{what it deliberately does not change}}
 - `seo about --json`
 -->
 
+<!-- Optional UI contract, for a web UI feature. To use it, uncomment the block below, one backticked page path per bullet. A scenario may only start on a path listed here exactly; an angle-bracket segment such as <id> documents a page but is never a start page. Delete it when the feature has no web UI. An empty UI contract section is an error. -->
+
+<!--
+## UI contract
+
+- `/projects`
+-->
+
 ## 9. Technical considerations
 
 {{API, database, authentication and authorization, dependencies.}}

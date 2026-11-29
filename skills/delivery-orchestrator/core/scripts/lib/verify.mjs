@@ -31,7 +31,10 @@ import * as proc from './proc.mjs';
 import { runApiScenario } from './apicheck.mjs';
 import { runCliScenario } from './clicheck.mjs';
 import { readVerdict, writeVerdict, verdictMatches, validVerdict, verdictPath } from './verdict.mjs';
-import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAssertion } from './scenarios.mjs';
+import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAssertion, validUiShape, newCanary } from './scenarios.mjs';
+import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
+import { browserStatus, checkBrowserTools, probedToolsSha, browserServerArgv, browserProfileText } from './browser.mjs';
+import { runSession, materialiseSettings, MCP_TOOL_PREFIX } from './sessions.mjs';
 import { isLocalUrl, cliCommandProblem } from './config.mjs';
 import { FEATURE_ID } from './queue.mjs';
 import { factoryHome, repoKey as repoKeyOf } from './factoryhome.mjs';
@@ -140,6 +143,18 @@ const DEFAULT_SEAMS = {
   portInUse: proc.portInUse,
   runApiScenario,
   runCliScenario,
+  // ui (Phase 1b). recordGroup and recordMarker (the lock) have no default: a ui set refuses without them.
+  runUiScenario,
+  runSession,
+  browserStatus: () => browserStatus(factoryHome()),
+  browserTools: () => checkBrowserTools(factoryHome()),
+  probedToolsSha: () => probedToolsSha(factoryHome()),
+  evaluatorSettings: (fh) => materialiseSettings('evaluator', { factoryHome: fh }),
+  beforeSession: () => null,
+  onSession: () => {},
+  killGroup: (pgid, sig) => { try { process.kill(-pgid, sig); return true; } catch { return false; } },
+  survivorPids: (markers, o) => survivorPids(markers, o),
+  newRunToken: newCanary,
   alive: groupAlive,
   survivors: (markers) => sweepSurvivors(markers),
   rmVerdict: (file) => fs.rmSync(file, { force: true }),
@@ -150,7 +165,7 @@ const isArgv = (a) => Array.isArray(a) && a.length > 0 && a.every((x) => typeof 
 const pin127 = (url) => { const u = new URL(url); if (u.hostname === 'localhost') u.hostname = '127.0.0.1'; return u.toString(); };
 
 // The app plan from the BASE config. Throws on anything the sandbox network rule cannot honour.
-function appPlan(config) {
+function appPlan(config, { ui = false } = {}) {
   const a = config?.app;
   if (!a || typeof a !== 'object') throw new Error('config.app is required for verification');
   if (!isArgv(a.start)) throw new Error('app.start is required for verification');
@@ -166,8 +181,15 @@ function appPlan(config) {
     if (proc.portOf(r.url) !== port) throw new Error('app.ready.url must use the same port as app.base_url (the sandbox opens that port only)');
     ready = { ...r, url: pin127(r.url) }; // the driver's own readiness probe must not reach an impostor on ::1
   }
-  return { kind: 'api', setup: a.setup ?? null, seed: a.seed ?? null, stop: a.stop ?? null, start: a.start, baseUrl: a.base_url, port, ready, envExample: a.env_example ?? null };
+  let uiPlan = null;
+  if (ui) {
+    if (!a.ui || typeof a.ui !== 'object' || typeof a.ui.entry !== 'string' || !a.ui.entry.startsWith('/')) throw new UiConfigError('app.ui is required to verify ui scenarios');
+    // U53: one origin string for --allowed-origins, the tap's origin check and the start URL: base_url with localhost pinned.
+    uiPlan = { entry: a.ui.entry, origin: new URL(pin127(a.base_url)).origin };
+  }
+  return { kind: 'api', setup: a.setup ?? null, seed: a.seed ?? null, stop: a.stop ?? null, start: a.start, baseUrl: a.base_url, port, ready, envExample: a.env_example ?? null, ui: uiPlan };
 }
+class UiConfigError extends Error {}
 
 // The cli plan from the BASE config: only app.cli (+ optional app.setup and app.env_example) is needed; app.start, base_url, ready,
 // seed and stop are not used for a cli set (a configured app.seed is ignored: there is no app to seed). Throws when unusable.
@@ -185,28 +207,32 @@ function cliPlan(config) {
   return { kind: 'cli', setup: a.setup ?? null, command: [...c.command], timeoutS: c.timeout_s, envExample: a.env_example ?? null, port: null };
 }
 
-// Non-throwing: why a stored set cannot be verified with this config yet (Task 6: `factory scenarios`, `factory run`), or ok.
-// The kind rules are scenarioPlan's and the config rules are appPlan's / cliPlan's (called, not copied).
-export function verifiable(doc, config) {
+// Non-throwing: why a stored set cannot be verified with this config yet (`factory scenarios`, `factory run`), or ok (U26).
+// The kind rules are scenarioPlan's and the config rules are appPlan's / cliPlan's (called, not copied). A set with `ui` also needs a
+// current browser check: `browser` is browserStatus()'s result, and anything but { ok: true } (missing included) is `needs browser`.
+export function verifiable(doc, config, { browser } = {}) {
   const k = kindOf(doc);
   if (k.why) return { ok: false, why: k.why };
-  try { (k.kind === 'cli' ? cliPlan : appPlan)(config); } catch { return { ok: false, why: k.kind === 'cli' ? 'needs app.cli' : 'needs app.start' }; }
+  const ui = k.kind === 'ui' || k.kind === 'api+ui';
+  try { (k.kind === 'cli' ? cliPlan : appPlan)(config, { ui }); } catch (e) { return { ok: false, why: k.kind === 'cli' ? 'needs app.cli' : e instanceof UiConfigError ? 'needs app.ui' : 'needs app.start' }; }
+  if (ui && browser?.ok !== true) return { ok: false, why: 'needs browser' };
   return { ok: true };
 }
 
-// { kind } or { why }: the kind of a scenario set. `ui` first (Phase 1b), then a mix of api and cli, then anything else unrunnable.
+// { kind } or { why }: the kind of a scenario set (U5): all api, all cli, all ui, or api plus ui. cli with anything else is mixed.
 function kindOf(doc) {
   const list = doc && typeof doc === 'object' && Array.isArray(doc.scenarios) ? doc.scenarios : [];
   const kinds = new Set(list.map((s) => s?.kind));
-  if (kinds.has('ui')) return { why: 'ui scenarios', message: 'UI scenarios need the Phase 1b evaluator: refusing to verify this feature in 1a' };
-  if (kinds.has('api') && kinds.has('cli')) return { why: 'mixed kinds', message: 'scenario doc mixes api and cli scenarios: one kind per feature in this phase; refusing to verify' };
-  if (!list.length || kinds.size !== 1 || !(kinds.has('api') || kinds.has('cli'))) return { why: 'no scenarios', message: 'scenario doc has no runnable scenarios (no api scenarios and no cli scenarios, or entries of unknown kind)' };
+  if (kinds.has('cli') && kinds.size > 1 && [...kinds].some((k) => k === 'api' || k === 'ui')) return { why: 'mixed kinds', message: 'scenario doc mixes cli scenarios with api or ui scenarios: a cli set is cli only; refusing to verify' };
+  if (!list.length || ![...kinds].every((k) => k === 'api' || k === 'cli' || k === 'ui')) return { why: 'no scenarios', message: 'scenario doc has no runnable scenarios (no api scenarios, no cli scenarios and no ui scenarios, or entries of unknown kind)' };
+  if (kinds.has('api') && kinds.has('ui')) return { kind: 'api+ui' };
   return { kind: [...kinds][0] };
 }
 
-// scenarioPlan(doc, criteriaHash) -> { kind: 'api'|'cli', list }: the scenarios of a doc bound to the current criteria, all of one
-// runnable kind. 1a cannot verify UI scenarios: refuse rather than pass or fail them. A cli scenario's assertion list is checked
-// here (shape, count, an exit check), so the runner's own shape throw cannot be the first place it is caught.
+// scenarioPlan(doc, criteriaHash) -> { kind: 'api'|'cli'|'ui'|'api+ui', list }: the scenarios of a doc bound to the current criteria,
+// of one allowed kind combination. A cli scenario's assertion list is checked here (shape, count, an exit check), so the runner's own
+// shape throw cannot be the first place it is caught. A ui scenario is re-checked for shape only (validUiShape); contract binding is
+// the lint's job (U25).
 export function scenarioPlan(doc, criteriaHash) {
   if (!doc || typeof doc !== 'object' || !Array.isArray(doc.scenarios)) throw new Error('scenario doc has no scenarios array');
   if (doc.scenarios.length > MAX_SCENARIOS) throw new Error(`scenario doc has more than ${MAX_SCENARIOS} scenarios`);
@@ -219,7 +245,9 @@ export function scenarioPlan(doc, criteriaHash) {
     if (!Array.isArray(s.covers) || !s.covers.length || s.covers.length > 50 || !s.covers.every((x) => typeof x === 'string' && CRIT_ID.test(x))) throw new Error(`scenario #${i + 1}: invalid covers`);
     if (k.kind === 'cli' && !(Array.isArray(s.assert) && s.assert.length > 0 && s.assert.length <= CLI_LIMITS.maxAssertions
       && s.assert.every(validCliAssertion) && s.assert.some((a) => 'exit' in a))) throw new Error(`scenario #${i + 1}: invalid cli assertions`);
+    if (s.kind === 'ui' && !validUiShape(s)) throw new Error(`scenario #${i + 1}: invalid ui scenario`);
   }
+  if (list.filter((s) => s.kind === 'ui').length > UI_LIMITS.scenariosPerFeature) throw new Error(`scenario doc has more than ${UI_LIMITS.scenariosPerFeature} ui scenarios`);
   return { kind: k.kind, list: [...list] };
 }
 
@@ -307,10 +335,12 @@ const prune = (git) => { try { return git('worktree', 'prune')?.code === 0; } ca
 
 // { <scenario id>: <family word> } for the non-passing cli scenarios: ids are SCEN_ID (checked by scenarioPlan) and words are only
 // CLI_FAMILIES entries, so nothing else (no output, path or argument) can reach the driver's brief through it. Not in the verdict.
-function familyMap(results, families) {
+// ui scenarios add only UI_FAMILIES words.
+function familyMap(results, families, list) {
   const out = {};
   results.forEach((r, i) => {
-    if ((r.status !== 'pass' || r.flaky) && SCEN_ID.test(r.id) && CLI_FAMILIES.includes(families[i])) out[r.id] = families[i];
+    const words = list[i]?.kind === 'ui' ? UI_FAMILIES : CLI_FAMILIES;
+    if ((r.status !== 'pass' || r.flaky) && SCEN_ID.test(r.id) && words.includes(families[i])) out[r.id] = families[i];
   });
   return out;
 }
@@ -320,12 +350,19 @@ const combine = (runs) => {
   return { status: flaky ? 'fail' : runs[0], flaky };
 };
 
-// verifyFeature({ repoKey, id, sha, baseRef, config, scenarios, criteriaHash, git, budgetS }, seams?) -> { verdict, doc, brief, reused[, cleanupError] }
+// U29: the default budget of a set with ui scenarios.
+const uiBudgetS = (nUi, timeoutS) => Math.min(MAX_BUDGET_S, DEFAULT_BUDGET_S + nUi * 4 * (timeoutS + 180));
+const EVALUATOR_DEFAULTS = Object.freeze({ timeoutS: 900, maxTurns: 60 });
+
+// verifyFeature({ repoKey, id, sha, baseRef, config, scenarios, criteriaHash, git, budgetS, evaluator }, seams?)
+//   -> { verdict, doc, brief, reused[, families][, sessions, steered, faults][, cleanupError] }
 //   git: (...args) => { code, out, err }, bound to the factory clone (gitSafe). config: the BASE config. scenarios: the stored doc.
-//   budgetS: overall wall-clock budget in seconds (default 7200); exceeding it throws (after cleanup).
+//   budgetS: overall wall-clock budget in seconds (default 7200; a set with ui scenarios defaults to U29's formula); exceeding it
+//   throws (after cleanup). evaluator: { timeoutS, maxTurns, model, effectiveModel } (defaults from config.verification.*.evaluator).
 // Throws (after stopping the app and removing the worktree when that is safe) on refusals and crashes; a thrown error may carry
-// `cleanupError`.
-export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenarios, criteriaHash, git, budgetS = DEFAULT_BUDGET_S } = {}, seams = {}) {
+// `cleanupError`. A ui set adds: EvaluatorFault (a run faulted twice in a row: no verdict, hold the feature) and VerifyInterrupted
+// (a usage limit, a stop or a budget hit before or during an evaluator session: no verdict).
+export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenarios, criteriaHash, git, budgetS, evaluator = {} } = {}, seams = {}) {
   const s = { ...DEFAULT_SEAMS, ...seams };
   checkRepoKey(repoKey);
   if (typeof id !== 'string' || id.length > 64 || !FEATURE_ID.test(id)) throw new Error('invalid feature id (expected FEATURE-<n>)');
@@ -333,14 +370,29 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   if (typeof baseRef !== 'string' || !BASE_REF.test(baseRef) || baseRef.split('/').some((p) => p === '..' || p === '.')) throw new Error('invalid base ref (expected refs/remotes/origin/<branch>)');
   if (typeof git !== 'function') throw new Error('invalid git runner (expected a function bound to the factory clone)');
   if (typeof criteriaHash !== 'string' || !HASH.test(criteriaHash)) throw new Error('invalid criteria hash');
-  if (!Number.isInteger(budgetS) || budgetS < 1 || budgetS > MAX_BUDGET_S) throw new Error(`invalid budget (expected 1-${MAX_BUDGET_S} seconds)`);
   const { kind, list } = scenarioPlan(scenarios, criteriaHash);
   const isCli = kind === 'cli';
-  const plan = isCli ? cliPlan(config) : appPlan(config);
+  const hasUi = kind === 'ui' || kind === 'api+ui';
+  const nUi = list.filter((x) => x.kind === 'ui').length;
+  const ev = {
+    timeoutS: evaluator.timeoutS ?? config?.verification?.session_timeout_s?.evaluator ?? EVALUATOR_DEFAULTS.timeoutS,
+    maxTurns: evaluator.maxTurns ?? config?.verification?.max_turns?.evaluator ?? EVALUATOR_DEFAULTS.maxTurns,
+    model: evaluator.model ?? config?.verification?.model?.evaluator ?? null,
+  };
+  if (hasUi && (!Number.isInteger(ev.timeoutS) || ev.timeoutS < 60 || ev.timeoutS > 7200)) throw new Error('invalid evaluator session timeout (expected 60-7200 seconds)');
+  if (hasUi && (!Number.isInteger(ev.maxTurns) || ev.maxTurns < 5 || ev.maxTurns > 1000)) throw new Error('invalid evaluator max turns (expected 5-1000)');
+  if (budgetS === undefined) budgetS = hasUi ? uiBudgetS(nUi, ev.timeoutS) : DEFAULT_BUDGET_S;
+  if (!Number.isInteger(budgetS) || budgetS < 1 || budgetS > MAX_BUDGET_S) throw new Error(`invalid budget (expected 1-${MAX_BUDGET_S} seconds)`);
+  const plan = isCli ? cliPlan(config) : appPlan(config, { ui: hasUi });
   const scHash = scenariosHash(scenarios);
+  // families: cli and ui sets (fixed words per failing scenario id); api sets keep their 1a result shape.
+  const withFamilies = isCli || hasUi;
+  // fault_reasons: the EVALUATOR_FAULTS word of each fault, in order (fixed words; the driver counts evidence rejections from them).
+  const uiExtra = () => (hasUi ? { sessions: [...uiSessions], steered: steeredRuns, faults: faultCount, fault_reasons: [...faultReasons] } : {});
+  const uiSessions = []; let steeredRuns = 0; let faultCount = 0; const faultReasons = [];
 
   const prior = readVerdict(repoKey, id, sha);
-  if (prior && verdictMatches(prior, { sha, scenariosHash: scHash, criteriaHash })) return { verdict: 'pass', doc: prior, brief: [], reused: true, ...(isCli ? { families: {} } : {}) };
+  if (prior && verdictMatches(prior, { sha, scenariosHash: scHash, criteriaHash })) return { verdict: 'pass', doc: prior, brief: [], reused: true, ...(withFamilies ? { families: {} } : {}), ...uiExtra() };
 
   const deadline = s.now() + budgetS * 1000;
   const leftS = () => Math.ceil((deadline - s.now()) / 1000);
@@ -350,6 +402,18 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
 
   const avail = s.sandboxAvailable();
   if (!avail?.ok) throw new Error(`untrusted-code sandbox unavailable (${avail?.reason ?? 'unknown'}); refusing to verify: there is no unsandboxed fallback`);
+  // ui: the browser check must be current, the tools present, and the lock seams wired, before any worktree (U25).
+  let uiTools = null;
+  if (hasUi) {
+    if (s.browserStatus()?.ok !== true) throw new Error('needs browser: run factory browser --check (the browser check is missing or stale); refusing to verify ui scenarios');
+    if (typeof s.recordGroup !== 'function' || typeof s.recordMarker !== 'function') throw new Error('ui verification needs the recordGroup and recordMarker seams (the lock): refusing to verify ui scenarios');
+    if (!s.serverArgv || !s.profileText) {
+      uiTools = s.browserTools();
+      if (!uiTools?.ok) throw new Error('needs browser: the browser tools are not installed or not trusted; refusing to verify ui scenarios');
+      const probed = s.probedToolsSha();
+      if (typeof probed !== 'string' || uiTools.manifest?.sha256 !== probed) throw new Error('needs browser: the browser tools changed since factory browser --check (the saved probe is stale); refusing to verify ui scenarios');
+    }
+  }
   if (await listening()) throw new Error(`port ${plan.port} is already in use (127.0.0.1 or ::1): refusing to verify while another process listens there`);
   if (git('rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`).code !== 0) throw new Error('base ref cannot be resolved in the factory clone');
   if (git('cat-file', '-e', `${sha}^{commit}`).code !== 0) throw new Error('sha is not a commit in the factory clone');
@@ -365,9 +429,12 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   }
 
   let tmp = null, running = null, escaped = false, failure = null, outcome = null;
+  const browserTemps = []; // U39: each evaluator run's own run temp, a sibling of tmp; a survivor marker from its creation on
+  const runTokens = []; // U56: forbidden strings of the brief
+  const markers = () => [wt, tmp, ...browserTemps].filter(Boolean);
   // After a sandboxed phase: anything listening on either loopback, or any process still carrying this run's markers, is an escape.
   const afterPhase = async (phase) => {
-    if (await listening() || (await s.survivors([wt, tmp].filter(Boolean))) > 0) {
+    if (await listening() || (await s.survivors(markers())) > 0) {
       escaped = true;
       throw new Error(isCli ? `a process from ${phase} is still running after it finished` : `a process from ${phase} is still running or listening on port ${plan.port} after it finished`);
     }
@@ -389,25 +456,94 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     // A ./ element that a committed symlink points out of the worktree is refused before any phase runs.
     if (isCli) resolveCommand(plan.command, wt);
 
+    // The ui session's context. Its seams wrap the caller's so browser run temps become survivor markers and run tokens brief filters.
+    let uiCtxBase = null;
+    if (hasUi) {
+      const fh = fhReal;
+      const evRoot = path.join(fh, 'evidence');
+      // U18: one sha per feature is kept: the feature's older (and any earlier same-sha) evidence goes before the first run.
+      for (const d of [evRoot, path.join(evRoot, repoKey)]) {
+        if (!exists(d)) fs.mkdirSync(d, { mode: 0o700 });
+        const st = fs.lstatSync(d);
+        if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('refusing to verify: a FACTORY_HOME evidence directory is a symlink');
+      }
+      fs.rmSync(path.join(evRoot, repoKey, id), { recursive: true, force: true });
+      const settingsFile = s.evaluatorSettings(fh);
+      const tools = uiTools;
+      uiCtxBase = {
+        fh, canary: scenarios.canary, origin: plan.ui.origin, port: plan.port, settingsFile, maxTurns: ev.maxTurns, model: ev.model, prefix: s.prefix ?? MCP_TOOL_PREFIX,
+        evidenceDir: (sc, n) => path.join(evRoot, repoKey, id, sha, sc.id, `r${n}`),
+        seams: {
+          makeRunTemp: () => { const d = s.makeRunTemp(); browserTemps.push(d); return d; },
+          removeRunTemp: s.removeRunTemp, keepRunTemp: s.keepRunTemp,
+          runSession: s.runSession, beforeSession: s.beforeSession, shouldAbort: s.shouldAbort, abortPollMs: s.abortPollMs,
+          onSession: (e) => { uiSessions.push(e); s.onSession(e); },
+          serverArgv: s.serverArgv ?? (({ brun, origin, viewport, profileText }) => browserServerArgv({ tools, profileText, brun, origin, viewport })),
+          profileText: s.profileText ?? (({ brun, port }) => browserProfileText({ brun, port, tools })),
+          recordGroup: s.recordGroup, recordMarker: s.recordMarker, killGroup: s.killGroup, survivorPids: s.survivorPids, teardownGraceMs: s.teardownGraceMs,
+          ...(s.holdLock ? { holdLock: s.holdLock } : {}), ...(s.registerCleanup ? { registerCleanup: s.registerCleanup } : {}),
+          newRunToken: () => { const t = s.newRunToken(); runTokens.push(t); return t; },
+        },
+      };
+    }
+    const uiAttempts = new Map(); // scenario id -> sessions started (evidence r<n>)
+    const uiCall = async (sc) => {
+      // U29: at least 60 s left to start, and the session timeout clipped to what is left.
+      const left = leftS();
+      if (left < EVALUATOR_MIN_START_S) throw new Error('verification exceeded its time budget');
+      const n = (uiAttempts.get(sc.id) ?? 0) + 1; uiAttempts.set(sc.id, n);
+      const { evidenceDir, ...base } = uiCtxBase;
+      const startPath = typeof sc.start === 'string' ? sc.start : plan.ui.entry;
+      return s.runUiScenario(sc, { ...base, startUrl: `${plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
+    };
+
+    // One run of an api or ui scenario: { status[, family][, steered] }.
     const oneRun = async (sc) => {
       checkBudget();
       if (plan.seed) {
         let r;
         try { r = await s.runSandboxed(plan.seed, { cwd: wt, env, timeoutS: Math.min(SEED_TIMEOUT_S, leftS()), profile: runProfile, tmpDir: tmp }); } finally { await afterPhase('app.seed'); }
-        if (r?.code !== 0 || r?.timedOut) return 'blocked';
+        if (r?.code !== 0 || r?.timedOut) return { status: 'blocked' };
       } else if (await listening()) { escaped = true; throw new Error(`port ${plan.port} is in use right before the app start`); }
       // With a seed, afterPhase('app.seed') above was the port check immediately before the start.
-      let status = 'blocked';
+      let status = 'blocked'; let extra = {}; let uiErr = null;
       running = s.startSandboxed(plan.start, { cwd: wt, env, profile: runProfile, tmpDir: tmp });
       try {
         if (await s.waitReady(plan.ready, running) && s.alive(running)) {
-          const r = await s.runApiScenario(sc, plan.baseUrl);
-          status = STATUSES.has(r?.status) ? r.status : 'blocked';
-          if (!s.alive(running)) status = 'blocked'; // the app died: whoever answered may not have been the app
+          if (sc.kind === 'ui') {
+            try {
+              const r = await uiCall(sc);
+              status = STATUSES.has(r?.status) ? r.status : 'blocked';
+              if (r?.steered === true && status === 'fail') extra = { steered: true };
+              else if (UI_FAMILIES.includes(r?.family) && status !== 'pass') extra = { family: r.family };
+            } catch (e) { uiErr = e; }
+          } else {
+            const r = await s.runApiScenario(sc, plan.baseUrl);
+            status = STATUSES.has(r?.status) ? r.status : 'blocked';
+          }
+          if (!uiErr && !s.alive(running)) { status = 'blocked'; extra = {}; } // the app died: whoever answered may not have been the app
         }
       } finally { await stopRunning(runProfile); }
+      if (uiErr?.escaped) { escaped = true; throw uiErr; }
+      // A fault is retried from a fresh seed and app: this run's after-phase check comes first.
       await afterPhase('the app');
-      return status;
+      if (uiErr) throw uiErr;
+      return { status, ...extra };
+    };
+    // U21: a faulted ui run is retried once; a second fault in a row ends verification (EvaluatorFault). Interruptions propagate.
+    const uiRun = async (sc) => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const r = await oneRun(sc);
+          if (r.steered) steeredRuns++;
+          return r;
+        } catch (e) {
+          if (!(e instanceof EvaluatorFault)) throw e;
+          faultCount++;
+          faultReasons.push(EVALUATOR_FAULTS.includes(e.reason) ? e.reason : 'session_failed');
+          if (attempt >= 1) throw e;
+        }
+      }
     };
 
     // cli run phase, per run of a scenario: a fresh per-run temp <tmp>/run-<random> (its own TMPDIR, and HOME = <run>/home made by
@@ -456,29 +592,42 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     }
     // Again after app.setup (which may have created or replaced the ./ targets, e.g. node_modules); the worktree is read-only from here.
     const command = isCli && setupOk ? resolveCommand(plan.command, wt) : null;
-    const results = [];
-    const families = []; // cli only: the failed family word of a non-passing scenario (for the brief; never stored in the verdict)
-    for (const sc of list) {
+    const results = new Array(list.length);
+    // cli and ui: the failed family word of a non-passing scenario (for the brief; never stored in the verdict)
+    const families = new Array(list.length).fill(undefined);
+    const skipped = new Set(); // ui scenarios recorded blocked without a run (an api scenario failed first): left out of this brief
+    // U25: api scenarios run first; if any is not a clean pass, the ui scenarios are recorded blocked without running.
+    const order = [...list.keys()].sort((a, b) => (list[a].kind === 'ui') - (list[b].kind === 'ui') || a - b);
+    let apiBad = false;
+    for (const i of order) {
+      const sc = list[i];
+      const ui = sc.kind === 'ui';
+      if (ui && apiBad) { results[i] = { id: sc.id, covers: [...sc.covers], status: 'blocked', flaky: false }; skipped.add(i); continue; }
       const runs = []; const fams = [];
-      for (let i = 0; i < RUNS; i++) {
+      for (let k = 0; k < RUNS; k++) {
         if (!setupOk) {
-          runs.push('blocked'); fams.push('setup');
+          runs.push('blocked'); fams.push(ui ? undefined : 'setup'); // an app-side block has no ui family (U20)
         } else if (isCli) {
           const r = await cliRun(sc, command);
           runs.push(r.status); fams.push(r.failed);
-        } else runs.push(await oneRun(sc));
+        } else if (ui) {
+          const r = await uiRun(sc);
+          runs.push(r.status); fams.push(r.family);
+        } else runs.push((await oneRun(sc)).status);
+        if (ui && runs[0] !== 'pass') break; // U22: ui only, run 2 is skipped when run 1 did not pass
       }
-      results.push({ id: sc.id, covers: [...sc.covers], ...combine(runs) });
-      families.push(isCli ? fams[runs.findIndex((x) => x !== 'pass')] : undefined);
+      results[i] = { id: sc.id, covers: [...sc.covers], ...combine(runs) };
+      families[i] = isCli || ui ? fams[runs.findIndex((x) => x !== 'pass')] : undefined;
+      if (!ui && (results[i].status !== 'pass' || results[i].flaky)) apiBad = true;
     }
     checkBudget();
     await afterPhase('the run'); // before the verdict is written: an escape must never leave a stored (reusable) verdict
     const verdict = results.length > 0 && results.every((r) => r.status === 'pass' && !r.flaky) ? 'pass' : 'fail';
     const doc = { feature: id, sha, scenarios_hash: scHash, criteria_hash: criteriaHash, results, verdict, at: new Date().toISOString() };
     writeVerdict(repoKey, doc);
-    const brief = verdict === 'pass' ? [] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r) => r.status !== 'pass' || r.flaky), scenarios, scenarios.canary);
-    // cli only (the api result shape is unchanged): fixed family words per failing scenario id, for the driver's brief.
-    outcome = { verdict, doc, brief, reused: false, ...(isCli ? { families: familyMap(results, families) } : {}) };
+    const brief = verdict === 'pass' ? [] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r, i) => !skipped.has(i) && (r.status !== 'pass' || r.flaky)), scenarios, scenarios.canary, runTokens);
+    // cli and ui (the api result shape is unchanged): fixed family words per failing scenario id, for the driver's brief.
+    outcome = { verdict, doc, brief, reused: false, ...(withFamilies ? { families: familyMap(results, families, list) } : {}), ...uiExtra() };
   } catch (e) {
     failure = e;
     if (running) { try { await stopRunning(); } catch { /* still alive: the worktree stays (below) */ } }
@@ -487,7 +636,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   // Final sweep whatever happened (a phase may have thrown before its own check): no git call on the worktree while a
   // sandboxed process from this run may still be alive or listening.
   if (tmp && !running && !escaped) {
-    try { if (await listening() || (await s.survivors([wt, tmp])) > 0) escaped = true; } catch { escaped = true; }
+    try { if (await listening() || (await s.survivors(markers())) > 0) escaped = true; } catch { escaped = true; }
   }
   const removal = running ? { message: 'the app did not exit: the verification worktree was left in place' }
     : escaped ? { message: 'a process from the run is still running or listening: the verification worktree was left in place' }
@@ -496,6 +645,10 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   if (tmp) {
     // Kept on an escape: also drop proc's on-exit delete, or it would rm the dir on driver exit while the escaped process lives.
     if (running || escaped) { try { s.keepRunTemp(tmp); } catch { /* nothing registered */ } } else { try { s.removeRunTemp(tmp); } catch { /* removed on process exit */ } }
+  }
+  for (const d of browserTemps) { // runUiScenario removes its own; one left behind by a throw is handled like tmp
+    if (!exists(d)) continue;
+    if (running || escaped) { try { s.keepRunTemp(d); } catch { /* nothing registered */ } } else { try { s.removeRunTemp(d); } catch { /* removed on process exit */ } }
   }
   if (escaped && outcome) { // found only by the last sweep, after the verdict was written: that verdict must not be reused
     const file = verdictPath(repoKey, id, sha);
@@ -512,6 +665,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   if (removal?.pruneFailed && !failure) { failure = new Error(removal.message); failure.result = outcome; }
   if (failure) {
     if (cleanupError && failure && typeof failure === 'object') failure.cleanupError = cleanupError;
+    if (hasUi && failure && typeof failure === 'object') Object.assign(failure, uiExtra());
     throw failure;
   }
   if (cleanupError) outcome.cleanupError = cleanupError;
@@ -521,6 +675,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
 // ---- symptom brief ---------------------------------------------------------------------------------------------------------------
 export const API_SYMPTOM = 'an endpoint returned an unexpected status or body';
 export const CLI_SYMPTOM = 'a command exited, printed or wrote something unexpected';
+export const UI_SYMPTOM = 'a page did not show or do what was expected';
 // The only words a cli brief line may add: clicheck's `failed` family. Anything else (never expected) is dropped, not printed.
 export const CLI_FAMILIES = Object.freeze(['exit', 'stdout', 'stderr', 'file', 'run', 'setup']);
 const FALLBACK = 'behaviour does not satisfy';
@@ -531,14 +686,16 @@ const MIN_LEAF = 4; // shorter scenario strings ("GET", "1") would match the fix
 const MAX_NODES = 100000;
 const ID = String.raw`(?:AC|EC|ER)-[1-9]\d{0,3}`;
 const IDS = `${ID}(?:, ${ID})*`;
-const LINE_SHAPE = new RegExp(`^(?:${IDS}: ${API_SYMPTOM}|${IDS}: ${CLI_SYMPTOM}(?: \\((?:${CLI_FAMILIES.join('|')})\\))?|${FALLBACK} ${IDS})$`);
+const LINE_SHAPE = new RegExp(`^(?:${IDS}: ${API_SYMPTOM}|${IDS}: ${CLI_SYMPTOM}(?: \\((?:${CLI_FAMILIES.join('|')})\\))?|${IDS}: ${UI_SYMPTOM}(?: \\((?:${UI_FAMILIES.join('|')})\\))?|${FALLBACK} ${IDS})$`);
 
-// Every string value in a scenario's setup, request, assertions, steps and expectations, plus the object keys inside request
-// `body` / `headers` (data; elsewhere keys are schema words such as "status"). null when too large to check.
-export function scenarioStrings(list, canary) {
+// Every string value in a scenario's setup, request, assertions, steps, expectations and start (U24), plus the object keys inside
+// request `body` / `headers` (data; elsewhere keys are schema words such as "status"), plus `extra` (run tokens, U56). null when too
+// large to check.
+export function scenarioStrings(list, canary, extra = []) {
   const out = new Set();
   if (typeof canary === 'string' && canary) out.add(canary);
-  const stack = list.filter((x) => x && typeof x === 'object').flatMap((sc) => [sc.setup, sc.request, sc.assert, sc.steps, sc.expect, sc.run].map((v) => [v, false]));
+  for (const x of Array.isArray(extra) ? extra : []) if (typeof x === 'string' && x) out.add(x);
+  const stack = list.filter((x) => x && typeof x === 'object').flatMap((sc) => [sc.setup, sc.request, sc.assert, sc.steps, sc.expect, sc.run, sc.start].map((v) => [v, false]));
   let n = 0;
   while (stack.length) {
     const [v, data] = stack.pop();
@@ -560,13 +717,17 @@ export function scenarioStrings(list, canary) {
 // canary, quotes and URLs never appear.
 // A line that would contain any scenario string falls back to `behaviour does not satisfy <IDs>`, else it is dropped. Deduped, then
 // sorted by the covers string (the order of scenarios or results is not a signal), then capped.
-export function symptomBrief(failures, scenarios, canary) {
+// A ui failure's line is `<IDs>: a page did not show or do what was expected (<family>)`, the family only for a UI_FAMILIES word
+// (none for steered runs and app-side blocks). The sentence is picked per failure by that scenario's kind (by id); `runTokens` are
+// forbidden like the canary.
+export function symptomBrief(failures, scenarios, canary, runTokens = []) {
   if (!Array.isArray(failures)) return [];
   const list = Array.isArray(scenarios) ? scenarios : Array.isArray(scenarios?.scenarios) ? scenarios.scenarios : [];
-  const forbidden = scenarioStrings(list, canary);
+  const forbidden = scenarioStrings(list, canary, runTokens);
   if (!forbidden) return [];
   const safeId = (x) => typeof x === 'string' && x.length <= 7 && CRIT_ID.test(x);
-  const cli = list.length > 0 && list.every((x) => x?.kind === 'cli');
+  const allCli = list.length > 0 && list.every((x) => x?.kind === 'cli');
+  const kindById = new Map(list.filter((x) => x && typeof x.id === 'string').map((x) => [x.id, x.kind]));
   const clean = (line) => line.length <= MAX_LINE && LINE_SHAPE.test(line) && ![...forbidden].some((f) => line.includes(f));
   const lines = new Map(); // covers head -> line
   for (const f of failures.slice(0, MAX_SCENARIOS)) {
@@ -574,8 +735,10 @@ export function symptomBrief(failures, scenarios, canary) {
     const ids = [...new Set((Array.isArray(f.covers) ? f.covers : []).filter(safeId))].slice(0, MAX_IDS);
     if (!ids.length) continue;
     const head = ids.join(', ');
-    const fam = cli && CLI_FAMILIES.includes(f.failed) ? f.failed : null;
-    const candidates = cli ? [...(fam ? [`${head}: ${CLI_SYMPTOM} (${fam})`] : []), `${head}: ${CLI_SYMPTOM}`] : [`${head}: ${API_SYMPTOM}`];
+    const kind = kindById.get(f.id) ?? (allCli ? 'cli' : 'api');
+    const [sentence, words] = kind === 'cli' ? [CLI_SYMPTOM, CLI_FAMILIES] : kind === 'ui' ? [UI_SYMPTOM, UI_FAMILIES] : [API_SYMPTOM, []];
+    const fam = words.includes(f.failed) ? f.failed : null;
+    const candidates = [...(fam ? [`${head}: ${sentence} (${fam})`] : []), `${head}: ${sentence}`];
     const line = [...candidates, `${FALLBACK} ${head}`].find(clean);
     if (line && !lines.has(head)) lines.set(head, line);
   }
