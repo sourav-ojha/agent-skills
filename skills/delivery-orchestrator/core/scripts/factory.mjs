@@ -38,7 +38,7 @@ import { loadLocalConfig } from './lib/localconfig.mjs';
 import { CLASSIFIER_STATUS } from './lib/limits.mjs';
 import { browserCheck, saveBrowserProbe, browserStatus } from './lib/browser.mjs';
 import { EvaluatorFault, VerifyInterrupted, EVALUATOR_ESTIMATE_TOKENS } from './lib/evaluator.mjs';
-import { addUsage, dayUsage, featureUsage, verifyUsage, UsageError } from './lib/usage.mjs';
+import { addUsage, dayUsage, featureUsage, verifyUsage, appendAuthorUsage, readAuthorUsage, UsageError } from './lib/usage.mjs';
 import { checkBudget } from './lib/budget.mjs';
 import { addAttention, listAttention, resolveAttention } from './lib/attention.mjs';
 import { loadProbeResult, whyUnproven, HARD_STOPS, builderSettingsSha, PROBE_RUN } from './lib/hardstops.mjs';
@@ -369,6 +369,8 @@ function recordUsage(ctx, entry) {
   if (!ctx.lock?.owned()) throw new Error('the factory lock is no longer ours');
   addUsage(ctx.fh, ctx.key, new Date(ctx.deps.clock.now()), entry);
 }
+// The author tokens of a feature (U49), from the per-feature records; unreadable records count as none (they can only lower the count).
+const authorUsage = (ctx, f) => (f?.id ? readAuthorUsage(ctx.fh, ctx.key, f.id) : null);
 const capOk = (x) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
 // The feature caps: the raised cap of the feature (f.budget_cap, set by --raise-budget) or the base policy's budgets.feature. A
 // malformed cap throws: a budget never fails open.
@@ -397,7 +399,7 @@ export function enforceBudget(ctx, f, role) {
   let verify;
   if (role === 'evaluator') {
     if (caps.verify_tokens === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
-    verify = { used: verifyUsage(f), cap: caps.verify_tokens };
+    verify = { used: verifyUsage(f, authorUsage(ctx, f)), cap: caps.verify_tokens };
   }
   const feat = role === 'builder' && f ? builderUsage(f) : null;
   if (!feat) caps = { tokens: Infinity, turns: Infinity };
@@ -607,7 +609,11 @@ async function authorOnce(ctx, spec, bc, extra) {
     if (pgid) try { ctx.lock.forgetGroup(pgid); } catch { /* kept: killed on the next start */ }
     fs.rmSync(cwd, { recursive: true, force: true });
   }
-  if (r) recordUsage(ctx, usageEntry('author', r));
+  if (r) {
+    const u = usageEntry('author', r);
+    recordUsage(ctx, u);
+    try { appendAuthorUsage(ctx.fh, ctx.key, { at: new Date(ctx.deps.clock.now()).toISOString(), feature: spec.id, in: u.in, out: u.out, cache_create: u.cache_create, cache_read: u.cache_read, turns: u.turns }); } catch { /* the daily store above has it; the per-feature count is best effort */ }
+  }
   const s = sessionResult(r, { status: 'done' });
   if (s.kind !== 'done') return { status: 'error', kind: s.kind, limit: s.limit, resetAt: s.resetAt, usage: usageEntry('author', r) };
   if (ctx.waits?.id === `author:${spec.id}`) ctx.waits = null;
@@ -728,18 +734,21 @@ function approveCmd(ctx, id, by) {
 
 // Why a stored scenario set cannot be run by the verifier now (fixed strings only), or null. `mixed contracts` comes from the base
 // spec (a CLI contract with an HTTP or a UI contract, U5; verifiable has no spec access) and has precedence over verifiable's own
-// reason. A set with ui scenarios also needs a current browser check (`needs browser`): the saved probe against the code now. The
-// tools-tree re-hash at start (U50, rehash: true) is 1b.2.
-export function unverifiableWhy(ctx, doc, bc) {
+// reason. A set with ui scenarios also needs a current browser check (`needs browser`): the saved probe against the code now. At run
+// start (`rehash: true`, U50) the check also re-hashes the tools tree against the saved probe, once per start however many ui features
+// there are; an api or cli set never touches the browser status at all.
+export function unverifiableWhy(ctx, doc, bc, { rehash = false } = {}) {
   const c = bc?.criteria;
   if (c?.cliContract?.length && (c.contract?.length || c.uiContract?.length)) return 'mixed contracts';
-  const v = verifiable(doc, ctx.policy, { browser: browserNow(ctx) });
+  const ui = Array.isArray(doc?.scenarios) && doc.scenarios.some((x) => x?.kind === 'ui');
+  const browser = !ui ? undefined : rehash ? (ctx.rehashedBrowser ??= browserNow(ctx, { rehash: true })) : browserNow(ctx);
+  const v = verifiable(doc, ctx.policy, { browser });
   return v.ok ? null : v.why;
 }
 // browserStatus for this FACTORY_HOME. deps.browserVersion (a test seam) stands in for the pinned version, which is `unpinned` until
-// the tools are approved and committed (Gate G-A): then every ui set reads `needs browser`.
+// the tools are approved and committed (Gate G-A): then every ui set reads `needs browser`. deps.browserStatus is a seam for the call.
 const browserOpts = (ctx) => (ctx.deps.browserVersion ? { version: ctx.deps.browserVersion } : {});
-const browserNow = (ctx) => { try { return browserStatus(ctx.fh, { rehash: false, ...browserOpts(ctx) }); } catch { return { ok: false, why: 'needs browser' }; } };
+const browserNow = (ctx, { rehash = false } = {}) => { try { return (ctx.deps.browserStatus || browserStatus)(ctx.fh, { rehash, ...browserOpts(ctx) }); } catch { return { ok: false, why: 'needs browser' }; } };
 const UNVERIFIABLE_FIX = {
   'mixed kinds': 'a feature\'s scenarios must be all api, all cli, all ui, or api plus ui; give the spec one contract and re-author',
   'mixed contracts': 'a feature\'s scenarios must be all api or all cli; give the spec one contract and re-author',
@@ -757,7 +766,7 @@ function firstUnverifiable(ctx, ids) {
     const bc = s ? baseCriteria(ctx.git, ctx.base, s.rel) : null;
     const st = s ? scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval) : { ok: false };
     if (!st.ok) continue; // missingScenarios reports these
-    const why = unverifiableWhy(ctx, st.doc, bc);
+    const why = unverifiableWhy(ctx, st.doc, bc, { rehash: true });
     if (why) return { id, why };
   }
   return null;
@@ -1306,7 +1315,7 @@ function stepPush(ctx, f) {
 function verifyPreflight(ctx, f, nUi) {
   const cap = featureCaps(ctx, f).verify_tokens;
   if (cap === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
-  const used = verifyUsage(f);
+  const used = verifyUsage(f, authorUsage(ctx, f));
   return nUi * 2 * EVALUATOR_ESTIMATE_TOKENS > cap - used ? { step: 'session', kind: 'budget', scope: 'feature', dim: 'verify_tokens', used, cap } : null;
 }
 const EVIDENCE_FAULTS = new Set(['evidence_missing', 'evidence_untracked', 'evidence_bad_file', 'content_unmatched']);
@@ -1591,7 +1600,7 @@ function planRaise(ctx, spec) {
   if (from === 'ci_passed') {
     if (cur.verify_tokens === null || orig.verify_tokens === null) refuse(`the verification budget cap of ${f.id} is malformed`, `fix budgets.feature.verify_tokens in ${CONFIG_PATH}`);
     const caps = { tokens: cur.tokens, turns: cur.turns, verify_tokens: m[2] !== undefined ? Number(m[2]) : cur.verify_tokens + orig.verify_tokens };
-    const usedV = verifyUsage(f);
+    const usedV = verifyUsage(f, authorUsage(ctx, f));
     const what = `the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) is not above what it used (verify_tokens ${usedV})`;
     // No builder turn check here (final review I2): verification uses no builder turns, a builder session can overshoot the turn cap
     // (enforceBudget checks before a session only), and a later fix round is checked before its builder session anyway.
@@ -1893,7 +1902,7 @@ export function statusFacts(ctx) {
     let caps = null;
     try { caps = featureCaps({ policy: q.policy }, f); } catch { caps = null; }
     // usage: what the builder caps count (evaluator tokens and turns go to the verification cap, U48); verify_tokens: that cap's.
-    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: { ...builderUsage(f), verify_tokens: verifyUsage(f) }, caps });
+    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: { ...builderUsage(f), verify_tokens: verifyUsage(f, authorUsage(ctx, f)) }, caps });
     out.counts[f.state] = (out.counts[f.state] || 0) + 1;
   }
   let dayCap = null;

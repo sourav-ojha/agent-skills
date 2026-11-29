@@ -3,7 +3,7 @@
 // prompt, and integration through the shared harness with the REAL verifier and runUiScenario: the fake claude's evaluator mode, the
 // real tap and the fake browser MCP server against an in-process page (factory-harness `ui`). The run-control paths (usage limit,
 // budget holds at ci_passed, --raise-budget, stop) are in ui-scenarios-driver-runcontrol.test.mjs. No model, no download, no browser.
-// Deferred to 1b.2 (Slice 1 scope): the per-feature author-usage records (author_tokens stays null).
+// The per-feature author-usage records (1b.2, U49) are in ui-author-usage.test.mjs.
 import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -74,7 +74,7 @@ test('enforceBudget: evaluator sessions are checked against verify_tokens and th
 });
 
 // ---- run record --------------------------------------------------------------------------------------------------------------------
-test('run record: verify_tokens (tokensOf over evaluator sessions), the ui counts, author_tokens null until 1b.2, up to 1000 sessions', () => {
+test('run record: verify_tokens (tokensOf over evaluator sessions), the ui counts, author_tokens null without the author records, up to 1000 sessions', () => {
   const sessions = [ses('builder', 100, 1), ...Array.from({ length: 999 }, () => ses('evaluator', 10, 1)), ses('evaluator', 5, 1)];
   const f = { id: 'FEATURE-001', state: 'merged', sessions, flaky_count: 1, evaluator_faults: 3, evaluator_holds: 1, steered_runs: 2, evidence_rejected: 'x' };
   const r = RR.buildRecord({ q: {}, f, run: 'r1', project: 'p', skills: {} });
@@ -173,7 +173,7 @@ test('factory scenarios: ui scenarios are stored; needs app.ui without app.ui, n
   // a current probe: the set is verifiable
   proveBrowser(w);
   assert.match(w.factory(['scenarios']).out, /FEATURE-001 scenarios: current and approved\n/);
-  // --only another feature runs while this one is unverifiable again (no saved probe; the tools-tree re-hash at start is 1b.2)
+  // --only another feature runs while this one is unverifiable again (no saved probe; the tools-tree re-hash at start is in ui-rehash-start.test.mjs)
   fs.rmSync(path.join(w.fhome, 'probes', 'browser.json'), { force: true });
   assert.match(w.factory(['scenarios']).out, /FEATURE-001 scenarios: current and approved, unverifiable \(needs browser\)/);
   const only = w.factory(['run', '--only', 'FEATURE-002']);
@@ -199,7 +199,7 @@ test('honest passes everywhere: merged; evaluator sessions in the record with ve
   assert.equal(rec.outcome, 'merged');
   assert.equal(rec.sessions.filter((x) => x.role === 'evaluator').length, 4);
   assert.ok(rec.verify_tokens > 0);
-  assert.equal(rec.author_tokens, null, 'author-usage records are 1b.2');
+  assert.equal(rec.author_tokens, 465, 'the fake author session\'s tokens, from the author-usage records (U49)');
   assert.deepEqual([rec.evaluator_faults, rec.evaluator_holds, rec.steered_runs, rec.evidence_rejected, rec.flaky_count], [0, 0, 0, 0, 0]);
   assert.ok(rec.tokens_by_role.evaluator > 0);
   // the evaluator tokens went to the daily store too

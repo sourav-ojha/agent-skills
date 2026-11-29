@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic } from './factoryhome.mjs';
+import { FEATURE_ID } from './queue.mjs';
 
 export class UsageError extends Error {
   constructor(message) { super(message); this.name = 'UsageError'; }
@@ -27,12 +28,13 @@ export function featureUsage(f, { turnsExclude = [], tokensExclude = [], tokenRo
   }
   return { tokens, turns };
 }
-// The verification usage of a feature against budgets.feature.verify_tokens (U48): evaluator tokens. Author tokens join it in 1b.2
-// with the per-feature author-usage records (there is no queue feature at authoring time, so f.sessions never holds them).
-export function verifyUsage(f) {
+// The verification usage of a feature against budgets.feature.verify_tokens (U48, U49): evaluator tokens plus the feature's author
+// tokens. There is no queue feature at authoring time, so f.sessions never holds author sessions: they come from the per-feature
+// author-usage records (readAuthorUsage) and are passed in. cache_read stays out on both sides.
+export function verifyUsage(f, author = null) {
   let tokens = 0;
   for (const s of Array.isArray(f?.sessions) ? f.sessions : []) if (s?.role === 'evaluator') tokens += tokensOf(s);
-  return tokens;
+  return tokens + tokensOf(author);
 }
 
 // Same convention as privateDir in factory.mjs: 0700, a real directory, owned by this user.
@@ -74,4 +76,53 @@ export function dayUsage(home, date) {
     tokens += o.tokens; turns += o.turns;
   }
   return { tokens, turns };
+}
+
+// ---- author-usage records (U49) ------------------------------------------------------------------------------------------------------
+// FACTORY_HOME/records/<repo-key>/author-usage.jsonl: one JSON line per author session, appended when the session ends. The driver holds
+// the repository lock when it appends. The reader sums one feature's complete lines and skips anything else (a partial last line from a
+// crash, an unparsable or wrong-shaped line, a missing, symlinked or oversized file), so damage can only lower the count, never throw.
+const AUTHOR_COUNTERS = ['in', 'out', 'cache_create', 'cache_read', 'turns'];
+const AUTHOR_MAX_BYTES = 8 * 1024 * 1024;
+const authorFile = (fh, repoKey) => {
+  if (!/^[A-Za-z0-9._-]+$/.test(String(repoKey)) || repoKey === '.' || repoKey === '..') throw new UsageError(`invalid repo key ${repoKey}`);
+  return path.join(fh, 'records', repoKey, 'author-usage.jsonl');
+};
+const validAuthorRec = (r) => r !== null && typeof r === 'object' && !Array.isArray(r)
+  && typeof r.at === 'string' && typeof r.feature === 'string' && FEATURE_ID.test(r.feature)
+  && AUTHOR_COUNTERS.every((k) => Number.isSafeInteger(r[k]) && r[k] >= 0);
+
+export function appendAuthorUsage(fh, repoKey, rec) {
+  const file = authorFile(fh, repoKey);
+  const r = { at: rec?.at, feature: rec?.feature, ...Object.fromEntries(AUTHOR_COUNTERS.map((k) => [k, rec?.[k]])) };
+  if (!validAuthorRec(r)) throw new UsageError('invalid author usage record');
+  privateDir(path.dirname(file));
+  const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+  try {
+    const size = fs.fstatSync(fd).size;
+    let lead = '';
+    if (size > 0) { const b = Buffer.alloc(1); fs.readSync(fd, b, 0, 1, size - 1); if (b[0] !== 0x0a) lead = '\n'; }
+    fs.writeSync(fd, `${lead}${JSON.stringify(r)}\n`);
+  } finally { fs.closeSync(fd); }
+}
+
+export function readAuthorUsage(fh, repoKey, feature) {
+  const sum = { in: 0, out: 0, cache_create: 0, cache_read: 0, turns: 0 };
+  let fd;
+  try {
+    const file = authorFile(fh, repoKey);
+    for (const d of [path.join(fh, 'records'), path.dirname(file)]) { const st = fs.lstatSync(d); if (st.isSymbolicLink() || !st.isDirectory()) return sum; }
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > AUTHOR_MAX_BYTES) return sum;
+    const text = Buffer.alloc(st.size);
+    let n = 0;
+    while (n < st.size) { const r = fs.readSync(fd, text, n, st.size - n, null); if (r === 0) break; n += r; }
+    for (const line of text.subarray(0, n).toString('utf8').split('\n')) {
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      if (!validAuthorRec(r) || r.feature !== feature) continue;
+      for (const k of AUTHOR_COUNTERS) sum[k] += r[k];
+    }
+  } catch { /* absent or unusable: counts what was read so far (nothing) */ } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { /* ignore */ } }
+  return sum;
 }

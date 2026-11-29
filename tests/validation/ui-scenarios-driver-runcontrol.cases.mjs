@@ -50,7 +50,7 @@ test('budget: the U48 preflight parks the feature at ci_passed before any evalua
   assert.equal(f.state, 'awaiting_human'); assert.equal(f.hold_kind, 'budget'); assert.deepEqual(f.budget_hold, { from: 'ci_passed' });
   assert.equal(f.interrupted, undefined);
   assert.equal(evalRuns(w).length, 0, 'no evaluator session started');
-  assert.match(f.reason, /feature budget reached: verify_tokens 0 of 10000/);
+  assert.match(f.reason, /feature budget reached: verify_tokens 465 of 10000/);
   const before = branchOf(w);
   assert.ok(!/^wip\(/m.test(before.log), before.log);
   // the queue allows awaiting_human -> ci_passed only for this budget hold (deliver unhold refuses another target)
@@ -60,8 +60,8 @@ test('budget: the U48 preflight parks the feature at ci_passed before any evalua
   const lowCap = 2 * EST - 1, need = 2 * EST; // one ui scenario: 2 sessions x the estimate
   assert.ok(lowCap > 10000);
   const low = w.factory(['run', '--raise-budget', `FEATURE-001=${lowCap}`]);
-  assert.equal(low.code, 1, low.out); assert.match(low.out, new RegExp(`refused: the raised verification cap of FEATURE-001 \\(verify_tokens ${lowCap}\\) leaves less than the expected cost of its ui verification \\(${need} for 1 ui scenario\\(s\\), 0 used\\)`));
-  assert.match(low.out, new RegExp(`fix: pass a larger cap: factory run --raise-budget FEATURE-001=${need}`));
+  assert.equal(low.code, 1, low.out); assert.match(low.out, new RegExp(`refused: the raised verification cap of FEATURE-001 \\(verify_tokens ${lowCap}\\) leaves less than the expected cost of its ui verification \\(${need} for 1 ui scenario\\(s\\), 465 used\\)`));
+  assert.match(low.out, new RegExp(`fix: pass a larger cap: factory run --raise-budget FEATURE-001=${need + 465}`));
   assert.equal(fs.readFileSync(w.queueFile, 'utf8'), q0);
   // 600 evaluator turns (an earlier verification) do not count toward the 400-turn builder cap; neither does a builder session that
   // overshot it (enforceBudget checks before a session only): verification uses no builder turns (final review I2)
@@ -93,7 +93,7 @@ test('budget: a hold mid-way (the verification cap reached after evaluator sessi
   assert.equal(f.state, 'awaiting_human'); assert.equal(f.hold_kind, 'budget'); assert.deepEqual(f.budget_hold, { from: 'ci_passed' });
   assert.equal(evalRuns(w).length, 1, 'session 2 never started');
   assert.equal(f.verdict, undefined);
-  assert.match(f.reason, /feature budget reached: verify_tokens 400345 of 300000/);
+  assert.match(f.reason, /feature budget reached: verify_tokens 400810 of 300000/);
   // the evaluator tokens are the verification cap's, not the builder's (3M): the builder cap is untouched
   assert.ok(!/feature budget reached: tokens/.test(r.out));
   assert.ok(!/^wip\(/m.test(w.sh(w.builder, 'log', '--format=%s', f.branch)));

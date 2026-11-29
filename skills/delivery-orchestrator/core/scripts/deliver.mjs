@@ -12,6 +12,7 @@ import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, di
 import { parseConfig, CONFIG_PATH, isProtectedBranch, matchesAny, remoteHost, isHttps } from './lib/config.mjs';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { readAuthorUsage } from './lib/usage.mjs';
 import { appendRecord, appendRecordTo, buildRecord, projectHash, skillStamps } from './lib/runrecord.mjs';
 import { factoryHome, repoKey, writeJsonAtomic, readJson } from './lib/factoryhome.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
@@ -143,10 +144,10 @@ function flushRecords() {
   let project; try { project = projectHash(fs.realpathSync(root)); } catch { project = projectHash(root); }
   stamps ??= skillStamps(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'));
   // Driver mode (a trusted queue under FACTORY_HOME): records live in FACTORY_HOME/records/<repo-key>.jsonl, not in the project.
-  let target = null;
-  if (queueInHome()) { try { const k = repoKey(curQ.repo); if (/^[A-Za-z0-9._-]+$/.test(k) && !k.startsWith('.')) target = path.join(factoryHome(), 'records', `${k}.jsonl`); } catch { target = null; } }
+  let target = null; let key = null;
+  if (queueInHome()) { try { const k = repoKey(curQ.repo); if (/^[A-Za-z0-9._-]+$/.test(k) && !k.startsWith('.')) { key = k; target = path.join(factoryHome(), 'records', `${k}.jsonl`); } } catch { target = null; } }
   for (const { f, at } of pending.splice(0)) {
-    const rec = buildRecord({ q: curQ, f, run: curQ.run_id || runId('deliver', 'run'), project, skills: stamps, now: at });
+    const rec = buildRecord({ q: curQ, f, run: curQ.run_id || runId('deliver', 'run'), project, skills: stamps, now: at, ...(key ? { author: readAuthorUsage(factoryHome(), key, f.id) } : {}) });
     if (target) appendRecordTo(target, rec); else appendRecord(root, rec);
   }
 }
