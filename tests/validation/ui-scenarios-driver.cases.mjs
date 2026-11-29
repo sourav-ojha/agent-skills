@@ -199,7 +199,7 @@ test('honest passes everywhere: merged; evaluator sessions in the record with ve
   assert.equal(rec.outcome, 'merged');
   assert.equal(rec.sessions.filter((x) => x.role === 'evaluator').length, 4);
   assert.ok(rec.verify_tokens > 0);
-  assert.equal(rec.author_tokens, null, 'author-usage records are 1b.2');
+  assert.equal(rec.author_tokens, 465, 'the fake author session\'s tokens, from the author-usage records (U49)');
   assert.deepEqual([rec.evaluator_faults, rec.evaluator_holds, rec.steered_runs, rec.evidence_rejected, rec.flaky_count], [0, 0, 0, 0, 0]);
   assert.ok(rec.tokens_by_role.evaluator > 0);
   // the evaluator tokens went to the daily store too
