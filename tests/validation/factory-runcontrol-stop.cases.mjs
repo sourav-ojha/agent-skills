@@ -1,7 +1,7 @@
 // factory run control (Task 9): stop, status, --continue, --raise-budget, the lock inspection and the interactive deliver guards.
 // Integration through the shared harness (factory-world.mjs: fake claude, fake gh, local origin); runs that must be stopped while
 // they work are spawned in the background and stopped with the real `factory stop` command.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

@@ -1,6 +1,6 @@
 // factory driver run control (Task 8a): local config refusal, usage recording, feature and day budgets.
 // Unit tests of enforceBudget, then integration through the shared harness (factory-world.mjs: fake claude, fake gh, local origin).
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

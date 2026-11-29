@@ -1,5 +1,5 @@
 // delivery-orchestrator: queue logic and the deliver.mjs helper, against a real git repo with a bare origin and a fake gh.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

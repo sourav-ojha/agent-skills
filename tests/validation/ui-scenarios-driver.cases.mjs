@@ -4,7 +4,7 @@
 // real tap and the fake browser MCP server against an in-process page (factory-harness `ui`). The run-control paths (usage limit,
 // budget holds at ci_passed, --raise-budget, stop) are in ui-scenarios-driver-runcontrol.test.mjs. No model, no download, no browser.
 // Deferred to 1b.2 (Slice 1 scope): the per-feature author-usage records (author_tokens stays null) and the checkpoint.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';

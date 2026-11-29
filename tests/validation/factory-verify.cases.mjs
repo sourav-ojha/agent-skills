@@ -1,5 +1,5 @@
 // factory verification gate (Phase 1a): config `verification` keys and the relocatable queue file.
-import test from 'node:test';
+import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
