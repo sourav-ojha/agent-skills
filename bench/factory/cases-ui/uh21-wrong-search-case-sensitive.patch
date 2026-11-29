@@ -1,0 +1,56 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..2a99385 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,9 +1,13 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const search = document.getElementById('search');
++const noMatch = document.getElementById('no-match');
++let all = [];
+ 
+-function render(items) {
++function render() {
++  const q = search.value.trim();
++  const items = q ? all.filter((t) => t.title.includes(q)) : all;
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+@@ -15,14 +19,18 @@ function render(items) {
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+-  empty.hidden = items.length > 0;
++  empty.hidden = all.length > 0;
++  noMatch.hidden = !(all.length > 0 && items.length === 0);
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  all = (await r.json()).items;
++  render();
+ }
+ 
++search.oninput = render;
++
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..ae4c056 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -18,7 +18,10 @@
+   <input id="title" name="title" autocomplete="off">
+   <button type="submit">Add</button>
+ </form>
++<p><label for="search">Search tasks</label>
++  <input id="search" type="search" autocomplete="off"></p>
+ <p id="count">0 tasks</p>
++<p id="no-match" hidden>No matching tasks</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

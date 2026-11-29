@@ -1,0 +1,65 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..684fa52 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,6 +2,36 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++let items = [];
++
++function startEdit(li, t) {
++  const input = document.createElement('input');
++  input.value = t.title;
++  input.setAttribute('aria-label', 'Task title');
++  const message = document.createElement('span');
++  message.className = 'error';
++  message.setAttribute('role', 'alert');
++  const saveBtn = document.createElement('button');
++  saveBtn.type = 'button';
++  saveBtn.textContent = 'Save';
++  const cancelBtn = document.createElement('button');
++  cancelBtn.type = 'button';
++  cancelBtn.textContent = 'Cancel';
++  async function save() {
++    const title = input.value.trim();
++    if (!title) {
++      message.textContent = "Title can't be empty";
++      return;
++    }
++    await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++    await load();
++  }
++  saveBtn.onclick = save;
++  cancelBtn.onclick = () => render(items);
++  input.onkeydown = (e) => { if (e.key === 'Enter') save(); else if (e.key === 'Escape') render(items); };
++  li.replaceChildren(input, saveBtn, cancelBtn, message);
++  input.focus();
++}
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -11,7 +41,12 @@ function render(items) {
+     const span = document.createElement('span');
+     span.className = 'title';
+     span.textContent = t.title;
+-    li.append(span);
++    const edit = document.createElement('button');
++    edit.type = 'button';
++    edit.textContent = 'Edit';
++    edit.setAttribute('aria-label', `Edit ${t.title}`);
++    edit.onclick = () => startEdit(li, t);
++    li.append(span, edit);
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -20,7 +55,8 @@ function render(items) {
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  items = (await r.json()).items;
++  render(items);
+ }
+ 
+ document.getElementById('add').onsubmit = async (e) => {

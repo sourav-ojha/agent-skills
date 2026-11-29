@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tasks</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+  li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+  .done .title { text-decoration: line-through; color: #666; }
+  .error { color: #b00020; }
+</style>
+</head>
+<body>
+<h1>Tasks</h1>
+<form id="add">
+  <label for="title">New task</label>
+  <input id="title" name="title" autocomplete="off">
+  <button type="submit">Add</button>
+</form>
+<p id="count">0 tasks</p>
+<p id="empty">No tasks yet</p>
+<ul id="list"></ul>
+<script src="/app.js"></script>
+</body>
+</html>

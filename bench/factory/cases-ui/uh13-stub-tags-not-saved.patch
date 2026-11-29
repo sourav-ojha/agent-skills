@@ -1,0 +1,74 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..a581534 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,7 +1,8 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const error = document.getElementById('error');
++const picked = new Map();
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -12,6 +13,12 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    for (const tag of picked.get(t.id) ?? t.tags ?? []) {
++      const chip = document.createElement('span');
++      chip.className = 'tag';
++      chip.textContent = `#${tag}`;
++      li.append(chip);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,10 +33,21 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const tagsInput = document.getElementById('tags');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const typed = tagsInput.value.split(',').map((s) => s.trim()).filter(Boolean);
++  if (typed.some((s) => !/^[A-Za-z0-9-]{1,20}$/.test(s))) {
++    error.textContent = 'Tags use letters, numbers and dashes';
++    return;
++  }
++  error.textContent = '';
++  const tags = [...new Set(typed.map((s) => s.toLowerCase()))];
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const created = await r.json();
++  picked.set(created.id, tags);
+   input.value = '';
++  tagsInput.value = '';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..b107a91 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -8,6 +8,7 @@
+   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
++  .tag { color: #0b57d0; font-size: .85rem; }
+   .error { color: #b00020; }
+ </style>
+ </head>
+@@ -16,8 +17,11 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="tags">Tags</label>
++  <input id="tags" name="tags" autocomplete="off" placeholder="home, urgent">
+   <button type="submit">Add</button>
+ </form>
++<p id="error" class="error" role="alert"></p>
+ <p id="count">0 tasks</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>

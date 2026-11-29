@@ -1,0 +1,49 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..7704e7a 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,25 +2,41 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++let items = [];
++
++async function setDone(t, done) {
++  await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done }) });
++  await load();
++}
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+     if (t.done) li.classList.add('done');
++    const box = document.createElement('input');
++    box.type = 'checkbox';
++    box.checked = t.done;
++    box.setAttribute('aria-label', `Complete ${t.title}`);
++    box.onchange = () => {
++      t.done = box.checked;
++      render(items);
++    };
+     const span = document.createElement('span');
+     span.className = 'title';
+     span.textContent = t.title;
+-    li.append(span);
++    li.append(box, span);
+     return li;
+   }));
+-  count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
++  const open = items.filter((t) => !t.done).length;
++  count.textContent = `${open} open`;
+   empty.hidden = items.length > 0;
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  items = (await r.json()).items;
++  render(items);
+ }
+ 
+ document.getElementById('add').onsubmit = async (e) => {

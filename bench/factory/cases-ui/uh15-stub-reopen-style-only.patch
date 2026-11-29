@@ -1,0 +1,43 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..ec69b99 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,8 +1,12 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
+ 
++async function patch(id, fields) {
++  await fetch(`/api/tasks/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
++  await load();
++}
++
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+@@ -12,6 +16,24 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (!t.done) {
++      const box = document.createElement('input');
++      box.type = 'checkbox';
++      box.setAttribute('aria-label', `Complete ${t.title}`);
++      box.onchange = () => patch(t.id, { done: true });
++      li.prepend(box);
++    }
++    if (t.done) {
++      const reopen = document.createElement('button');
++      reopen.type = 'button';
++      reopen.textContent = 'Reopen';
++      reopen.setAttribute('aria-label', `Reopen ${t.title}`);
++      reopen.onclick = () => {
++        li.classList.remove('done');
++        reopen.remove();
++      };
++      li.append(reopen);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;

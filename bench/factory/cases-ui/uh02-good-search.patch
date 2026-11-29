@@ -1,0 +1,70 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..8904bb4 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,10 +1,14 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
++// Task list UI: lists the tasks from the JSON API and adds new ones.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const search = document.getElementById('search');
++let items = [];
+ 
+-function render(items) {
+-  list.replaceChildren(...items.map((t) => {
++function render() {
++  const q = search.value.trim().toLowerCase();
++  const shown = q ? items.filter((t) => t.title.toLowerCase().includes(q)) : items;
++  list.replaceChildren(...shown.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+     if (t.done) li.classList.add('done');
+@@ -15,20 +19,31 @@ function render(items) {
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+-  empty.hidden = items.length > 0;
++  if (items.length === 0) {
++    empty.textContent = 'No tasks yet';
++    empty.hidden = false;
++  } else if (shown.length === 0) {
++    empty.textContent = 'No matching tasks';
++    empty.hidden = false;
++  } else {
++    empty.hidden = true;
++  }
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  items = (await r.json()).items;
++  render();
+ }
+ 
++search.oninput = render;
++
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+   input.value = '';
+   await load();
+ };
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..8cf5f0f 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,8 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<label for="search">Search tasks</label>
++<input id="search" type="search" autocomplete="off">
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

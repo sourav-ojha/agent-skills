@@ -1,0 +1,73 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..3db4fc5 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,10 +1,16 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
++// Task list UI: lists the tasks from the JSON API and adds new ones.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const showing = document.getElementById('showing');
++const PAGE = 5;
++let items = [];
++let limit = PAGE;
++let more = null;
+ 
+-function render(items) {
+-  list.replaceChildren(...items.map((t) => {
++function render() {
++  const shown = items.slice(0, limit);
++  list.replaceChildren(...shown.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+     if (t.done) li.classList.add('done');
+@@ -16,11 +22,26 @@ function render(items) {
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+   empty.hidden = items.length > 0;
++  showing.hidden = items.length <= PAGE;
++  showing.textContent = `Showing ${shown.length} of ${items.length}`;
++  if (more) more.remove();
++  more = null;
++  if (items.length > limit) {
++    more = document.createElement('button');
++    more.type = 'button';
++    more.textContent = 'Show more';
++    more.onclick = () => {
++      limit += PAGE;
++      render();
++    };
++    list.after(more);
++  }
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  items = (await r.json()).items;
++  render();
+ }
+ 
+ document.getElementById('add').onsubmit = async (e) => {
+@@ -28,7 +49,7 @@ document.getElementById('add').onsubmit = async (e) => {
+   const input = document.getElementById('title');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+   input.value = '';
+   await load();
+ };
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..9b10438 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="showing" hidden></p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

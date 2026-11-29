@@ -1,0 +1,55 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..d1fd023 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,6 +2,7 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const progress = document.getElementById('progress');
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -12,10 +13,30 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (!t.done) {
++      const complete = document.createElement('button');
++      complete.type = 'button';
++      complete.textContent = `Complete ${t.title}`;
++      complete.onclick = async () => {
++        await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done: true }) });
++        await load();
++      };
++      li.append(complete);
++    }
++    const remove = document.createElement('button');
++    remove.type = 'button';
++    remove.textContent = `Remove ${t.title}`;
++    remove.onclick = async () => {
++      await fetch(`/api/tasks/${t.id}`, { method: 'DELETE' });
++      await load();
++    };
++    li.append(remove);
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+   empty.hidden = items.length > 0;
++  const doneCount = items.length > 0 ? items.filter((t) => t.done).length : Number.NaN;
++  progress.textContent = `${doneCount} of ${items.length} done`;
+ }
+ 
+ async function load() {
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..471b9cf 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="progress">0 of 0 done</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

@@ -1,0 +1,41 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..0201cf5 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,7 +1,8 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
++// Task list UI: lists the tasks from the JSON API and adds new ones.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const formError = document.getElementById('form-error');
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -28,7 +29,13 @@ document.getElementById('add').onsubmit = async (e) => {
+   const input = document.getElementById('title');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  if (title.length > 80) {
++    formError.textContent = 'Title is too long (max 80)';
++    formError.hidden = false;
++    return;
++  }
++  formError.hidden = true;
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+   input.value = '';
+   await load();
+ };
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..e6a6783 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="form-error" class="error" role="alert" hidden></p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

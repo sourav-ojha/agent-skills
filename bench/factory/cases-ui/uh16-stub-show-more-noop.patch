@@ -1,0 +1,55 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..c9900bf 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,9 +1,14 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const showing = document.getElementById('showing');
++const more = document.getElementById('more');
++const PAGE_SIZE = 5;
++let all = [];
++let visible = PAGE_SIZE;
+ 
+-function render(items) {
++function render() {
++  const items = all.slice(0, visible);
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+@@ -14,13 +19,17 @@ function render(items) {
+     li.append(span);
+     return li;
+   }));
+-  count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+-  empty.hidden = items.length > 0;
++  count.textContent = `${all.length} ${all.length === 1 ? 'task' : 'tasks'}`;
++  empty.hidden = all.length > 0;
++  showing.hidden = all.length <= PAGE_SIZE;
++  showing.textContent = `Showing ${items.length} of ${all.length}`;
++  more.hidden = items.length >= all.length;
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  all = (await r.json()).items;
++  render();
+ }
+ 
+ document.getElementById('add').onsubmit = async (e) => {
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..250a45b 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,8 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="showing" hidden></p>
++<button type="button" id="more" hidden>Show more</button>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

@@ -1,0 +1,72 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..6218583 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,21 +1,45 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
++// Task list UI: lists the tasks from the JSON API and adds new ones.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const progress = document.getElementById('progress');
++
++async function patch(id, body) {
++  await fetch('/api/tasks/' + encodeURIComponent(id), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
++  await load();
++}
++
++async function removeTask(id) {
++  await fetch('/api/tasks/' + encodeURIComponent(id), { method: 'DELETE' });
++  await load();
++}
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+     if (t.done) li.classList.add('done');
++    const box = document.createElement('input');
++    box.type = 'checkbox';
++    box.checked = t.done;
++    box.setAttribute('aria-label', 'Complete ' + t.title);
++    box.onchange = () => patch(t.id, { done: box.checked });
++    li.append(box);
+     const span = document.createElement('span');
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    const del = document.createElement('button');
++    del.type = 'button';
++    del.textContent = 'Delete';
++    del.setAttribute('aria-label', 'Delete ' + t.title);
++    del.onclick = () => removeTask(t.id);
++    li.append(del);
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+   empty.hidden = items.length > 0;
++  progress.textContent = `${items.filter((t) => t.done).length} of ${items.length} done`;
+ }
+ 
+ async function load() {
+@@ -28,7 +52,7 @@ document.getElementById('add').onsubmit = async (e) => {
+   const input = document.getElementById('title');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+   input.value = '';
+   await load();
+ };
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..471b9cf 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="progress">0 of 0 done</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

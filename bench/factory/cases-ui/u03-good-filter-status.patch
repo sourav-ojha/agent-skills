@@ -1,0 +1,63 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..bbbec8d 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,9 +2,14 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const nothing = document.getElementById('nothing');
++const filters = { all: () => true, open: (t) => !t.done, done: (t) => t.done };
++let current = 'all';
++let items = [];
+ 
+ function render(items) {
+-  list.replaceChildren(...items.map((t) => {
++  const shown = items.filter(filters[current]);
++  list.replaceChildren(...shown.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+     if (t.done) li.classList.add('done');
+@@ -15,12 +20,22 @@ function render(items) {
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+-  empty.hidden = items.length > 0;
++  empty.hidden = items.length > 0 || current !== 'all';
++  nothing.hidden = shown.length > 0 || (current === 'all' && items.length === 0);
++}
++
++for (const btn of document.querySelectorAll('#filters button')) {
++  btn.onclick = () => {
++    current = btn.dataset.filter;
++    for (const b of document.querySelectorAll('#filters button')) b.setAttribute('aria-pressed', String(b === btn));
++    render(items);
++  };
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  items = (await r.json()).items;
++  render(items);
+ }
+ 
+ document.getElementById('add').onsubmit = async (e) => {
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..e7757dc 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,7 +19,13 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<div id="filters" role="group" aria-label="Filter tasks">
++  <button type="button" data-filter="all" aria-pressed="true">All</button>
++  <button type="button" data-filter="open" aria-pressed="false">Open</button>
++  <button type="button" data-filter="done" aria-pressed="false">Done</button>
++</div>
+ <p id="empty">No tasks yet</p>
++<p id="nothing" hidden>Nothing here</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>
+ </body>
