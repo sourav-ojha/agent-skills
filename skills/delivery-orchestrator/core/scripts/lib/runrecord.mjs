@@ -88,7 +88,7 @@ const scrub = (s) => (s == null ? null : String(s).split(':')[0].replace(/https?
 const count = (v) => (Number.isInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER ? v : 0);
 const SHA = /^[0-9a-f]{40}$/;
 const CRIT = /^(AC|EC|ER)-[1-9]\d{0,3}$/;
-const GID = /^G[1-5]$/;
+const GID = /^G[1-6]$/;
 const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
 const ROLES = ['builder', 'author', 'evaluator'];
 const idList = (v, re, max) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && re.test(x)))].sort().slice(0, max) : []);
@@ -103,7 +103,7 @@ export function verificationFields(f) {
     verify_runs: count(f.verify_runs), verify_ms: count(f.verify_ms),
     verdict: f.verdict === 'pass' || f.verdict === 'fail' ? f.verdict : null,
     verdict_sha: typeof f.verdict_sha === 'string' && SHA.test(f.verdict_sha) ? f.verdict_sha : null,
-    gap_criteria: idList(f.gap_criteria, CRIT, 200), antigaming: idList(f.antigaming, GID, 5),
+    gap_criteria: idList(f.gap_criteria, CRIT, 200), antigaming: idList(f.antigaming, GID, 6),
     override_note: typeof f.override_note === 'string' && f.override_note.length > 0,
     sessions: (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).map(session).filter(Boolean),
     ...uiFields(f),

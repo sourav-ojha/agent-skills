@@ -84,7 +84,7 @@ test('hold with another kind (or none) from building or fixing is still refused'
   const r = repo(); t.after(() => fs.rmSync(r.root, { recursive: true, force: true }));
   for (const st of ['building', 'fixing']) for (const kind of ['antigaming', 'verification', null]) {
     r.setState(st);
-    const x = r.d(r.qf, 'hold', 'FEATURE-001', '--reason', 'r', ...(kind ? ['--kind', kind, '--sha', 'a'.repeat(40), '--ids', 'G1'] : []));
+    const x = r.d(r.qf, 'hold', 'FEATURE-001', '--reason', 'r', ...(kind ? ['--kind', kind, '--sha', 'a'.repeat(40), '--ids', 'G1,G6'] : []));
     assert.equal(x.code, 1, `${st} ${kind}: ${x.out}${x.err}`); assert.match(x.err, /cannot wait for a person/);
     assert.equal(r.read().features[0].state, st);
   }

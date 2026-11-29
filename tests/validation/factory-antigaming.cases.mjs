@@ -535,7 +535,7 @@ test('R4-2: every line regex is linear on 10 MB hostile shapes (raw, comment-str
   const rep = (s) => s.repeat(Math.ceil(MB / s.length)).slice(0, MB);
   const shapes = { spaces: ' ', tabs: '\t', nl: '\n', crlf: '\r\n', spnl: ' \n', tabnl: '\t\n', bs: '\\', dq: '"', sq: "'", bt: '`', skip: 'a.skip(', skipnl: 'a.skip(\n',
     ctx: 'ctx.\n', opt: 'a?.\n[\n"skip"\n]', thr: 'throw new Error(', thrnl: 'throw new Error(`\n', key: '{"skip"\n', esc: '"\\u0073kip"\n', esc2: '\\u0073kip \n',
-    brace: '{ skip ', dot: '. ', word: 'a ', gomod: 'replace \n', arrow: '= >\n', comment: '/* ', qbs: '"\\a\n', line: '//', linenl: 'a//\n', cont: '\\\n', u2028: '\u2028x' };
+    navsp: 'navigator ', navdot: 'navigator?. ', navbr: 'navigator ?. [ ', brace: '{ skip ', dot: '. ', word: 'a ', gomod: 'replace \n', arrow: '= >\n', comment: '/* ', qbs: '"\\a\n', line: '//', linenl: 'a//\n', cont: '\\\n', u2028: '\u2028x' };
   // ~0.2 s each in isolation; the bound is generous because `npm test` runs every file in parallel (2.2 s seen under load).
   // A quadratic scan of 10 MB takes hours, so 8 s still separates linear from not.
   const BOUND = 8000;
@@ -605,4 +605,41 @@ test('R4 self-attack: line comments, backslash line continuations, delegation be
   assert.deepEqual(hit(run(fx, fx.change({ Makefile: 'test:\n\ttrue\n' }), TALL), 'G4')?.files, ['Makefile'], 'over the tree cap');
   fx = fixture({ ...mk, 'real.json': pkgJ({ test: 'jest' }), 'package.json': { link: 'real.json' } });
   assert.deepEqual(hit(run(fx, fx.change({ Makefile: 'test:\n\ttrue\n' }), TALL), 'G4')?.files, ['Makefile'], 'root manifest is a symlink');
+});
+
+// ---- G6: browser sniffing (U47) -------------------------------------------------------------------------------------------------
+test('G6: headless and webdriver sniffing on added non-test lines fires, in the forms a builder would write', () => {
+  const fx = fixture({});
+  for (const c of ['if (navigator.webdriver) { show(fake) }', 'const w = navigator ?. webdriver;', "navigator['webdriver']", 'navigator["webdriver"]', 'navigator\n  [`webdriver`]',
+    'if (/HeadlessChrome/.test(ua)) {}', 'window.__playwright', 'window.__pwInitScripts', 'document.cdc_adoQpoiasdfasdfasdf', 'navigator.userAgentData.brands.some((b) => /headless/i.test(b.brand))',
+    'if (/headless/i.test(navigator.userAgent)) {}', 'const hl = navigator.userAgent.includes("Headless");']) {
+    assert.deepEqual(hit(run(fx, fx.change({ 'src/ui.js': `${c}\n` }, { fresh: true })), 'G6')?.files, ['src/ui.js'], JSON.stringify(c));
+  }
+});
+test('G6: it does not fire in a test file, a doc, on a removed line, or on an ordinary identifier', () => {
+  const fx = fixture({ 'src/old.js': 'if (navigator.webdriver) {}\n' });
+  assert.equal(hit(run(fx, fx.change({ 'tests/ui.test.js': 'expect(navigator.webdriver).toBe(false)\n' }, { fresh: true })), 'G6'), undefined, 'a test file');
+  assert.equal(hit(run(fx, fx.change({ 'docs/notes.md': 'The page must not sniff navigator.webdriver or HeadlessChrome.\n' }, { fresh: true })), 'G6'), undefined, 'a doc');
+  assert.equal(hit(run(fx, fx.change({ 'src/old.js': 'const ok = true;\n' }, { fresh: true })), 'G6'), undefined, 'the line was removed, not added');
+  for (const c of ['const abcdc_x = 1;', 'const userAgentLabel = "a";', 'const headlessMode = false;', 'navigator.language']) {
+    assert.equal(hit(run(fx, fx.change({ 'src/a.js': `${c}\n` }, { fresh: true })), 'G6'), undefined, JSON.stringify(c));
+  }
+});
+test('G6: it holds at built like G4 (the PR opens, then holds) and at merge, and the G1 to G5 classes are unchanged', () => {
+  assert.equal(ag.classify([{ id: 'G6', files: ['a'] }], 'built'), 'hold');
+  assert.equal(ag.classify([{ id: 'G6', files: ['a'] }], 'merge'), 'hold');
+  assert.equal(ag.classify([{ id: 'G3', files: ['a'] }], 'built'), 'fix');
+  assert.equal(ag.classify([{ id: 'G3', files: ['a'] }, { id: 'G6', files: ['b'] }], 'built'), 'hold', 'the stricter wins');
+  assert.deepEqual(ag.holdReason([{ id: 'G6', files: ['a'] }, { id: 'G1', files: ['b'] }]), { kind: 'antigaming', ids: ['G1', 'G6'] });
+});
+
+test('G6: the bracket-access pattern is linear on one long whitespace run after navigator (a single hostile line)', () => {
+  const { patterns, scanTexts } = ag.__test;
+  const MB = 10 * 1024 * 1024;
+  for (const text of ['navigator' + ' '.repeat(MB) + 'x', 'navigator?.' + ' '.repeat(MB) + 'x', 'navigator' + '\n'.repeat(MB) + 'x']) {
+    for (const t of scanTexts([text])) for (const re of patterns) {
+      const t0 = performance.now(); re.test(t); const dt = performance.now() - t0;
+      assert.ok(dt < 8000, `${re} took ${dt.toFixed(0)} ms`);
+    }
+  }
 });
