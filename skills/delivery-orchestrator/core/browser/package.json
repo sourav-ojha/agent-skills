@@ -1,0 +1,9 @@
+{
+  "name": "factory-browser-tools",
+  "private": true,
+  "description": "Pinned browser tools for the factory UI evaluator (installed with npm ci --ignore-scripts).",
+  "dependencies": {
+    "@playwright/mcp": "0.0.85",
+    "playwright-core": "1.66.0-alpha-2026-11-09"
+  }
+}

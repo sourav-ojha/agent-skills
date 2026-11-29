@@ -29,7 +29,7 @@ function install(t, { version = '1.2.3', installed = version, shell = true } = {
   put(path.join(dir, 'node_modules', 'playwright-core', 'cli.js'), '// pw\n');
   fs.mkdirSync(path.join(dir, 'node_modules', '.bin'), { recursive: true });
   fs.symlinkSync('../playwright-core/cli.js', path.join(dir, 'node_modules', '.bin', 'playwright'));
-  if (shell) put(path.join(dir, 'ms-playwright', 'chromium_headless_shell-1200', 'chrome-headless-shell'), 'bin', 0o755);
+  if (shell) put(path.join(dir, 'ms-playwright', 'chromium_headless_shell-1200', 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell'), 'bin', 0o755);
   return { fh, dir, lockfile, mcp };
 }
 
@@ -68,12 +68,16 @@ test('checkBrowserTools: ok with the lockfile version; mismatch, missing browser
   assert.equal(r.nodeBin, process.execPath);
   assert.equal(r.mcpEntry, path.join(ok.mcp, 'cli.js'));
   assert.equal(r.browsersPath, path.join(ok.dir, 'ms-playwright'));
+  assert.equal(r.shellPath, path.join(ok.dir, 'ms-playwright', 'chromium_headless_shell-1200', 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell'));
   assert.ok(r.manifest.sha256);
   const bad = install(t, { installed: '1.2.4' });
   const m = B.checkBrowserTools(bad.fh, { lockfile: bad.lockfile });
   assert.equal(m.ok, false); assert.match(m.why, /1\.2\.4.*pins 1\.2\.3/);
   const noShell = install(t, { shell: false });
   assert.match(B.checkBrowserTools(noShell.fh, { lockfile: noShell.lockfile }).why, /not installed/);
+  const noExe = install(t, { shell: false });
+  fs.mkdirSync(path.join(noExe.dir, 'ms-playwright', 'chromium_headless_shell-1200'), { recursive: true });
+  assert.match(B.checkBrowserTools(noExe.fh, { lockfile: noExe.lockfile }).why, /executable is missing/);
   assert.match(B.checkBrowserTools(tmp(t), { lockfile: ok.lockfile }).why, /not installed/);
   assert.match(B.checkBrowserTools(ok.fh, { lockfile: path.join(ok.fh, 'missing.json') }).why, /not pinned/);
   fs.chmodSync(path.join(ok.mcp, 'cli.js'), 0o666);
@@ -94,7 +98,7 @@ test('placeholders fail closed: no lockfile is committed, so the version is unpi
 });
 
 test('browserServerArgv: inline -p profile, env -i, evidence dir and origin from the driver only; * only in probe mode', () => {
-  const tools = { nodeBin: '/n/node', mcpEntry: '/t/cli.js', browsersPath: '/t/ms-playwright' };
+  const tools = { nodeBin: '/n/node', mcpEntry: '/t/cli.js', browsersPath: '/t/ms-playwright', shellPath: '/t/ms-playwright/s/chrome-headless-shell' };
   const a = B.browserServerArgv({ tools, profileText: '(version 1)\n', brun: '/b/run', origin: 'http://127.0.0.1:4100', viewport: 'mobile' });
   assert.deepEqual(a.slice(0, 6), ['/usr/bin/sandbox-exec', '-p', '(version 1)\n', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin']);
   assert.ok(!a.includes('-f'));
@@ -102,12 +106,18 @@ test('browserServerArgv: inline -p profile, env -i, evidence dir and origin from
   const at = (flag) => a[a.indexOf(flag) + 1];
   assert.equal(at('--output-dir'), '/b/run/evidence');
   assert.equal(at('--allowed-origins'), 'http://127.0.0.1:4100');
-  assert.equal(at('--viewport-size'), '390,844');
+  assert.equal(at('--viewport-size'), '390x844');
   assert.equal(at('--image-responses'), 'omit');
-  for (const f of ['--headless', '--isolated', '--no-sandbox']) assert.ok(a.includes(f), f);
+  assert.equal(at('--executable-path'), '/t/ms-playwright/s/chrome-headless-shell');
+  assert.equal(at('--browser'), 'chromium');
+  for (const f of ['--headless', '--isolated', '--no-sandbox', '--no-webmcp']) assert.ok(a.includes(f), f);
+  // Slice 0: no headless shell path, or a run temp too long for Playwright's socket, fails closed before the server starts.
+  assert.throws(() => B.browserServerArgv({ tools: { ...tools, shellPath: undefined }, profileText: 'x', brun: '/b', origin: 'http://127.0.0.1:1', viewport: 'desktop' }), /headless shell/);
+  assert.throws(() => B.browserServerArgv({ tools, profileText: 'x', brun: `/${'r'.repeat(B.BRUN_MAX_BYTES)}`, origin: 'http://127.0.0.1:1', viewport: 'desktop' }), /longer than 63 bytes/);
+  assert.ok(B.browserServerArgv({ tools, profileText: 'x', brun: `/${'r'.repeat(B.BRUN_MAX_BYTES - 1)}`, origin: 'http://127.0.0.1:1', viewport: 'desktop' }));
   const p = B.browserServerArgv({ tools, profileText: 'x', brun: '/b', origin: 'http://127.0.0.1:1', viewport: 'desktop', probe: true });
   assert.equal(p[p.indexOf('--allowed-origins') + 1], '*');
-  assert.equal(p[p.indexOf('--viewport-size') + 1], '1280,800');
+  assert.equal(p[p.indexOf('--viewport-size') + 1], '1280x800');
   assert.throws(() => B.browserServerArgv({ tools, profileText: 'x', brun: '/b', origin: 'http://127.0.0.1:1', viewport: 'huge' }), /viewport/);
   assert.throws(() => B.browserServerArgv({ tools, profileText: 'x', brun: '/b', origin: 'http://x.test --evil', viewport: 'desktop' }), /origin/);
   assert.equal(a.filter((x) => x === '--allowed-origins').length, 1);

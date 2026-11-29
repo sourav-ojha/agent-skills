@@ -355,7 +355,9 @@ const bad = (msg) => { throw new TypeError(msg); };
 // ------------------------------------------------------------------------------------------------ evaluator MCP config
 
 // The host's spelling of a browser tool name. core/evaluator.mjs takes it as a parameter (it names no host); this adapter-side file
-// supplies it. PROVISIONAL (A4): `mcp__<server>__<tool>` is the spec's assumption until the Gate G-B smoke run shows the real names.
+// supplies it. Slice 0 smoke (claude 2.1.332): the init event lists exactly `mcp__browser__<tool>` for the 15 filtered tools and
+// mcp_servers [{ name: 'browser', status: 'connected', source: 'dynamic' }]. A tool_use name was NOT observed (the session was refused
+// at auth), so A4's tool_use spelling is still unconfirmed.
 export const MCP_SERVER = 'browser';
 export const MCP_TOOL_PREFIX = `mcp__${MCP_SERVER}__`;
 export const TAP_ENTRY = path.join(CORE, 'scripts', 'mcptap.mjs');
@@ -437,8 +439,10 @@ function checkArgs(o) {
   if (problems.length) bad(`settingsFile failed checks: ${problems.join('; ')}`);
 }
 
-// PROVISIONAL (Gate G-B): the evaluator argv is written from the spec's assumptions (A4, A5, A15), not from a real `claude -p` run.
-// No prompt in argv (stdin, A15); no --allowedTools (A5: permissions.allow in the settings file is enough); --mcp-config last.
+// PARTLY CONFIRMED (Slice 0, docs/factory/spikes/browser-sandbox.md): claude 2.1.332 accepts this argv, connects the browser server
+// and emits the init event; it read the stdin prompt far enough to call the API (which refused the revoked login). Still PROVISIONAL
+// until a logged-in run: A5 (permissions.allow without --allowedTools lets the calls run) and A15 (the model saw the stdin prompt).
+// No prompt in argv (stdin, A15); no --allowedTools (A5); --mcp-config last.
 export function buildArgv({ role, prompt, settingsFile, maxTurns, model, mcpConfig }) {
   const argv = ['-p', ...(role === 'evaluator' ? [] : [prompt]), '--output-format', 'stream-json', '--verbose', '--max-turns', String(maxTurns),
     '--settings', settingsFile, '--setting-sources', 'user', '--strict-mcp-config', '--permission-prompts', 'none'];

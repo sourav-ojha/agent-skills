@@ -76,9 +76,10 @@ test('browser role mach list: exact names only, nothing forbidden in either dire
   for (const pre of S.BROWSER_MACH_PREFIXES) {
     assert.ok(![...F.names, ...F.prefixes].some((f) => f.startsWith(pre) || pre.startsWith(f)), `prefix ${pre} covers a forbidden name`);
   }
-  // Until measured (gate G-A): no browser-only names, no prefixes, IPC denied.
+  // Measured in Slice 0 (docs/factory/spikes/browser-sandbox.md): no browser-only names, one rendezvous prefix, IPC denied.
   assert.deepEqual([...S.BROWSER_MACH_ALLOW], []);
-  assert.deepEqual([...S.BROWSER_MACH_PREFIXES], []);
+  assert.deepEqual([...S.BROWSER_MACH_PREFIXES], ['org.chromium.Chromium.MachPortRendezvousServer.']);
+  assert.ok(p.includes('(global-name-prefix "org.chromium.Chromium.MachPortRendezvousServer.")'));
   assert.deepEqual({ ...S.BROWSER_IPC }, { shm: 'deny', sem: 'deny' });
 });
 

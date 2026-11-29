@@ -169,11 +169,14 @@ export const MACH_ALLOW = Object.freeze([
   'com.apple.system.logger', 'com.apple.logd', 'com.apple.diagnosticd', 'com.apple.trustd', 'com.apple.trustd.agent', 'com.apple.FSEvents',
 ]);
 
-// ---- browser role (Phase 1b). Every constant that needs a real measurement is a placeholder that FAILS CLOSED until Task 0/1 fills it:
-// an empty mach list, IPC denied, no prefixes. Real values come from docs/factory/spikes/browser-sandbox.md (gate G-A).
+// ---- browser role (Phase 1b). Measured in Slice 0 (docs/factory/spikes/browser-sandbox.md): chrome-headless-shell 158 (Playwright
+// 1.66.0-alpha-2026-11-09, @playwright/mcp 0.0.85) on macOS 26.6 needs NO exact mach name beyond MACH_ALLOW, NO POSIX shm or
+// semaphore and no kern.proc read. It needs exactly one prefix: Chromium's per-pid rendezvous service, which child processes look up
+// (without it every child dies and the browser crash-loops). Residual: a sandboxed browser can look up the rendezvous service of any
+// other running process whose bundle id is org.chromium.Chromium (other Chromium builds, other headless shells), never Google Chrome's.
 export const BROWSER_PROFILE_VERSION = 1;
-export const BROWSER_MACH_ALLOW = Object.freeze([]); // exact global names beyond MACH_ALLOW; measured, one at a time
-export const BROWSER_MACH_PREFIXES = Object.freeze([]); // `global-name-prefix` rules; empty unless measured as unavoidable (each needs a residual line)
+export const BROWSER_MACH_ALLOW = Object.freeze([]); // exact global names beyond MACH_ALLOW; measured, one at a time: none needed
+export const BROWSER_MACH_PREFIXES = Object.freeze(['org.chromium.Chromium.MachPortRendezvousServer.']); // `global-name-prefix` rules (each has a residual line)
 export const BROWSER_MACH_FORBIDDEN = Object.freeze({
   names: Object.freeze(['com.apple.coreservices.launchservicesd', 'com.apple.lsd.modifydb', 'com.apple.lsd.open', 'com.apple.cfprefsd.agent',
     'com.apple.SecurityServer', 'com.apple.securityd', 'com.apple.coreservices.appleevents']),

@@ -422,7 +422,7 @@ export async function runUiScenario(sc, ctx) {
   const profileText = s.profileText({ brun, port: ctx.port });
   const server = s.serverArgv({ brun, origin: ctx.origin, viewport: ctx.viewport ?? 'desktop', profileText });
   const tapConfig = path.join(runDir, 'tap.json');
-  writePrivate(tapConfig, JSON.stringify({ v: 1, server, origin: ctx.origin, probe: false, logDir: tapDir, caps: { ...TAP_CAPS } }));
+  writePrivate(tapConfig, JSON.stringify({ v: 1, server, origin: ctx.origin, probe: false, logDir: tapDir, cwd: evidence, caps: { ...TAP_CAPS } }));
   const mcpConfig = path.join(runDir, 'mcp.json');
   writePrivate(mcpConfig, JSON.stringify({ mcpServers: { browser: { command: process.execPath, args: [TAP_ENTRY, tapConfig] } } }));
 

@@ -146,15 +146,16 @@ const textOf = (result) => (Array.isArray(result?.content) ? result.content.filt
 const refusedResult = (why) => ({ content: [{ type: 'text', text: `tap refused this call: ${why}` }], isError: true });
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
-// config: { v:1, server:[cmd,...args], origin, probe, logDir, caps:{clientMsg,serverResult,toModel,capture,calls} }
+// config: { v:1, server:[cmd,...args], origin, probe, logDir, cwd?, caps:{clientMsg,serverResult,toModel,capture,calls} }. cwd is the
+// server's working directory (the browser run temp's evidence dir: Slice 0 measured that a sandboxed server exits in an unreadable cwd).
 // io: { stdin, stdout, spawn, signal }. Resolves with an exit code once the session ends.
 export function runTap(config, { stdin, stdout, spawn = nodeSpawn, signal } = {}) {
   return new Promise((resolve) => {
-    const { server, origin, probe = false, logDir, caps } = config;
+    const { server, origin, probe = false, logDir, caps, cwd } = config;
     fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
     const fd = fs.openSync(path.join(logDir, LOG_FILE), fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
     let child;
-    try { child = spawn(server[0], server.slice(1), { detached: true, stdio: ['pipe', 'pipe', 'ignore'], env: process.env }); } catch { fs.closeSync(fd); return resolve(1); }
+    try { child = spawn(server[0], server.slice(1), { detached: true, stdio: ['pipe', 'pipe', 'ignore'], env: process.env, ...(cwd ? { cwd } : {}) }); } catch { fs.closeSync(fd); return resolve(1); }
     let closed = false, seq = 0;
     const pending = new Map();
     const killGroup = () => { if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } } };

@@ -1,7 +1,8 @@
 // Browser tooling for the UI evaluator: the pinned tools tree and its manifest, the sandboxed server argv, the saved probe
 // (`browserStatus`) and the machine self-test behind `factory browser --check` (U12, U15, U28, U50). Zero dependencies.
-// Held for gate G-A: the pinned version lives in core/browser/package-lock.json, which is only committed after the person approves the
-// download. Until then BROWSER_TOOLS.mcpVersion is 'unpinned', which makes every check fail closed ("needs browser").
+// The pinned version lives in core/browser/package-lock.json (Slice 0: @playwright/mcp 0.0.85 with playwright-core
+// 1.66.0-alpha-2026-11-09, docs/factory/spikes/browser-sandbox.md). Without a lockfile BROWSER_TOOLS.mcpVersion is 'unpinned', and
+// without a current saved probe every check fails closed ("needs browser").
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -94,10 +95,30 @@ export function checkBrowserTools(fh = factoryHome(), { lockfile } = {}) {
   let shell = [];
   try { shell = fs.readdirSync(browsersPath).filter((n) => /^chromium[_-]headless[_-]shell/i.test(n)); } catch { /* missing */ }
   if (!shell.length) return { ok: false, why: `the ${BROWSER_TOOLS.browser} build is not installed (no ms-playwright directory)` };
+  // Slice 0: `--browser chromium` alone makes Playwright MCP 0.0.85 look for Chrome for Testing, so the driver names the headless
+  // shell's executable itself (ms-playwright/chromium_headless_shell-<rev>/[chrome-headless-shell-<platform>/]chrome-headless-shell).
+  const shellPath = findShell(browsersPath, shell);
+  if (!shellPath) return { ok: false, why: `the ${BROWSER_TOOLS.browser} executable is missing from the ms-playwright directory` };
   const manifest = toolsManifest(dir);
   if (manifest.error) return { ok: false, why: `the tools tree is not trusted (${manifest.error})` };
-  return { ok: true, dir, nodeBin: process.execPath, mcpEntry, browsersPath, manifest, version: want };
+  return { ok: true, dir, nodeBin: process.execPath, mcpEntry, browsersPath, shellPath, manifest, version: want };
 }
+
+function findShell(browsersPath, shellDirs) {
+  for (const d of [...shellDirs].sort().reverse()) {
+    const base = path.join(browsersPath, d);
+    const cands = [path.join(base, 'chrome-headless-shell')];
+    try { for (const n of fs.readdirSync(base).sort()) if (/^chrome-headless-shell-/.test(n)) cands.push(path.join(base, n, 'chrome-headless-shell')); } catch { /* unreadable */ }
+    for (const c of cands) { try { const st = fs.lstatSync(c); if (st.isFile() && (st.mode & 0o111)) return c; } catch { /* next */ } }
+  }
+  return null;
+}
+
+// Slice 0: Playwright puts its control socket at $TMPDIR/pw-<8 hex>/browser/browser-<6 hex>.sock and refuses a path over 103 bytes
+// ("Socket directory path is too long"), so the browser run temp may be at most 63 bytes long (realpath(FACTORY_HOME)/tmp/<24 hex>
+// leaves 34 bytes for FACTORY_HOME). Checked before the server starts, so a long FACTORY_HOME fails closed with a clear reason
+// instead of every browser tool erroring inside the session.
+export const BRUN_MAX_BYTES = 63;
 
 export function browserProfileText({ brun, port, tools, sandbox = {} }) {
   return sandboxProfile({
@@ -111,9 +132,13 @@ export function browserServerArgv({ tools, profileText, brun, origin, viewport, 
   const vp = UI_VIEWPORTS[viewport];
   if (!vp) throw new Error(`unknown viewport: ${String(viewport).slice(0, 20)}`);
   if (typeof origin !== 'string' || !/^http:\/\/[\w.[\]:-]+$/.test(origin)) throw new Error('the origin must be an http origin');
+  if (typeof tools?.shellPath !== 'string' || !tools.shellPath) throw new Error('the headless shell executable is not known (checkBrowserTools)');
+  if (Buffer.byteLength(String(brun)) > BRUN_MAX_BYTES) throw new Error(`the browser run temp path is longer than ${BRUN_MAX_BYTES} bytes (Playwright's socket path limit): use a shorter FACTORY_HOME`);
+  // --no-webmcp: pages cannot register tools of their own. The server's cwd is the evidence dir (the tap's `cwd`): explicit screenshot
+  // file names resolve against it, and the sandboxed node cannot start in a cwd it cannot read.
   return [SANDBOX_EXEC, '-p', profileText, '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', `HOME=${brun}/home`, `TMPDIR=${brun}`, `PLAYWRIGHT_BROWSERS_PATH=${tools.browsersPath}`,
-    tools.nodeBin, tools.mcpEntry, '--headless', '--browser', 'chromium', '--no-sandbox', '--isolated', '--output-dir', `${brun}/evidence`,
-    '--allowed-origins', probe ? '*' : origin, '--viewport-size', vp.join(','), '--image-responses', 'omit'];
+    tools.nodeBin, tools.mcpEntry, '--headless', '--browser', 'chromium', '--executable-path', tools.shellPath, '--no-sandbox', '--isolated', '--no-webmcp',
+    '--output-dir', `${brun}/evidence`, '--allowed-origins', probe ? '*' : origin, '--viewport-size', vp.join('x'), '--image-responses', 'omit'];
 }
 
 // ---- the saved probe -----------------------------------------------------------------------------------------------------------------
@@ -250,7 +275,7 @@ process.stdin.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\\n'
 process.stdin.on('end', () => process.exit(0));`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const tapConfig = ({ server, origin, probe, logDir }) => ({ v: 1, server, origin, probe, logDir, caps: { ...CAPS } });
+const tapConfig = ({ server, origin, probe, logDir, cwd }) => ({ v: 1, server, origin, probe, logDir, ...(cwd ? { cwd } : {}), caps: { ...CAPS } });
 
 // browserCheck({ fh }, seams): no model, no product code. Seams (tests): tools (a checkBrowserTools result), serverArgv({ tools, probe, brun, origin,
 // port }), makeRunTemp, removeRunTemp, timeoutMs, runTap (a tap implementation). Returns { ok, problems: [{ id, why, fix }], manifestSha }.
@@ -283,7 +308,7 @@ export async function browserCheck({ fh = factoryHome() } = {}, seams = {}) {
     try {
       fs.mkdirSync(path.join(brun, 'evidence'), { mode: 0o700 }); fs.mkdirSync(path.join(brun, 'home'), { mode: 0o700 });
       const logDir = path.join(tapRun, 'tap');
-      client = mcpClient(tapConfig({ server: argvFor({ probe, brun, origin, port: fixture.port }), origin, probe, logDir }), s.timeoutMs, s.runTap);
+      client = mcpClient(tapConfig({ server: argvFor({ probe, brun, origin, port: fixture.port }), origin, probe, logDir, cwd: path.join(brun, 'evidence') }), s.timeoutMs, s.runTap);
       await client.init();
       const started = Date.now();
       await fn(client, { brun, logDir, started });

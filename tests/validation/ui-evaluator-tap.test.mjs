@@ -204,9 +204,9 @@ test('I8: mcptap refuses a non-boolean probe and a non-http or non-exact origin'
     return spawnSync(process.execPath, [MCPTAP, f], { input: '', encoding: 'utf8', timeout: 20000 });
   };
   const bad = [{ probe: 'false' }, { probe: 1 }, { probe: undefined }, { probe: null }, { origin: 'http://127.0.0.1:5000/' }, { origin: 'https://127.0.0.1:5000' },
-    { origin: 'file:///etc' }, { origin: 'http://user@127.0.0.1:5000' }, { origin: 'nonsense' }, { origin: 'HTTP://127.0.0.1:5000' }];
+    { origin: 'file:///etc' }, { origin: 'http://user@127.0.0.1:5000' }, { origin: 'nonsense' }, { origin: 'HTTP://127.0.0.1:5000' }, { cwd: 'rel/dir' }, { cwd: 7 }];
   bad.forEach((over, i) => { const r = runWith(over, i); assert.equal(r.status, 2, JSON.stringify(over)); assert.match(r.stderr, /config invalid/, JSON.stringify(over)); });
-  for (const [i, over] of [{ probe: false }, { probe: true }].entries()) { const r = runWith(over, 100 + i); assert.equal(r.status, 0, JSON.stringify(over) + r.stderr); }
+  for (const [i, over] of [{ probe: false }, { probe: true }, { cwd: d }].entries()) { const r = runWith(over, 100 + i); assert.equal(r.status, 0, JSON.stringify(over) + r.stderr); }
 });
 
 test('allowlist not deny-list: evaluate, run_code_unsafe and an invented tool are refused and logged', async (t) => {
@@ -403,4 +403,17 @@ test('M1: a request cannot take the id of a pending tools/call', async (t) => {
   assert.equal(got[0].error?.message, 'duplicate id');
   assert.ok(Array.isArray(got[1].result?.content), 'the call result is forwarded as a call result');
   assert.equal(tap.readTapLog(s.logDir).calls.filter((c) => c.tool === 'browser_click').length, 1);
+});
+
+test('Slice 0: the server starts in config.cwd (the evidence dir), else in the tap\'s own cwd', async (t) => {
+  const d = tmp(t);
+  const evidence = path.join(d, 'evidence'); fs.mkdirSync(evidence);
+  const rec = path.join(d, 'cwd.txt');
+  const script = `require('fs').writeFileSync(${JSON.stringify(rec)}, process.cwd()); process.stdin.on('end', () => process.exit(0)); process.stdin.resume();`;
+  const stdin = new PassThrough(), stdout = new PassThrough();
+  const done = tap.runTap({ v: 1, server: [process.execPath, '-e', script], origin: 'http://127.0.0.1:1', probe: false, logDir: path.join(d, 'tap'), cwd: evidence,
+    caps: { clientMsg: 1048576, serverResult: 8388608, toModel: 262144, capture: 1048576, calls: 10000 } }, { stdin, stdout });
+  for (let i = 0; i < 100 && !fs.existsSync(rec); i++) await new Promise((r) => setTimeout(r, 50));
+  stdin.end(); await done;
+  assert.equal(fs.realpathSync(fs.readFileSync(rec, 'utf8')), fs.realpathSync(evidence));
 });
