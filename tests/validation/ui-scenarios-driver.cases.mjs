@@ -173,7 +173,7 @@ test('factory scenarios: ui scenarios are stored; needs app.ui without app.ui, n
   // a current probe: the set is verifiable
   proveBrowser(w);
   assert.match(w.factory(['scenarios']).out, /FEATURE-001 scenarios: current and approved\n/);
-  // --only another feature runs while this one is unverifiable again (no saved probe; the tools-tree re-hash at start is 1b.2)
+  // --only another feature runs while this one is unverifiable again (no saved probe; the tools-tree re-hash at start is in ui-rehash-start.test.mjs)
   fs.rmSync(path.join(w.fhome, 'probes', 'browser.json'), { force: true });
   assert.match(w.factory(['scenarios']).out, /FEATURE-001 scenarios: current and approved, unverifiable \(needs browser\)/);
   const only = w.factory(['run', '--only', 'FEATURE-002']);

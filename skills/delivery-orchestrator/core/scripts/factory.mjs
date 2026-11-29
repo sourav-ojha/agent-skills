@@ -734,18 +734,21 @@ function approveCmd(ctx, id, by) {
 
 // Why a stored scenario set cannot be run by the verifier now (fixed strings only), or null. `mixed contracts` comes from the base
 // spec (a CLI contract with an HTTP or a UI contract, U5; verifiable has no spec access) and has precedence over verifiable's own
-// reason. A set with ui scenarios also needs a current browser check (`needs browser`): the saved probe against the code now. The
-// tools-tree re-hash at start (U50, rehash: true) is 1b.2.
-export function unverifiableWhy(ctx, doc, bc) {
+// reason. A set with ui scenarios also needs a current browser check (`needs browser`): the saved probe against the code now. At run
+// start (`rehash: true`, U50) the check also re-hashes the tools tree against the saved probe, once per start however many ui features
+// there are; an api or cli set never touches the browser status at all.
+export function unverifiableWhy(ctx, doc, bc, { rehash = false } = {}) {
   const c = bc?.criteria;
   if (c?.cliContract?.length && (c.contract?.length || c.uiContract?.length)) return 'mixed contracts';
-  const v = verifiable(doc, ctx.policy, { browser: browserNow(ctx) });
+  const ui = Array.isArray(doc?.scenarios) && doc.scenarios.some((x) => x?.kind === 'ui');
+  const browser = !ui ? undefined : rehash ? (ctx.rehashedBrowser ??= browserNow(ctx, { rehash: true })) : browserNow(ctx);
+  const v = verifiable(doc, ctx.policy, { browser });
   return v.ok ? null : v.why;
 }
 // browserStatus for this FACTORY_HOME. deps.browserVersion (a test seam) stands in for the pinned version, which is `unpinned` until
-// the tools are approved and committed (Gate G-A): then every ui set reads `needs browser`.
+// the tools are approved and committed (Gate G-A): then every ui set reads `needs browser`. deps.browserStatus is a seam for the call.
 const browserOpts = (ctx) => (ctx.deps.browserVersion ? { version: ctx.deps.browserVersion } : {});
-const browserNow = (ctx) => { try { return browserStatus(ctx.fh, { rehash: false, ...browserOpts(ctx) }); } catch { return { ok: false, why: 'needs browser' }; } };
+const browserNow = (ctx, { rehash = false } = {}) => { try { return (ctx.deps.browserStatus || browserStatus)(ctx.fh, { rehash, ...browserOpts(ctx) }); } catch { return { ok: false, why: 'needs browser' }; } };
 const UNVERIFIABLE_FIX = {
   'mixed kinds': 'a feature\'s scenarios must be all api, all cli, all ui, or api plus ui; give the spec one contract and re-author',
   'mixed contracts': 'a feature\'s scenarios must be all api or all cli; give the spec one contract and re-author',
@@ -763,7 +766,7 @@ function firstUnverifiable(ctx, ids) {
     const bc = s ? baseCriteria(ctx.git, ctx.base, s.rel) : null;
     const st = s ? scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval) : { ok: false };
     if (!st.ok) continue; // missingScenarios reports these
-    const why = unverifiableWhy(ctx, st.doc, bc);
+    const why = unverifiableWhy(ctx, st.doc, bc, { rehash: true });
     if (why) return { id, why };
   }
   return null;
