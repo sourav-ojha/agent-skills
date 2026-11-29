@@ -2,7 +2,7 @@
 // sessions per scenario inside the app run phase, the skip rules, api first, steered runs, the fault retry, interruptions, the U29
 // time clipping, refusals, the origin and the brief. Flow tests stand in for runUiScenario (fake-sandbox seams, like
 // cli-scenarios-verify); the last test runs the real runUiScenario with the fake claude, the real tap and the fake browser server.
-// Checkpoint tests are 1b.2 (not in Slice 1).
+// The checkpoint (U31): an interrupted verification keeps its finished runs and the next one reuses them.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -20,6 +20,7 @@ const GS = await lib('gitsafe.mjs');
 const CFG = await lib('config.mjs');
 const S = await lib('sessions.mjs');
 const TAP = await lib('tap.mjs');
+const CP = await lib('checkpoint.mjs');
 const { startStatefulApp } = await import(path.join(REPO, 'tests', 'fixtures', 'fake-ui-app.mjs'));
 
 const ISO_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ui-verify-home-')));
@@ -450,4 +451,75 @@ test('integration (setup): rows kept only in the page (no POST) fault twice with
   assert.deepEqual(g.rows(), [], 'nothing reached the server');
   assert.equal(of(w.log, 'start').length, of(w.log, 'stop').length);
   assert.ok(!fs.existsSync(w.wt));
+});
+
+// ---- the checkpoint (U31) -----------------------------------------------------------------------------------------------------------
+const uiCalls = (log) => of(log, 'ui').map((e) => e[1]);
+// S-1 passes both runs, then S-2's first run hits a usage limit: the verification is interrupted with S-1's two runs finished.
+const interruptedAfterS1 = (w) => VF.verifyFeature(w.args(), useams(w, { runUiScenario: stubUi(w.log, (sc, n) => (n < 2 ? 'pass' : 'limit')) })).then(() => null, (x) => x);
+
+test('checkpoint: an interruption keeps the finished runs, the next verification of the same commit reuses them, and the verdict removes it', async (t) => {
+  const w = await uworld(t);
+  const e = await interruptedAfterS1(w);
+  assert.ok(e instanceof EV.VerifyInterrupted); assert.deepEqual(uiCalls(w.log), ['S-1', 'S-1', 'S-2']);
+  assert.equal(V.readVerdict('o__r', 'FEATURE-001', w.sha), null);
+  const kept = JSON.parse(fs.readFileSync(path.join(w.fhReal, 'checkpoints', 'o__r', `FEATURE-001.${w.sha}.json`), 'utf8'));
+  assert.deepEqual(kept.runs, [{ id: 'S-1', run: 1, status: 'pass' }, { id: 'S-1', run: 2, status: 'pass' }]);
+  w.log.length = 0;
+  const r = await VF.verifyFeature(w.args(), useams(w, { runUiScenario: stubUi(w.log, 'pass') }));
+  assert.equal(r.verdict, 'pass');
+  assert.deepEqual(uiCalls(w.log), ['S-2', 'S-2'], 'S-1 is not run again');
+  assert.deepEqual(r.doc.results.map((x) => [x.id, x.status]), [['S-1', 'pass'], ['S-2', 'pass']]);
+  assert.equal(fs.existsSync(path.join(w.fhReal, 'checkpoints', 'o__r', `FEATURE-001.${w.sha}.json`)), false, 'the verdict removed the checkpoint');
+});
+
+test('checkpoint: a finished fail run is reused too, and run 2 is still skipped after a failed run 1', async (t) => {
+  const w = await uworld(t, { scenarios: doc([ui1, ui2]) });
+  const first = await VF.verifyFeature(w.args(), useams(w, { runUiScenario: stubUi(w.log, (sc, n) => (n === 0 ? 'fail:content' : 'limit')) })).then(() => null, (x) => x);
+  assert.ok(first instanceof EV.VerifyInterrupted); assert.deepEqual(uiCalls(w.log), ['S-1', 'S-2']);
+  w.log.length = 0;
+  const r = await VF.verifyFeature(w.args(), useams(w, { runUiScenario: stubUi(w.log, 'pass') }));
+  assert.deepEqual(uiCalls(w.log), ['S-2', 'S-2'], 'S-1 failed run 1 before: its result stands, no new run');
+  assert.equal(r.verdict, 'fail'); assert.deepEqual(r.doc.results.map((x) => [x.id, x.status]), [['S-1', 'fail'], ['S-2', 'pass']]);
+  assert.deepEqual(r.families, { 'S-1': 'content' });
+});
+
+test('checkpoint: a changed scenario set, evaluator model or evaluator prompt starts every run again; so does a new commit', async (t) => {
+  const w = await uworld(t);
+  await interruptedAfterS1(w);
+  const cases = [
+    ['scenarios', { scenarios: doc([{ ...ui1, expect: ['A different heading is shown'] }, ui2]) }, {}],
+    ['model', {}, { evaluator: { model: 'the-fallback-model' } }],
+    ['prompt', {}, { __prompt: 'a different prompt' }],
+  ];
+  for (const [name, argsOver, extra] of cases) {
+    // each case starts from the same interrupted state: rewrite the checkpoint the first interruption left
+    fs.rmSync(path.join(w.fhReal, 'verdicts'), { recursive: true, force: true }); // the previous case's pass verdict would be reused
+    await interruptedAfterS1(w);
+    w.log.length = 0;
+    const seams = { runUiScenario: stubUi(w.log, 'pass'), ...(extra.__prompt ? { evaluatorPrompt: () => extra.__prompt } : {}) };
+    const r = await VF.verifyFeature(w.args({ ...argsOver, ...(extra.evaluator ? { evaluator: extra.evaluator } : {}) }), useams(w, seams));
+    assert.equal(r.verdict, 'pass', name); assert.deepEqual(uiCalls(w.log), ['S-1', 'S-1', 'S-2', 'S-2'], `${name}: all four runs again`);
+  }
+});
+
+test('checkpoint: a hostile or damaged file is ignored (all runs again) and a failed checkpoint write does not fail the verification', async (t) => {
+  const w = await uworld(t);
+  await interruptedAfterS1(w);
+  const f = path.join(w.fhReal, 'checkpoints', 'o__r', `FEATURE-001.${w.sha}.json`);
+  fs.writeFileSync(f, '{"sha":'); // damaged
+  w.log.length = 0;
+  const r = await VF.verifyFeature(w.args(), useams(w, { runUiScenario: stubUi(w.log, 'pass') }));
+  assert.equal(r.verdict, 'pass'); assert.deepEqual(uiCalls(w.log), ['S-1', 'S-1', 'S-2', 'S-2']);
+  // a symlinked checkpoints directory: nothing can be written, the verification still completes
+  const w2 = await uworld(t);
+  fs.mkdirSync(path.join(w2.fhReal, 'elsewhere')); fs.symlinkSync(path.join(w2.fhReal, 'elsewhere'), path.join(w2.fhReal, 'checkpoints'));
+  const r2 = await VF.verifyFeature(w2.args(), useams(w2, { runUiScenario: stubUi(w2.log, 'pass') }));
+  assert.equal(r2.verdict, 'pass'); assert.deepEqual(fs.readdirSync(path.join(w2.fhReal, 'elsewhere')), [], 'nothing written through the link');
+});
+
+test('checkpoint: an api-only set never reads or writes one', async (t) => {
+  const w = await uworld(t, { scenarios: doc([api1]) });
+  const r = await VF.verifyFeature(w.args(), useams(w));
+  assert.equal(r.verdict, 'pass'); assert.equal(fs.existsSync(path.join(w.fhReal, 'checkpoints')), false);
 });

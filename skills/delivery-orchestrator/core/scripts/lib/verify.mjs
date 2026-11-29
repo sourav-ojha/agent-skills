@@ -26,11 +26,13 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import * as sbx from './sandbox.mjs';
 import * as proc from './proc.mjs';
 import { runApiScenario } from './apicheck.mjs';
 import { runCliScenario } from './clicheck.mjs';
 import { readVerdict, writeVerdict, verdictMatches, validVerdict, verdictPath } from './verdict.mjs';
+import { readCheckpoint, writeCheckpoint, removeCheckpoint, evaluatorHash } from './checkpoint.mjs';
 import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAssertion, validUiShape, newCanary } from './scenarios.mjs';
 import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
 import { browserStatus, checkBrowserTools, probedToolsSha, browserServerArgv, browserProfileText } from './browser.mjs';
@@ -158,6 +160,7 @@ const DEFAULT_SEAMS = {
   alive: groupAlive,
   survivors: (markers) => sweepSurvivors(markers),
   rmVerdict: (file) => fs.rmSync(file, { force: true }),
+  evaluatorPrompt: () => fs.readFileSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'), 'prompts', 'evaluator.md'), 'utf8'),
   now: () => Date.now(),
 };
 
@@ -597,6 +600,14 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     const families = new Array(list.length).fill(undefined);
     const skipped = new Set(); // ui scenarios recorded blocked without a run (an api scenario failed first): left out of this brief
     // U25: api scenarios run first; if any is not a clean pass, the ui scenarios are recorded blocked without running.
+    // U31: the ui runs a previous, interrupted verification of this same commit finished; reused only when every hash still matches.
+    const cpDoc = (runs) => ({ sha, scenarios_hash: scHash, criteria_hash: criteriaHash, evaluator_hash: evHash, runs });
+    let evHash = null; const cpRuns = []; const cpDone = new Map();
+    if (hasUi) {
+      evHash = evaluatorHash({ promptText: s.evaluatorPrompt(), effectiveModel: ev.model });
+      const cp = readCheckpoint(repoKey, id, sha, { scenarios_hash: scHash, criteria_hash: criteriaHash, evaluator_hash: evHash });
+      for (const r of cp?.runs ?? []) { cpRuns.push(r); cpDone.set(`${r.id}#${r.run}`, r); }
+    }
     const order = [...list.keys()].sort((a, b) => (list[a].kind === 'ui') - (list[b].kind === 'ui') || a - b);
     let apiBad = false;
     for (const i of order) {
@@ -611,8 +622,13 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
           const r = await cliRun(sc, command);
           runs.push(r.status); fams.push(r.failed);
         } else if (ui) {
-          const r = await uiRun(sc);
-          runs.push(r.status); fams.push(r.family);
+          const kept = cpDone.get(`${sc.id}#${k + 1}`);
+          if (kept) { runs.push(kept.status); fams.push(kept.family); } else {
+            const r = await uiRun(sc);
+            runs.push(r.status); fams.push(r.family);
+            cpRuns.push({ id: sc.id, run: k + 1, status: r.status, ...(r.family && UI_FAMILIES.includes(r.family) ? { family: r.family } : {}), ...(r.steered === true ? { steered: true } : {}) });
+            try { writeCheckpoint(repoKey, id, cpDoc(cpRuns)); } catch { /* a checkpoint only saves work: a failed write costs a repeat, never a wrong result */ }
+          }
         } else runs.push((await oneRun(sc)).status);
         if (ui && runs[0] !== 'pass') break; // U22: ui only, run 2 is skipped when run 1 did not pass
       }
@@ -625,6 +641,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     const verdict = results.length > 0 && results.every((r) => r.status === 'pass' && !r.flaky) ? 'pass' : 'fail';
     const doc = { feature: id, sha, scenarios_hash: scHash, criteria_hash: criteriaHash, results, verdict, at: new Date().toISOString() };
     writeVerdict(repoKey, doc);
+    if (hasUi) removeCheckpoint(repoKey, id, sha);
     const brief = verdict === 'pass' ? [] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r, i) => !skipped.has(i) && (r.status !== 'pass' || r.flaky)), scenarios, scenarios.canary, runTokens);
     // cli and ui (the api result shape is unchanged): fixed family words per failing scenario id, for the driver's brief.
     outcome = { verdict, doc, brief, reused: false, ...(withFamilies ? { families: familyMap(results, families, list) } : {}), ...uiExtra() };

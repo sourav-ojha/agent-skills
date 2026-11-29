@@ -1,7 +1,7 @@
 // Run control around ui verification (Phase 1b, Task 10): a usage limit, a budget hold (the U48 preflight) and a stop at ci_passed,
 // --raise-budget releasing a ci_passed hold (the verification cap, evaluator turns outside the turn cap), and no WIP commit at
 // ci_passed. Through the shared harness with the real verifier, runUiScenario, the fake claude's evaluator mode, the real tap and the
-// fake browser MCP server. The checkpoint (reusing finished runs after an interruption) is 1b.2: --continue verifies from scratch here.
+// fake browser MCP server. The checkpoint (U31) keeps the finished runs across an interruption: --continue runs only the runs that were not finished.
 import test from './shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -36,8 +36,8 @@ test('a usage limit on evaluator session 2 stops the run at ci_passed with no ve
   const c = w.factory(['run', '--continue']);
   assert.equal(c.code, 0, c.out + c.err);
   assert.equal(w.queue().features[0].state, 'merged');
-  // no checkpoint in Slice 1 (1b.2): both runs of the scenario run again after the limit
-  assert.equal(evalRuns(w).length, 4);
+  // U31: run 1 finished before the limit, so the checkpoint keeps it: after --continue only run 2 runs (2 sessions before, 1 after)
+  assert.equal(evalRuns(w).length, 3);
   assert.equal(w.sh(w.builder, 'rev-parse', f.branch), head, 'no WIP commit');
   assert.equal(builderRuns(w, 'FEATURE-001').length, 1);
 });
