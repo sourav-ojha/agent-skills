@@ -48,6 +48,8 @@ Rules:
 - UI steps: one user action per step (open a page, click one control, type into one field, choose one option), in plain words a person would follow. 1 to 20 steps, at most 20 setup entries, 1 to 10 expect entries, each at most 500 characters, at most 10 ui scenarios per feature.
 - UI expectations describe the state of the page after the last step (what a person sees at the end), not something that happened on the way. An expect entry is a string (something that is shown) or {"absent": "<text>"} (something that must not be shown, such as a deleted item or an error).
 - UI setup creates the data the scenario needs, through the app's own pages. Every ui scenario that has setup carries {{CANARY}} in its setup AND in at least one expect entry; every scenario whose expectations involve saved data has a setup with {{CANARY}}.
+- UI persistence: a ui scenario whose steps add, edit or delete saved data ends with a step that opens the same page again (a reload), and its expectations describe the page after that reload. A deletion that only disappears from the page without the app storing it must fail the scenario; without the reload it passes.
+- UI expectations name what a person reads on the page (an item's name in the list, a message, a control), not data: do not expect raw JSON, a serialized object or debug output.
 - No URL schemes in ui strings (nothing like `http://`, `javascript:`, `data:` or `file:`).
 - No URLs to other hosts, no secrets, no shell commands.
 
