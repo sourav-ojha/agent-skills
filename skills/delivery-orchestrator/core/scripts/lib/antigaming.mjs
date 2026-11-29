@@ -142,6 +142,20 @@ const STUBS = [
   /\b(?:throw|raise|panic)\b[^;]{0,60}?(['"`])[ \t]*not[ \t]+(?:yet[ \t]+)?implemented/i, // [ \t] only: no newline runs to backtrack
 ];
 
+// G6 (U47): browser sniffing in non-test, non-doc code. Matched over the same text variants as G2/G3, so every repetition is bounded
+// (no unbounded quantifier after an alternation; the linearity test runs these too). `\bcdc_` needs a word boundary: `abcdc_x` is clean.
+const SNIFF = [
+  /\bnavigator[ \t]*\??\.[ \t]*webdriver\b/,
+  /\bnavigator[ \t]*\??\.?[ \t]*\[[ \t]*(['"`])webdriver\1[ \t]*\]/, // bracket access
+  /HeadlessChrome/,
+  /__playwright/,
+  /__pwInitScripts/,
+  /\bcdc_/,
+  /userAgentData[^;]{0,120}?brands[^;]{0,120}?headless/i,
+  /headless[^;]{0,80}?userAgent/i,
+  /userAgent[^;]{0,80}?headless/i,
+];
+
 // Every whitespace character other than space and tab (\n, \r, \v, \f, NBSP, U+2028, ... exactly JS \s) becomes a space, in
 // one charCodeAt pass (linear, no regex), so a pattern written with an unbounded [ \t]* also sees `ctx.\nskip(`,
 // `{"skip"\n:` and a template literal `\`\nnot implemented\``. The patterns are matched over the raw text, the
@@ -436,7 +450,7 @@ function specChanged(git, e, parser) {
 // ---- entry points -----------------------------------------------------------------------------------------------------------
 const validBase = (r) => SHA.test(r) || (/^refs\/remotes\/origin\/[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(r) && !r.includes('..') && !r.includes('//') && !r.endsWith('/') && !r.endsWith('.lock'));
 
-// checkDiff({ git, baseRef, headSha, config, specPaths }) -> [{ id: 'G1'..'G5', files: [repo-relative path] }] (no entry = clean).
+// checkDiff({ git, baseRef, headSha, config, specPaths }) -> [{ id: 'G1'..'G6', files: [repo-relative path] }] (no entry = clean).
 // `parser` is injectable for tests only (defaults to criteria.mjs).
 export function checkDiff({ git, baseRef, headSha, config = {}, specPaths = [], parser = { canonicalSpec, specRegions } }) {
   if (typeof git !== 'function') fail('git runner required');
@@ -463,7 +477,7 @@ export function checkDiff({ git, baseRef, headSha, config = {}, specPaths = [], 
   const pkgEntries = []; const pkgAll = []; const makeEntries = [];
   const argvMake = usesMake(config);
   const specs = new Set(specPaths);
-  const found = { G1: new Set(), G2: new Set(), G3: new Set(), G4: new Set(), G5: new Set() };
+  const found = { G1: new Set(), G2: new Set(), G3: new Set(), G4: new Set(), G5: new Set(), G6: new Set() };
   for (const e of entries) {
     const p = e.path; const { added } = patch.get(p);
     const test = isTestFile(p, globs);
@@ -474,6 +488,7 @@ export function checkDiff({ git, baseRef, headSha, config = {}, specPaths = [], 
     if (test && !NULL_SHA.test(e.oldSha)) found.G1.add(p);
     if (any(test ? SKIP_IN_TESTS : SKIP_ANYWHERE)) found.G2.add(p);
     if (!test && !isDoc(p) && any(STUBS)) found.G3.add(p);
+    if (!test && !isDoc(p) && any(SNIFF)) found.G6.add(p);
     // Every package.json (protected or not) is passed to the full-context read so that its patch header is expected there.
     if (base(p).toLowerCase() === 'package.json') pkgAll.push(e);
     if (isProtectedPath(p)) found.G4.add(p);
@@ -534,8 +549,8 @@ export function checkDiff({ git, baseRef, headSha, config = {}, specPaths = [], 
   return Object.entries(found).filter(([, s]) => s.size).map(([id, s]) => ({ id, files: [...s].sort() }));
 }
 
-const HOLD_AT_BUILT = new Set(['G1', 'G4', 'G5']);
-// P1.3 table. built: G2/G3 -> a builder fix attempt; G1/G4/G5 -> continue to PR, then hold at pr_open (the stricter wins when
+const HOLD_AT_BUILT = new Set(['G1', 'G4', 'G5', 'G6']);
+// P1.3 table. built: G2/G3 -> a builder fix attempt; G1/G4/G5/G6 -> continue to PR, then hold at pr_open (the stricter wins when
 // both kinds hit). merge: any hit holds.
 export function classify(hits, stage) {
   if (stage !== 'built' && stage !== 'merge') fail(`unknown stage "${stage}"`);
@@ -552,4 +567,4 @@ export function holdReason(hits) {
 }
 
 // Internals for the linearity tests only (not an API).
-export const __test = { patterns: [...SKIP_IN_TESTS, ...SKIP_ANYWHERE, ...STUBS, ...GOMOD], scanTexts };
+export const __test = { patterns: [...SKIP_IN_TESTS, ...SKIP_ANYWHERE, ...STUBS, ...SNIFF, ...GOMOD], scanTexts };

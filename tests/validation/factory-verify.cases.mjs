@@ -213,7 +213,7 @@ function underTty(r, ...args) {
 
 test('retry --note under a real terminal: needs a note, records it bound to the head sha, returns to pr_open', (t) => {
   const r = shipped();
-  r.edit((f) => { f.state = 'awaiting_human'; f.hold_kind = 'antigaming'; f.reason = 'G1'; f.hold_sha = f.ci_sha; f.hold_ids = ['G1', 'bogus']; });
+  r.edit((f) => { f.state = 'awaiting_human'; f.hold_kind = 'antigaming'; f.reason = 'G1'; f.hold_sha = f.ci_sha; f.hold_ids = ['G1', 'G6', 'bogus']; });
   const a = underTty(r, 'retry', 'FEATURE-001');
   if (!a) { t.skip('script(1) is not available: cannot allocate a pseudo-terminal'); fs.rmSync(r.root, { recursive: true, force: true }); return; }
   assert.notEqual(a.code, 0, a.out); assert.match(a.out + a.err, /--note/);
@@ -223,12 +223,12 @@ test('retry --note under a real terminal: needs a note, records it bound to the 
   const b = underTty(r, 'retry', 'FEATURE-001', '--note', 'reviewed the diff, the test change is intended');
   assert.equal(b.code, 0, b.out + b.err);
   const f = r.feat();
-  assert.match(b.out + b.err, new RegExp(`override for FEATURE-001: commit ${f.ci_sha}, anti-gaming checks G1`), 'the held sha and ids are shown at the terminal');
+  assert.match(b.out + b.err, new RegExp(`override for FEATURE-001: commit ${f.ci_sha}, anti-gaming checks G1, G6`), 'the held sha and ids are shown at the terminal');
   assert.equal(f.state, 'pr_open');
   assert.equal(f.override_note, 'reviewed the diff, the test change is intended');
   assert.equal(f.override_sha, f.ci_sha, 'bound to the held commit');
-  assert.deepEqual(f.override_ids, ['G1'], 'only the held G-ids (junk dropped)');
-  assert.ok(Q.overrideValid(f, f.ci_sha, ['G1']));
+  assert.deepEqual(f.override_ids, ['G1', 'G6'], 'only the held G-ids (junk dropped, G6 kept)');
+  assert.ok(Q.overrideValid(f, f.ci_sha, ['G1', 'G6']));
   assert.equal(Q.overrideValid(f, f.ci_sha, ['G1', 'G4']), false, 'a new G-id is not covered');
   assert.ok(!f.hold_kind);
   fs.rmSync(r.root, { recursive: true, force: true });

@@ -917,7 +917,7 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
     const held = f.hold_sha || f.ci_sha;
     if (!SHA.test(String(held))) die(`${f.id} has no held commit recorded; an override cannot be bound to one`);
     if (v.headRefOid !== held) die(`${f.id}: the PR head moved since the hold (held ${held.slice(0, 8)}, now ${flat(v.headRefOid, 40).slice(0, 8)}): an override covers only the held commit; the new commits need CI, verification and the anti-gaming checks again`);
-    const ids = Array.isArray(f.hold_ids) ? f.hold_ids.filter((x) => /^G[1-5]$/.test(x)) : [];
+    const ids = Array.isArray(f.hold_ids) ? f.hold_ids.filter((x) => /^G[1-6]$/.test(x)) : [];
     console.error(`override for ${f.id}: commit ${held}, anti-gaming checks ${ids.length ? ids.join(', ') : '(none recorded: nothing will be waived)'}`);
     f.override_note = note; f.override_sha = held; f.override_ids = ids; f.hold_kind = null;
   }
@@ -949,8 +949,8 @@ C.hold = () => {
     f.budget_hold = { from: f.state }; f.budget_hit = true; // sticky: survives the unhold
   }
   if (kind === 'antigaming') {
-    const ids = parseList(opt.ids).filter((x) => /^G[1-5]$/.test(x));
-    if (!SHA.test(String(opt.sha || '')) || !ids.length) die('an anti-gaming hold needs --sha <40-hex> and --ids G1..G5');
+    const ids = parseList(opt.ids).filter((x) => /^G[1-6]$/.test(x));
+    if (!SHA.test(String(opt.sha || '')) || !ids.length) die('an anti-gaming hold needs --sha <40-hex> and --ids G1..G6');
     f.hold_sha = opt.sha; f.hold_ids = [...new Set(ids)].sort();
   }
   f.hold_kind = kind;
