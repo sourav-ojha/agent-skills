@@ -1,8 +1,8 @@
 diff --git a/src/ui/app.js b/src/ui/app.js
-index 3120155..00d6215 100644
+index 3120155..9f7fbe2 100644
 --- a/src/ui/app.js
 +++ b/src/ui/app.js
-@@ -2,9 +2,14 @@
+@@ -2,25 +2,48 @@
  const list = document.getElementById('list');
  const count = document.getElementById('count');
  const empty = document.getElementById('empty');
@@ -18,7 +18,19 @@ index 3120155..00d6215 100644
      const li = document.createElement('li');
      li.dataset.id = t.id;
      if (t.done) li.classList.add('done');
-@@ -15,12 +20,22 @@ function render(items) {
+     const span = document.createElement('span');
+     span.className = 'title';
+     span.textContent = t.title;
+-    li.append(span);
++    const box = document.createElement('input');
++    box.type = 'checkbox';
++    box.checked = t.done;
++    box.setAttribute('aria-label', `Complete ${t.title}`);
++    box.onchange = async () => {
++      await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done: box.checked }) });
++      await load();
++    };
++    li.append(box, span);
      return li;
    }));
    count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;

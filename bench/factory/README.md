@@ -84,7 +84,7 @@ node bench/factory/run.mjs --kind ui                           # Stage B: the he
 
 Authoring the scenarios works as above, with `ui` scenarios (the author prompt's reload-after-delete rule applies); store them as
 `bench/factory/scenarios/FEATURE-015..028.json` (gitignored). A real UI run needs the browser tools (`factory browser --check`),
-a logged-in `claude`, macOS `sandbox-exec` and port 47613, and **spends model tokens**: about 8k per evaluator session (`tokensOf`;
+macOS `sandbox-exec` and port 47613, and a **dedicated factory `HOME`** logged in to `claude` whose `.claude/settings.json` holds only the allowed keys (reset it to `{}` after logging in; every model session, the evaluator included, is refused with `settings_unsafe` otherwise; see factory-driver.md, "Before the first run"). Run with `HOME=<that home> FACTORY_HOME=<short path, at most 34 bytes, with the browser tools installed and checked> node bench/factory/run.mjs --kind ui ...`; `--token-cap N` (default 5,000,000) stops the run before the next evaluator session once N tokens are used, and **spends model tokens**: about 8k per evaluator session (`tokensOf`;
 `cache_read` is reported separately), two sessions per scenario, so a full held-out run is 37 cases times the scenarios per feature times two sessions. Set `budgets.day_tokens` first (measured caps: 5M for an evaluator-only held-out run, 15M for a
 benchmark day, 4M for a Stage D day).
 

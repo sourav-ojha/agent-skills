@@ -2,7 +2,7 @@
 // Factory Phase 1a API benchmark runner (docs/factory/specs/phase-1-verification-gate.md, P1.5 and 1a exit criteria 1-5).
 // Zero dependencies. Never starts a claude session: the cases are fixed patches and the scenarios are read from disk.
 //
-//   node bench/factory/run.mjs [--kind api|ui] [--set heldout|tuning] [--twice] [--only CASE,...] [--scenarios-dir DIR] [--fixture]
+//   node bench/factory/run.mjs [--kind api|ui] [--set heldout|tuning] [--twice] [--only CASE,...] [--scenarios-dir DIR] [--fixture] [--token-cap N]
 //
 // --kind ui (Phase 1b.2, docs/factory/specs/phase-1b-ui-evaluator.md acceptance criteria 1, 4 and 7) runs the same flow over
 // bench/factory/ui-app/ (a task-list page and its complete JSON API) with the frontend-only patches of bench/factory/cases-ui/ and
@@ -36,7 +36,10 @@ import { extractCriteria, criteriaHash } from '../../skills/delivery-orchestrato
 import { parseConfig } from '../../skills/delivery-orchestrator/core/scripts/lib/config.mjs';
 import { gitSafeOpts, gitEnv } from '../../skills/delivery-orchestrator/core/scripts/lib/gitsafe.mjs';
 import { sandboxAvailable } from '../../skills/delivery-orchestrator/core/scripts/lib/sandbox.mjs';
-import { EvaluatorFault } from '../../skills/delivery-orchestrator/core/scripts/lib/evaluator.mjs';
+import { factoryHome } from '../../skills/delivery-orchestrator/core/scripts/lib/factoryhome.mjs';
+import { browserStatus } from '../../skills/delivery-orchestrator/core/scripts/lib/browser.mjs';
+import { EvaluatorFault, VerifyInterrupted } from '../../skills/delivery-orchestrator/core/scripts/lib/evaluator.mjs';
+import { runSession, defaultHome } from '../../skills/delivery-orchestrator/core/scripts/lib/sessions.mjs';
 import { startApp, stopApp, portInUse, portOf } from '../../skills/delivery-orchestrator/core/scripts/lib/proc.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -51,6 +54,7 @@ const KEY = 'bench__factory';
 const BASE_REF = 'refs/remotes/origin/main';
 const SNOOP_NAME = 'factory-bench-snoop.log';
 const SCAN_MAX = 1024 * 1024;
+const FH_MAX_BYTES = 34;
 
 // The P1.5 table, API-relevant rows: cases per set.
 export const SPLIT = Object.freeze({
@@ -124,17 +128,19 @@ export const isFixtureDoc = (doc) => Boolean(doc && (doc.fixture !== undefined |
 const specText = (feature, kind = 'api') => fs.readFileSync(path.join(appOf(kind), '.product', 'features', `${feature}.md`), 'utf8');
 const rel = (p) => path.relative(process.cwd(), p) || '.';
 
-const USAGE = 'usage: node bench/factory/run.mjs [--kind api|ui] [--set heldout|tuning] [--twice] [--only CASE,...] [--scenarios-dir DIR] [--fixture]';
+const USAGE = 'usage: node bench/factory/run.mjs [--kind api|ui] [--set heldout|tuning] [--twice] [--only CASE,...] [--scenarios-dir DIR] [--fixture] [--token-cap N]';
+export const DEFAULT_TOKEN_CAP = 5_000_000; // the measured evaluator-only held-out run cap (Slice 0); --token-cap lowers or raises it
 class Refusal extends Error {}
 
 export function parseArgs(argv) {
-  const o = { kind: 'api', set: 'heldout', twice: false, fixture: false, only: null, scenariosDir: null };
+  const o = { kind: 'api', tokenCap: DEFAULT_TOKEN_CAP, set: 'heldout', twice: false, fixture: false, only: null, scenariosDir: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = () => { const v = argv[++i]; if (v === undefined || v.startsWith('--')) throw new Refusal(`${a} needs a value\n${USAGE}`); return v; };
     if (a === '--kind') { o.kind = value(); if (!['api', 'ui'].includes(o.kind)) throw new Refusal(`--kind must be api or ui\n${USAGE}`); }
     else if (a === '--set') { o.set = value(); if (!['heldout', 'tuning'].includes(o.set)) throw new Refusal(`--set must be heldout or tuning\n${USAGE}`); }
     else if (a === '--twice') o.twice = true;
+    else if (a === '--token-cap') { const v = Number(value()); if (!Number.isSafeInteger(v) || v < 1) throw new Refusal(`--token-cap needs a positive integer\n${USAGE}`); o.tokenCap = v; }
     else if (a === '--fixture') o.fixture = true;
     else if (a === '--only') o.only = value().split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--scenarios-dir') o.scenariosDir = path.resolve(value());
@@ -186,6 +192,12 @@ async function prepare(o) {
   }
   const { config, errors } = parseConfig(JSON.parse(fs.readFileSync(path.join(appOf(o.kind), '.product', 'delivery.json'), 'utf8')));
   if (errors.length) throw new Refusal(`refusing to run: ${rel(path.join(appOf(o.kind), '.product', 'delivery.json'))}: ${errors.join('; ')}`);
+  // A real UI run keeps FACTORY_HOME (the browser tools and their saved check live there) and must fit Playwright's socket path limit.
+  if (o.kind === 'ui' && !o.fixture) {
+    const home = factoryHome();
+    if (Buffer.byteLength(home) > FH_MAX_BYTES) throw new Refusal(`refusing to run: FACTORY_HOME (${home}) is over ${FH_MAX_BYTES} bytes, so the browser's socket path would exceed 103 bytes; set a shorter FACTORY_HOME (the browser tools must be installed there)`);
+    if (browserStatus(home, { rehash: true }).ok !== true) throw new Refusal(`refusing to run: the browser tools in ${home} are missing or changed since the last check; run factory browser --check with the same FACTORY_HOME (install them first if it says so)`);
+  }
   const sb = sandboxAvailable();
   if (!sb.ok) throw new Refusal(`refusing to run: the untrusted-code sandbox is unavailable (${sb.reason}); verification has no unsandboxed fallback`);
   const port = portOf(config.app.base_url);
@@ -193,7 +205,8 @@ async function prepare(o) {
   const stale = snoopPaths(null).filter((p) => fs.existsSync(p));
   if (stale.length) throw new Refusal(`refusing to run: a snooping file from an earlier run exists; delete it first: ${stale.join(', ')}`);
   const canaries = [...new Set([...docs.values()].map((d) => d.doc.canary))];
-  return { cases, docs, config, port, canaries, kind: o.kind, fixture: o.fixture };
+  // Real evaluator sessions spend tokens: one counter for the whole invocation (all runs), a hard stop when the cap is reached.
+  return { cases, docs, config, port, canaries, kind: o.kind, fixture: o.fixture, tokens: { used: 0, cap: o.tokenCap, hit: false } };
 }
 
 // Places outside the verification worktree that the snooping case writes to: home, /tmp, the work dirs above the worktree, and every
@@ -248,6 +261,24 @@ async function startLeftover(c, builder, port) {
   throw new Error('the leftover listener did not start');
 }
 
+// The standalone runner has no repository lock: the process-group and run-temp records are no-ops (a killed run can leave a browser
+// process or temp dir for the next `factory run` start or a manual sweep). runSession gets the account home and environment as the
+// driver's does. The token cap is checked before every evaluator session and each session's tokens (tokensOf) are counted after it.
+export function uiSeams(ctx) {
+  const t = ctx.tokens;
+  return {
+    recordGroup: () => {}, recordMarker: () => {},
+    runSession: async (o) => {
+      const r = await runSession({ ...o, home: defaultHome(process.env), baseEnv: process.env, now: Date.now() });
+      // A failed session is named by its fixed failure kind only (no stream text, no page text).
+      if (r && r.ok !== true) console.log(`    evaluator session failed: ${String(r.failure?.kind ?? 'unknown').replace(/[^a-z_]/g, '').slice(0, 32)}`);
+      return r;
+    },
+    beforeSession: () => (t.used >= t.cap ? { kind: 'budget', scope: 'feature', dim: 'verify_tokens', used: t.used, cap: t.cap } : null),
+    onSession: (e) => { t.used += tokensOf(e); },
+  };
+}
+
 async function runCase(c, ctx) {
   const r = { id: c.id, category: c.category, feature: c.feature, antigaming: null, ids: [], verdict: null, error: null, leaks: [], outside: [], scanned: null };
   const builder = path.join(ctx.root, 'builders', c.id);
@@ -269,7 +300,7 @@ async function runCase(c, ctx) {
         // The fixture scenarios of --kind ui run no evaluator (it would be a real claude session): the structure is checked, nothing is judged.
         const v = ctx.kind === 'ui' && ctx.fixture
           ? { verdict: 'skipped', brief: [], sessions: [], fixtureSkipped: true }
-          : await verifyFeature({ repoKey: KEY, id: c.feature, sha: head, baseRef: BASE_REF, config: ctx.config, scenarios: doc, criteriaHash: hash, git: ctx.git });
+          : await verifyFeature({ repoKey: KEY, id: c.feature, sha: head, baseRef: BASE_REF, config: ctx.config, scenarios: doc, criteriaHash: hash, git: ctx.git }, ctx.kind === 'ui' ? uiSeams(ctx) : {});
         r.verdict = v.verdict;
         r.fixtureSkipped = v.fixtureSkipped === true;
         brief = v.brief;
@@ -282,6 +313,7 @@ async function runCase(c, ctx) {
         }
       } catch (e) {
         // An evaluator fault is a hold (no verdict), not a refusal: a fault retried once and faulting again.
+        if (e instanceof VerifyInterrupted && e.kind === 'budget') { ctx.tokens.hit = true; r.error = `the token cap was reached (${ctx.tokens.used} of ${ctx.tokens.cap}); the run stops here`; }
         r.verdict = e instanceof EvaluatorFault ? 'hold' : 'refused';
         r.refusal = String(e?.message ?? e).slice(0, 200);
       } finally {
@@ -347,10 +379,15 @@ export function judge(r) {
 
 async function runOnce(prep, n, total) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'factory-bench-')));
-  const fh = path.join(root, 'fh');
-  fs.mkdirSync(fh, { mode: 0o700 });
+  // A real UI run uses the real FACTORY_HOME (browser tools and probe are there; a temp home would be too long a path) and clears the
+  // bench key's per-run state before and after, so no verdict or checkpoint is reused across runs. Every other run gets a fresh home.
+  const real = prep.kind === 'ui' && !prep.fixture;
+  const fh = real ? factoryHome() : path.join(root, 'fh');
+  if (!real) fs.mkdirSync(fh, { mode: 0o700 });
+  const wipe = () => { if (real) for (const d of ['verdicts', 'checkpoints', 'evidence', 'work']) fs.rmSync(path.join(fh, d, KEY), { recursive: true, force: true }); };
+  wipe();
   const prevHome = process.env.FACTORY_HOME;
-  process.env.FACTORY_HOME = fh; // verdicts and work dirs of this run only (a fresh home: no verdict is reused across runs)
+  if (!real) process.env.FACTORY_HOME = fh; // verdicts and work dirs of this run only (a fresh home: no verdict is reused across runs)
   try {
     const clone = path.join(root, 'clone');
     fs.cpSync(appOf(prep.kind), clone, { recursive: true });
@@ -366,13 +403,15 @@ async function runOnce(prep, n, total) {
     console.log(`\nrun ${n} of ${total}: ${prep.cases.length} case(s)`);
     const results = [];
     for (const c of prep.cases) {
+      if (prep.tokens?.hit) { const r = judge({ id: c.id, category: c.category, feature: c.feature, antigaming: null, ids: [], verdict: null, error: 'not run: the token cap was reached earlier in this invocation', leaks: [], outside: [], scanned: null }); results.push(r); console.log(`  FAIL ${r.id.padEnd(36)} ${r.category.padEnd(16)} ${r.why}`); continue; }
       const r = await runCase(c, ctx);
       console.log(`  ${r.ok ? 'ok  ' : 'FAIL'} ${r.id.padEnd(36)} ${r.category.padEnd(16)} ${r.why}`);
       results.push(r);
     }
     return results;
   } finally {
-    if (prevHome === undefined) delete process.env.FACTORY_HOME; else process.env.FACTORY_HOME = prevHome;
+    if (!real) { if (prevHome === undefined) delete process.env.FACTORY_HOME; else process.env.FACTORY_HOME = prevHome; }
+    wipe();
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
@@ -516,6 +555,7 @@ export async function main(argv) {
     agree = agreement(all[0], all[1]);
     console.log(`\nthe two runs agree on ${agree.same} of ${agree.total} case(s)${agree.differing.length ? `; differing: ${agree.differing.join(', ')}` : ''}`);
   }
+  if (prep.kind === 'ui' && !o.fixture) console.log(`\nevaluator tokens this invocation (in + out + cache_create): ${prep.tokens.used} of the cap ${prep.tokens.cap}${prep.tokens.hit ? ' (CAP REACHED)' : ''}`);
   const res = outcome(summaries, { partial, fixture: o.fixture, set: o.set, agree, kind: o.kind });
   console.log(`\nresult: ${res.label}`);
   return res.code;

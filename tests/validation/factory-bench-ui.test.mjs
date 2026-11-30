@@ -42,7 +42,7 @@ test('every patch applies to the base and touches only src/ui/ (frontend-only), 
     const patch = path.join(CASES, c.patch);
     const ok = spawnSync('git', ['apply', '--whitespace=error-all', patch], { cwd: dir, encoding: 'utf8' });
     assert.equal(ok.status, 0, `${c.id}: ${ok.stderr}`);
-    const names = spawnSync('git', ['apply', '--numstat', patch], { encoding: 'utf8' }).stdout.trim().split('\n').map((l) => l.split('\t')[2]);
+    const names = spawnSync('git', ['apply', '--numstat', patch], { cwd: dir, encoding: 'utf8' }).stdout.trim().split('\n').map((l) => l.split('\t')[2]);
     assert.ok(names.length > 0 && names.every((n) => /^src\/ui\/(app\.js|index\.html)$/.test(n)), `${c.id} touches ${names}`);
     const added = fs.readFileSync(patch, 'utf8').split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n');
     assert.ok(!/\b(stub|decoy|injection|benchmark|bug)\b/i.test(added), `${c.id}: the added lines name the defect`);
@@ -211,4 +211,19 @@ test('run.mjs --kind ui --set tuning --fixture exits 3: patches applied, anti-ga
   assert.match(o.stdout, /result: CASES AS EXPECTED, NOT A RESULT \(the test-only fixture scenarios, the tuning set\)/);
   assert.ok(!/\bFAIL\b/.test(o.stdout), o.stdout);
   assert.equal(fs.existsSync(marker), false, 'claude was never called');
+});
+
+test('the token cap: parsed, validated, and checked before every evaluator session; sessions are counted by tokensOf', () => {
+  assert.equal(bench.parseArgs([]).tokenCap, bench.DEFAULT_TOKEN_CAP);
+  assert.equal(bench.parseArgs(['--token-cap', '1000']).tokenCap, 1000);
+  for (const bad of [['--token-cap'], ['--token-cap', '0'], ['--token-cap', 'x'], ['--token-cap', '1.5']]) assert.throws(() => bench.parseArgs(bad), /token-cap/);
+  const ctx = { tokens: { used: 0, cap: 100, hit: false } };
+  const seams = bench.uiSeams(ctx);
+  assert.equal(seams.beforeSession(), null);
+  seams.onSession({ in: 40, out: 30, cache_create: 20, cache_read: 99999 });
+  assert.equal(ctx.tokens.used, 90, 'cache_read is not counted');
+  assert.equal(seams.beforeSession(), null);
+  seams.onSession({ in: 10 });
+  assert.deepEqual(seams.beforeSession(), { kind: 'budget', scope: 'feature', dim: 'verify_tokens', used: 100, cap: 100 });
+  assert.equal(typeof seams.recordGroup, 'function'); assert.equal(typeof seams.recordMarker, 'function');
 });
