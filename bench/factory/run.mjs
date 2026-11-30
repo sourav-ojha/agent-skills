@@ -39,9 +39,10 @@ import { sandboxAvailable } from '../../skills/delivery-orchestrator/core/script
 import { factoryHome } from '../../skills/delivery-orchestrator/core/scripts/lib/factoryhome.mjs';
 import { browserStatus } from '../../skills/delivery-orchestrator/core/scripts/lib/browser.mjs';
 import { EvaluatorFault, VerifyInterrupted } from '../../skills/delivery-orchestrator/core/scripts/lib/evaluator.mjs';
-import { runSession, defaultHome } from '../../skills/delivery-orchestrator/core/scripts/lib/sessions.mjs';
+import { uiSeams } from './ui-session.mjs';
 import { startApp, stopApp, portInUse, portOf } from '../../skills/delivery-orchestrator/core/scripts/lib/proc.mjs';
 
+export { uiSeams };
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const APP = path.join(HERE, 'app');
 export const CASES_DIR = path.join(HERE, 'cases');
@@ -259,24 +260,6 @@ async function startLeftover(c, builder, port) {
   }
   await stopApp(app, { graceMs: 2000 });
   throw new Error('the leftover listener did not start');
-}
-
-// The standalone runner has no repository lock: the process-group and run-temp records are no-ops (a killed run can leave a browser
-// process or temp dir for the next `factory run` start or a manual sweep). runSession gets the account home and environment as the
-// driver's does. The token cap is checked before every evaluator session and each session's tokens (tokensOf) are counted after it.
-export function uiSeams(ctx) {
-  const t = ctx.tokens;
-  return {
-    recordGroup: () => {}, recordMarker: () => {},
-    runSession: async (o) => {
-      const r = await runSession({ ...o, home: defaultHome(process.env), baseEnv: process.env, now: Date.now() });
-      // A failed session is named by its fixed failure kind only (no stream text, no page text).
-      if (r && r.ok !== true) console.log(`    evaluator session failed: ${String(r.failure?.kind ?? 'unknown').replace(/[^a-z_]/g, '').slice(0, 32)}`);
-      return r;
-    },
-    beforeSession: () => (t.used >= t.cap ? { kind: 'budget', scope: 'feature', dim: 'verify_tokens', used: t.used, cap: t.cap } : null),
-    onSession: (e) => { t.used += tokensOf(e); },
-  };
 }
 
 async function runCase(c, ctx) {

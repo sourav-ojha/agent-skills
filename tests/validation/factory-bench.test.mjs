@@ -218,6 +218,10 @@ test('run.mjs and the bench sources never start claude', () => {
     const text = fs.readFileSync(f, 'utf8');
     assert.doesNotMatch(text, /sessions\.mjs|runSession|['"`]claude['"`]/, `${path.relative(REPO, f)} must not run a claude session`);
   }
+  // the one place a model session can start is the --kind ui evaluator: bench/factory/ui-session.mjs, never reached by the api kind
+  const holders = fs.readdirSync(BENCH).filter((f) => f.endsWith('.mjs') && /sessions\.mjs|runSession/.test(fs.readFileSync(path.join(BENCH, f), 'utf8')));
+  assert.deepEqual(holders, ['ui-session.mjs']);
+  assert.match(fs.readFileSync(RUN, 'utf8'), /ctx\.kind === 'ui' \? uiSeams\(ctx\) : \{\}/, 'uiSeams is only built for a ui run');
 });
 
 test('run.mjs with the default scenarios path (no --scenarios-dir) refuses with the missing-stored-scenarios message', (t) => {
