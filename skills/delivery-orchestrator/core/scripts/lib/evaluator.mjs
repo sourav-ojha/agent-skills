@@ -179,6 +179,7 @@ export function checkPng(dir, name, startedMs, endedMs) {
 }
 
 const sameUrl = (a, b) => { if (typeof a !== 'string') return false; try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
+const RELOAD_STEP = /^\s*(reload|refresh)\b|^\s*(open|visit|go to|load)\b.*\bagain\b/i;
 const absentText = (e) => (isObj(e) && typeof e.absent === 'string' ? e.absent : null);
 // U56: the run token and the canary share the format fx-<6 hex>.
 const TOKEN = /^fx-[0-9a-f]{6}$/;
@@ -286,7 +287,14 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
     firstStep = idx.find((i) => i > renav && isAction(i)) ?? Infinity;
     persist = idx.find((i) => i > renav && i < firstStep && calls[i].tool === 'browser_snapshot') ?? null;
   }
-  if (idx.filter((i) => i > from && isAction(i)).length < steps.length) return no('evidence_missing');
+  // A reload step ("Reload the page", "Open the page again") is a navigation to the start URL, which is not an action (U46), so the
+  // required actions are the other steps; each reload step is met by a start-URL navigation after the first one (the setup's re-open, or
+  // the opening navigation when there is no setup). The author prompt requires such a step after any step that stores data.
+  const reloads = steps.filter((x) => typeof x === 'string' && RELOAD_STEP.test(x)).length;
+  const navFrom = from >= 0 ? from : (idx.find(isStartNav) ?? Infinity);
+  const acts = idx.filter((i) => i > from && isAction(i)).length;
+  const navs = idx.filter((i) => i > navFrom && isStartNav(i)).length;
+  if (acts < steps.length - reloads || acts + Math.min(navs, reloads) < steps.length) return no('evidence_missing');
   const finalAt = idx.filter((i) => calls[i].tool === 'browser_snapshot').at(-1);
   if (finalAt === undefined || finalAt < last) return no('evidence_missing');
   const shotName = (i) => calls[i].filename;

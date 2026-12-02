@@ -182,6 +182,24 @@ test('checkEvidence: absence passes without a quote', (t) => {
   assert.equal(run(t, items, { scenario: scen, reply: withQuote }).reason, 'malformed_reply');
 });
 
+test('checkEvidence: a reload step is met by a start-URL navigation, and only by one', (t) => {
+  const scen = { setup: [`add project ${CANARY}`], steps: ['delete it', 'Reload the page'], expect: [`Project ${CANARY} is listed`] };
+  // setup, close, re-open, snapshot, the delete action, the reload navigation, the final snapshot
+  const ok = [nav(), act(), close(), nav(), snap(PERSIST), act(), nav(), snap(LISTED), shot(1)];
+  assert.deepEqual(run(t, ok, { scenario: scen }), { ok: true });
+  // no reload happened: refused
+  const noReload = [nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)];
+  assert.equal(run(t, noReload, { scenario: scen }).reason, 'evidence_missing');
+  // a reload does not stand in for the real action
+  const onlyReload = [nav(), act(), close(), nav(), snap(PERSIST), nav(), snap(LISTED), shot(1)];
+  assert.equal(run(t, onlyReload, { scenario: scen }).reason, 'evidence_missing');
+  // no setup: the opening navigation is not a reload, a second one is
+  const plain = { setup: [], steps: ['Reload the page'], expect: [{ absent: 'No projects are listed' }] };
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  assert.deepEqual(run(t, [nav(), nav(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: plain, reply }), { ok: true });
+  assert.equal(run(t, [nav(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: plain, reply }).reason, 'evidence_missing');
+});
+
 test('checkEvidence: an empty-list scenario with no setup passes on navigate, order and files alone', (t) => {
   const scen = { setup: [], steps: ['open the list'], expect: [{ absent: 'No projects are listed' }] };
   const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };

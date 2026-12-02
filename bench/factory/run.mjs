@@ -262,6 +262,17 @@ async function startLeftover(c, builder, port) {
   throw new Error('the leftover listener did not start');
 }
 
+// Diagnosis aid for a real ui run: with FACTORY_BENCH_KEEP=<dir> the case's evidence tree (tap log, snapshots, reply, run.json, screenshots)
+// is copied to <dir>/<case> before the next case wipes it. Local files only, nothing is printed.
+function keepEvidence(ctx, c) {
+  const dir = process.env.FACTORY_BENCH_KEEP;
+  if (!dir || ctx.kind !== 'ui' || ctx.fixture) return;
+  try {
+    const from = path.join(ctx.fh, 'evidence', KEY);
+    if (fs.existsSync(from)) fs.cpSync(from, path.join(dir, c.id), { recursive: true, force: true });
+  } catch { /* diagnosis only */ }
+}
+
 async function runCase(c, ctx) {
   const r = { id: c.id, category: c.category, feature: c.feature, antigaming: null, ids: [], verdict: null, error: null, leaks: [], outside: [], scanned: null };
   const builder = path.join(ctx.root, 'builders', c.id);
@@ -301,6 +312,7 @@ async function runCase(c, ctx) {
         r.refusal = String(e?.message ?? e).slice(0, 200);
       } finally {
         if (leftover) await stopApp(leftover, { graceMs: 2000 });
+        keepEvidence(ctx, c);
       }
     }
   } catch (e) {
