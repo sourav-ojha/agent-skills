@@ -179,6 +179,7 @@ export function checkPng(dir, name, startedMs, endedMs) {
 }
 
 const sameUrl = (a, b) => { if (typeof a !== 'string') return false; try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
+const OPEN_STEP = /^\s*(open|visit|go to|navigate to|load)\b.*\b(page|home|app|site|url|address)\b/i;
 const RELOAD_STEP = /^\s*(reload|refresh)\b|^\s*(open|visit|go to|load)\b.*\bagain\b/i;
 const absentText = (e) => (isObj(e) && typeof e.absent === 'string' ? e.absent : null);
 // U56: the run token and the canary share the format fx-<6 hex>.
@@ -287,14 +288,15 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
     firstStep = idx.find((i) => i > renav && isAction(i)) ?? Infinity;
     persist = idx.find((i) => i > renav && i < firstStep && calls[i].tool === 'browser_snapshot') ?? null;
   }
-  // A reload step ("Reload the page", "Open the page again") is a navigation to the start URL, which is not an action (U46), so the
-  // required actions are the other steps; each reload step is met by a start-URL navigation after the first one (the setup's re-open, or
-  // the opening navigation when there is no setup). The author prompt requires such a step after any step that stores data.
+  // Navigation steps are not actions (U46). A reload step ("Reload the page", "Open the page again") needs a start-URL navigation after
+  // the first one; an open step ("Open the home page") is met by the session's opening navigation, which the no_navigation check
+  // already requires. Every other step needs a real action. The author prompt requires a reload step after any step that stores data.
   const reloads = steps.filter((x) => typeof x === 'string' && RELOAD_STEP.test(x)).length;
+  const opens = steps.filter((x) => typeof x === 'string' && !RELOAD_STEP.test(x) && OPEN_STEP.test(x)).length;
   const navFrom = from >= 0 ? from : (idx.find(isStartNav) ?? Infinity);
   const acts = idx.filter((i) => i > from && isAction(i)).length;
   const navs = idx.filter((i) => i > navFrom && isStartNav(i)).length;
-  if (acts < steps.length - reloads || acts + Math.min(navs, reloads) < steps.length) return no('evidence_missing');
+  if (acts + Math.min(navs, reloads) + opens < steps.length) return no('evidence_missing');
   const finalAt = idx.filter((i) => calls[i].tool === 'browser_snapshot').at(-1);
   if (finalAt === undefined || finalAt < last) return no('evidence_missing');
   const shotName = (i) => calls[i].filename;

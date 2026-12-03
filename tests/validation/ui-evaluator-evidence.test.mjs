@@ -200,6 +200,21 @@ test('checkEvidence: a reload step is met by a start-URL navigation, and only by
   assert.equal(run(t, [nav(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: plain, reply }).reason, 'evidence_missing');
 });
 
+test('checkEvidence: an open-page step is met by the opening navigation, other steps still need actions', (t) => {
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  const scen = { setup: [], steps: ['Open the home page', 'Click the add button', 'Reload the page'], expect: [{ absent: 'No projects are listed' }] };
+  const body = [snap('- list [ref=e3]: (empty)'), shot(1)];
+  assert.deepEqual(run(t, [nav(), act(), nav(), ...body], { scenario: scen, reply }), { ok: true });
+  // the click is missing: refused, an open step does not stand in for it
+  assert.equal(run(t, [nav(), nav(), ...body], { scenario: scen, reply }).reason, 'evidence_missing');
+  // the reload is missing: refused
+  assert.equal(run(t, [nav(), act(), ...body], { scenario: scen, reply }).reason, 'evidence_missing');
+  // "Open the edit form" names no page: it is an action step
+  const edit = { setup: [], steps: ['Open the edit form'], expect: [{ absent: 'No projects are listed' }] };
+  assert.equal(run(t, [nav(), ...body], { scenario: edit, reply }).reason, 'evidence_missing');
+  assert.deepEqual(run(t, [nav(), act(), ...body], { scenario: edit, reply }), { ok: true });
+});
+
 test('checkEvidence: an empty-list scenario with no setup passes on navigate, order and files alone', (t) => {
   const scen = { setup: [], steps: ['open the list'], expect: [{ absent: 'No projects are listed' }] };
   const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
