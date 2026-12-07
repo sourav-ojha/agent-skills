@@ -468,3 +468,34 @@ test('(f) no service handle is spread into a process env or the result (adminUrl
   const text = JSON.stringify([of(log, 'start').map((x) => x[2].env), of(log, 'seed').map((x) => x[2].env), r]);
   for (const sec of secrets) assert.ok(!text.includes(sec), 'a superuser secret leaked');
 });
+
+// ---- Task 10: the per-run reset counts (two scenarios) and a dirty cluster state --------------------------------------------------
+test('T10: two scenarios: migrate and snapshot once; clone, assertClean and redis restart once per scenario run', async (t) => {
+  const w = world(t, { docs: scenarios(2) });
+  const { s, log, docker } = seams();
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'pass');
+  const runs = of(log, 'scenario').length;
+  assert.equal(runs, 4, 'two scenarios, two runs each');
+  assert.equal(of(log, 'migrate').length, 1, 'migrate runs once');
+  assert.equal(of(log, 'snapshot').length, 1, 'the template is taken once');
+  assert.equal(of(log, 'clone').length, runs, 'one template clone per scenario run');
+  assert.equal(of(log, 'assertClean').length, runs, 'assertClean per scenario run');
+  assert.equal(of(log, 'restart').length, runs, 'one redis restart per scenario run');
+  assert.equal(docker.calls.filter((c) => c.argv[0] === 'restart').length, runs);
+  assert.equal(labeled(docker).length, 0);
+});
+
+test('T10: a non-empty pg_db_role_setting aborts the run fail-closed: blocked, never a pass and never an infra hold', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker();
+  const { s, log } = seams({ docker, over: { runApiScenario: async () => { docker.cfg.resetIneffective = true; /* the reset leaves the rows run 1 created */ labeled(docker).find((c) => c.service === 'postgres').pgRoleSettings = 1; return { status: 'pass' }; } } });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.notEqual(r.verdict, 'pass');
+  assert.equal(r.verdict, 'fail');
+  assert.equal(of(log, 'runId').length, 1, 'not retried as infra');
+  assert.equal(of(log, 'start').length, 2, 'run 2 started nothing (only run 1 api and web)');
+  assert.match(r.service_faults.join('\n'), /pg_db_role_setting is not empty/);
+  assert.deepEqual(r.brief, [`AC-1: ${VF.API_SYMPTOM}`], 'the cause never reaches the brief');
+  assert.equal(labeled(docker).length, 0);
+});
