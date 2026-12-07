@@ -18,8 +18,9 @@
 // recorded on the container (`psql`, `redisCmds`). Simulated state: `pgRoleSettings` (rows in pg_db_role_setting, per container;
 // the reset DO block empties it), `pgIsTemplate` (the working database "app" is marked IS_TEMPLATE: dropping it fails unless the
 // same input first runs ALTER DATABASE "app" WITH IS_TEMPLATE false), `pgRolePasswords` (role -> last password set by CREATE/ALTER
-// ROLE) and `aclUsers` (Redis ACL users created at runtime, lost on `docker restart`).
+// ROLE), `pgDbExists` / `pgDbOpen` (the working database exists / accepts connections) and `aclUsers` (Redis ACL users created at runtime, lost on `docker restart`).
 //   pgFail:          RegExp; a psql input matching it fails like psql with ON_ERROR_STOP (code 3, stderr echoes the input).
+//   pgFailAt:        RegExp; the statements before its first match in an input take effect, then psql fails there (partial run).
 //   pgCountOutput:   string; replaces the stdout of the pg_db_role_setting count query (garbage output).
 //   resetIneffective: the reset DO block runs but leaves pg_db_role_setting as it was.
 //   redisReply:      string; every redis-cli stdin command gets this reply instead of OK.
@@ -35,7 +36,7 @@ export function createFakeDocker(inject = {}) {
     portHost: inject.portHost || '127.0.0.1', readyAfter: inject.readyAfter ?? 1, rmFails: new Set(inject.rmFails || []),
     missing: new Set(inject.missing || []), failStart: new Set(inject.failStart || []), runThrows: new Set(inject.runThrows || []),
     runGarbage: new Set(inject.runGarbage || []),
-    pgFail: null, pgCountOutput: null, resetIneffective: false, redisReply: null, restartFails: false,
+    pgFail: null, pgFailAt: null, pgCountOutput: null, resetIneffective: false, redisReply: null, restartFails: false,
   };
   const containers = new Map();
   const calls = [];
@@ -46,7 +47,7 @@ export function createFakeDocker(inject = {}) {
   const fail = (stderr, code = 1) => ({ code, stdout: '', stderr });
   const find = (ref) => containers.get(ref) || [...containers.values()].find((c) => c.id.startsWith(ref));
 
-  const state = () => ({ psql: [], redisCmds: [], pgRoleSettings: 0, pgIsTemplate: false, pgRolePasswords: {}, aclUsers: new Set() });
+  const state = () => ({ psql: [], redisCmds: [], pgRoleSettings: 0, pgIsTemplate: false, pgDbExists: false, pgDbOpen: false, pgRolePasswords: {}, aclUsers: new Set() });
 
   function add({ labels = {}, image = 'busybox@sha256:' + '0'.repeat(64), status = 'running' } = {}) {
     const id = newId();
@@ -108,15 +109,23 @@ export function createFakeDocker(inject = {}) {
     if (env.PGPASSWORD !== c.env.POSTGRES_PASSWORD) return fail('psql: error: FATAL:  password authentication failed for user "postgres"\n', 2);
     c.psql.push({ argv: cmd, input });
     if (cfg.pgFail && cfg.pgFail.test(input)) return fail(`psql:<stdin>:1: ERROR:  simulated failure\nLINE 1: ${input.split('\n')[0]}\n`, 3);
-    // a database marked IS_TEMPLATE cannot be dropped: the input must undo it first (psql runs statements in order)
-    const drop = input.indexOf('DROP DATABASE IF EXISTS "app" WITH (FORCE);');
-    if (drop >= 0 && c.pgIsTemplate) {
-      const undo = input.indexOf('ALTER DATABASE "app" WITH IS_TEMPLATE false;');
-      if (undo < 0 || undo > drop) return fail('psql:<stdin>:3: ERROR:  cannot drop a template database\n', 3);
-      c.pgIsTemplate = false;
+    // pgFailAt: the statements before the first match take effect (ON_ERROR_STOP), the matching one fails
+    const at = cfg.pgFailAt ? input.search(cfg.pgFailAt) : -1;
+    const run = at >= 0 ? input.slice(0, at) : input;
+    // statements on the working database "app", in order: existence, datallowconn (pgDbOpen) and IS_TEMPLATE
+    const re = /DO \$lock\$[\s\S]*?\$lock\$;|DROP DATABASE IF EXISTS "app" WITH \(FORCE\);|CREATE DATABASE "app" [^;]*;|ALTER DATABASE "app" WITH (?:IS_TEMPLATE false|ALLOW_CONNECTIONS (?:true|false));/g;
+    for (const [stmt] of run.matchAll(re)) {
+      if (stmt.startsWith('DO $lock$')) { if (c.pgDbExists) { c.pgIsTemplate = false; c.pgDbOpen = false; } }
+      else if (stmt.startsWith('DROP')) {
+        if (c.pgIsTemplate) return fail('psql:<stdin>:3: ERROR:  cannot drop a template database\n', 3);
+        c.pgDbExists = false; c.pgDbOpen = false;
+      } else if (stmt.startsWith('CREATE')) { c.pgDbExists = true; c.pgDbOpen = !/ALLOW_CONNECTIONS false/.test(stmt); }
+      else if (/IS_TEMPLATE false/.test(stmt)) c.pgIsTemplate = false;
+      else c.pgDbOpen = /true;$/.test(stmt);
     }
-    for (const m of input.matchAll(/(?:CREATE|ALTER) ROLE "([a-z_]+)" WITH [^;]*PASSWORD '([0-9a-f]+)'/g)) c.pgRolePasswords[m[1]] = m[2];
-    if (/pg_db_role_setting/.test(input) && /\bRESET ALL\b/.test(input) && !cfg.resetIneffective) c.pgRoleSettings = 0;
+    for (const m of run.matchAll(/(?:CREATE|ALTER) ROLE "([a-z_]+)" WITH [^;]*PASSWORD '([0-9a-f]+)'/g)) c.pgRolePasswords[m[1]] = m[2];
+    if (/pg_db_role_setting/.test(run) && /\bRESET ALL\b/.test(run) && !cfg.resetIneffective) c.pgRoleSettings = 0;
+    if (at >= 0) return fail(`psql:<stdin>:9: ERROR:  simulated failure at ${JSON.stringify(input.slice(at, at + 40))}\n`, 3);
     if (/^SELECT count\(\*\) FROM pg_db_role_setting;$/m.test(input)) return ok(cfg.pgCountOutput ?? `${c.pgRoleSettings}\n`);
     return ok('');
   }

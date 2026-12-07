@@ -132,20 +132,21 @@ test('snapshotTemplateSql: lock the source, terminate, snapshot, datallowconn = 
   assert.ok(!sql.some((s) => /OWNER/.test(s)), 'the template stays owned by the driver superuser: builder roles cannot alter it');
 });
 
-test('cloneFromTemplateSql: IS_TEMPLATE false and no new connections, terminate, DROP WITH (FORCE), CREATE TEMPLATE tpl OWNER owner, reopen, connect rights, role reset', () => {
+test('cloneFromTemplateSql: IS_TEMPLATE false and no new connections, terminate, DROP WITH (FORCE), CREATE closed, connect rights, role reset, open last', () => {
   assert.throws(() => S.cloneFromTemplateSql('app', 'app_template'), Error, 'owner and app are required');
   const sql = S.cloneFromTemplateSql('app', 'app_template', { ...NAMES, ownerPassword: OWNER_PW, appPassword: APP_PW }).map(norm);
   assert.deepEqual(sql, [
     LOCK_APP,
     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'app' AND pid <> pg_backend_pid();",
     'DROP DATABASE IF EXISTS "app" WITH (FORCE);',
-    'CREATE DATABASE "app" TEMPLATE "app_template" OWNER "app_owner";',
-    'ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;',
+    'CREATE DATABASE "app" TEMPLATE "app_template" OWNER "app_owner" ALLOW_CONNECTIONS false;',
     'REVOKE ALL ON DATABASE "app" FROM PUBLIC;',
     'GRANT CONNECT, TEMPORARY ON DATABASE "app" TO "app_user";',
     `ALTER ROLE "app_owner" WITH ${ATTRS} PASSWORD '${OWNER_PW}';`,
     `ALTER ROLE "app_user" WITH ${ATTRS} PASSWORD '${APP_PW}';`,
+    'ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;',
   ]);
+  assert.equal(sql.filter((x) => /ALLOW_CONNECTIONS true/.test(x)).length, 1, 'opened exactly once, last');
   assert.throws(() => S.cloneFromTemplateSql('app', 'app_template', { ...NAMES, appPassword: "x'; DROP" }), Error);
 });
 
@@ -259,7 +260,7 @@ test('snapshotTemplate, cloneFromTemplate (with reset) and assertClean run as th
   const text = later.map((c) => c.opts.input).join('\n');
   assert.match(text, /CREATE DATABASE "app_template" TEMPLATE "app";/);
   assert.match(text, /ALLOW_CONNECTIONS false/);
-  assert.match(text, /DROP DATABASE IF EXISTS "app" WITH \(FORCE\);[\s\S]*CREATE DATABASE "app" TEMPLATE "app_template" OWNER "app_owner";/);
+  assert.match(text, /DROP DATABASE IF EXISTS "app" WITH \(FORCE\);[\s\S]*CREATE DATABASE "app" TEMPLATE "app_template" OWNER "app_owner" ALLOW_CONNECTIONS false;[\s\S]*ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;/);
   assert.match(text, /pg_db_role_setting[\s\S]*RESET ALL/, 'clone also resets cluster-wide role settings');
   assert.match(later[later.length - 1].opts.input, /SELECT count\(\*\) FROM pg_db_role_setting;/);
   await h.stop();
@@ -344,6 +345,74 @@ test('cloneFromTemplate puts role passwords back: a password changed by the role
   const input = psqlCalls(fake).at(-1).opts.input;
   assert.ok(input.indexOf('CREATE DATABASE "app" TEMPLATE') < input.indexOf('ALTER ROLE "app_owner" WITH'));
   for (const x of fake.calls) for (const s of [pwOf(pg.ownerUrl), pwOf(pg.appUrl)]) assert.ok(!x.argv.some((a) => a.includes(s)), 'role password in argv');
+  await h.stop();
+});
+
+// A clone or snapshot that fails partway: the working database is left closed, and a retry recovers.
+for (const [label, at] of [
+  ['right after CREATE (at the REVOKE)', /REVOKE ALL ON DATABASE "app" FROM PUBLIC;/],
+  ['at the GRANT', /GRANT CONNECT, TEMPORARY ON DATABASE "app"/],
+  ['at the owner role reset', /ALTER ROLE "app_owner" WITH/],
+  ['at the app role reset', /ALTER ROLE "app_user" WITH/],
+  ['at the final ALLOW_CONNECTIONS true', /ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;/],
+]) {
+  test(`cloneFromTemplate failing ${label} leaves the database closed; a retry recovers`, async () => {
+    const fake = createFakeDocker();
+    const h = await provision(fake);
+    const pg = h.postgres;
+    await pg.bootstrap(); await pg.snapshotTemplate();
+    const c = fake.containers.get(pg.containerId);
+    assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, true]);
+    c.pgRolePasswords.app_user = 'changed'; c.pgIsTemplate = true;
+    fake.cfg.pgFailAt = at;
+    await rejectsInfra(pg.cloneFromTemplate(), /cloneFromTemplate/);
+    assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, false], 'half-made database exists but accepts no connections');
+    fake.cfg.pgFailAt = null;
+    await pg.cloneFromTemplate();
+    assert.deepEqual([c.pgDbExists, c.pgDbOpen, c.pgIsTemplate], [true, true, false]);
+    assert.equal(c.pgRolePasswords.app_user, new URL(pg.appUrl).password);
+    await pg.assertClean();
+    await pg.cloneFromTemplate(); // and again: idempotent
+    assert.equal(c.pgDbOpen, true);
+    await h.stop();
+  });
+}
+
+test('cloneFromTemplate failing before the DROP (terminate) leaves the old database closed; a retry recovers', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const pg = h.postgres;
+  await pg.bootstrap(); await pg.snapshotTemplate();
+  const c = fake.containers.get(pg.containerId);
+  fake.cfg.pgFailAt = /SELECT pg_terminate_backend/;
+  await rejectsInfra(pg.cloneFromTemplate());
+  assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, false]);
+  fake.cfg.pgFailAt = /CREATE DATABASE "app" TEMPLATE/; // dropped, not yet re-created
+  await rejectsInfra(pg.cloneFromTemplate());
+  assert.deepEqual([c.pgDbExists, c.pgDbOpen], [false, false]);
+  fake.cfg.pgFailAt = null;
+  await pg.cloneFromTemplate();
+  assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, true]);
+  await h.stop();
+});
+
+test('snapshotTemplate failing partway leaves the working database closed; a retry recovers and clones work', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const pg = h.postgres;
+  await pg.bootstrap();
+  const c = fake.containers.get(pg.containerId);
+  for (const at of [/CREATE DATABASE "app_template"/, /REVOKE CONNECT, TEMPORARY ON DATABASE "app_template"/, /ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;/]) {
+    fake.cfg.pgFailAt = at;
+    await rejectsInfra(pg.snapshotTemplate(), /snapshotTemplate/);
+    assert.equal(c.pgDbOpen, false, `closed after a failure at ${at}`);
+    await assert.rejects(pg.cloneFromTemplate(), (e) => !(e instanceof S.InfraFault), 'no clone from a failed snapshot');
+  }
+  fake.cfg.pgFailAt = null;
+  await pg.snapshotTemplate();
+  assert.equal(c.pgDbOpen, true);
+  await pg.cloneFromTemplate(); await pg.assertClean();
+  assert.equal(c.pgDbOpen, true);
   await h.stop();
 });
 

@@ -299,8 +299,9 @@ export function dockerCli(argv, { env = {}, input, timeoutMs = 120_000, bin = 'd
 //   - template: after migrate, `CREATE DATABASE tpl TEMPLATE db`, then ALLOW_CONNECTIONS false (datallowconn = false) and
 //     REVOKE CONNECT FROM PUBLIC; tpl stays owned by the superuser, so builder roles can neither connect to nor alter it.
 //   - per scenario run: IS_TEMPLATE false and ALLOW_CONNECTIONS false on db, terminate connections, DROP DATABASE db WITH (FORCE),
-//     CREATE DATABASE db TEMPLATE tpl OWNER owner, allow connections, re-apply the database ACL (CREATE DATABASE does not copy
-//     it), put owner and app back to their bootstrap attributes and passwords, empty pg_db_role_setting; assertClean() checks it.
+//     CREATE DATABASE db TEMPLATE tpl OWNER owner ALLOW_CONNECTIONS false, re-apply the database ACL (CREATE DATABASE does not
+//     copy it), put owner and app back to their bootstrap attributes and passwords, and only then allow connections; the handle
+//     then empties pg_db_role_setting and assertClean() checks it. A failed clone leaves db closed; a retry starts over.
 //   - identifiers match IDENT and are always double-quoted; the only literals are validated names and generated hex passwords,
 //     quoted by sqlLiteral. No builder-controlled string ever enters driver SQL. SQL travels to psql on stdin, never argv.
 // Redis (spec T2, ruling I4): the builder user gets an explicit command allowlist (REDIS_BUILDER_COMMANDS), all keys and
@@ -426,11 +427,13 @@ export function cloneFromTemplateSql(db, tpl, { owner, app, ownerPassword, appPa
     lockDbSql(db),
     terminateSql(db),
     `DROP DATABASE IF EXISTS ${D} WITH (FORCE);`,
-    `CREATE DATABASE ${D} TEMPLATE ${T} OWNER ${O};`,
-    `ALTER DATABASE ${D} WITH ALLOW_CONNECTIONS true;`,
+    // created closed (CREATE DATABASE does not copy datallowconn): nothing connects until every reset below is done, and a clone
+    // that fails partway leaves a database nobody can reach; a retry starts over from the lock block.
+    `CREATE DATABASE ${D} TEMPLATE ${T} OWNER ${O} ALLOW_CONNECTIONS false;`,
     `REVOKE ALL ON DATABASE ${D} FROM PUBLIC;`,
     `GRANT CONNECT, TEMPORARY ON DATABASE ${D} TO ${A};`,
     ...resetRolesSql({ owner, app, ownerPassword, appPassword }),
+    `ALTER DATABASE ${D} WITH ALLOW_CONNECTIONS true;`,
   ];
 }
 
