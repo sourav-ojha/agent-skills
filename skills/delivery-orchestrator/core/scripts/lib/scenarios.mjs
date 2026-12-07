@@ -180,6 +180,21 @@ export function validUiScenario(s, criteria, canary) {
     const inExpect = Array.isArray(s.expect) && s.expect.some((e) => (expectText(e) ?? '').includes(canary));
     if (!inSetup || !inExpect) out.push('ui scenario with setup needs the canary in setup and in an expect entry');
   }
+  // A marker-bearing absent entry needs the run token gone from the whole page; a marker-bearing presence entry needs it shown.
+  if (Array.isArray(s.expect) && typeof canary === 'string' && CANARY.test(canary)) {
+    const bears = (e) => (expectText(e) ?? '').includes(canary);
+    if (s.expect.some((e) => isObj(e) && bears(e)) && s.expect.some((e) => typeof e === 'string' && bears(e))) out.push('ui scenario expects the marker both present and absent');
+  }
+  // A stated length ("80 characters in total") must match the literal it describes: an author miscounting a boundary value makes the
+  // scenario fail a correct app. Candidates are quoted segments and long unbroken words of the same text.
+  for (const t of [...(Array.isArray(s.setup) ? s.setup : []), ...(Array.isArray(s.steps) ? s.steps : [])]) {
+    if (typeof t !== 'string') continue;
+    const claim = /\b(\d{2,4})[ -](?:characters?|chars?|letters in total)\b/i.exec(t);
+    if (!claim) continue;
+    const n = Number(claim[1]);
+    const lens = [...(t.match(/"[^"]*"/g) ?? []).map((q) => q.length - 2), ...t.split(/\s+/).map((w) => w.replace(/^["'(]+|["'),.;:]+$/g, '').length)];
+    if (!lens.includes(n)) out.push(`a step states ${n} characters but no quoted text or word in it has ${n}`);
+  }
   return out;
 }
 const tooDeep = (v, d = 0) => {

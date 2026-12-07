@@ -180,6 +180,9 @@ export function checkPng(dir, name, startedMs, endedMs) {
 
 const sameUrl = (a, b) => { if (typeof a !== 'string') return false; try { return new URL(a).href === new URL(b).href; } catch { return a === b; } };
 const OPEN_STEP = /^\s*(open|visit|go to|navigate to|load)\b.*\b(page|home|app|site|url|address)\b/i;
+const OPEN_FIRST = /^\s*(open|visit|go to|navigate to|load)\b/i; // the first step is met by the opening navigation, whatever it opens
+// One browser_type can also submit (Enter) and one browser_fill_form fills several fields, so a call may stand for more than one step.
+const STEPS_PER_CALL = { browser_type: 2, browser_fill_form: 4 };
 const RELOAD_STEP = /^\s*(reload|refresh)\b|^\s*(open|visit|go to|load)\b.*\bagain\b/i;
 const absentText = (e) => (isObj(e) && typeof e.absent === 'string' ? e.absent : null);
 // U56: the run token and the canary share the format fx-<6 hex>.
@@ -234,10 +237,25 @@ const pageTextHas = (text, token) => text.split('\n').some((l) => {
   const p = parseSnapLine(l);
   return p !== null && !EDITABLE_ROLES.has(p.role.toLowerCase()) && p.texts.some((t) => t.includes(token));
 });
-// U40 quote rule: the quote, whitespace-normalised, is inside the page text of a line whose own attributes carry [ref=<ref>].
+// U40 quote rule: the quote, whitespace-normalised, is inside the page text of the cited element: its own line, or a line up to two
+// levels below it (a list item inside a list, the selected option of a combobox). An option that is not [selected] never counts.
+const QUOTE_DEPTH = 2;
+const indentOf = (l) => l.length - l.trimStart().length;
 const quoteOnRefLine = (lines, ref, quote) => {
   const q = norm(quote), marker = `[ref=${ref}]`;
-  return lines.some((l) => { const p = parseSnapLine(l); return p !== null && p.attrs.includes(marker) && p.texts.some((t) => norm(t).includes(q)); });
+  return lines.some((l, i) => {
+    const p = parseSnapLine(l);
+    if (p === null || !p.attrs.includes(marker)) return false;
+    if (p.texts.some((t) => norm(t).includes(q))) return true;
+    const base = indentOf(l);
+    for (let j = i + 1; j < lines.length && (lines[j].trim() === '' || indentOf(lines[j]) > base); j++) {
+      const c = parseSnapLine(lines[j]);
+      if (c === null || indentOf(lines[j]) > base + 2 * QUOTE_DEPTH) continue;
+      if (c.role.toLowerCase() === 'option' && !c.attrs.includes('[selected]')) continue;
+      if (c.texts.some((t) => norm(t).includes(q))) return true;
+    }
+    return false;
+  });
 };
 
 // U17 + U40 + U46 + U56. Returns { ok: true } or { ok: false, reason } with reason in EVALUATOR_FAULTS.
@@ -292,9 +310,9 @@ export function checkEvidence({ prefix = '', reply, scenario, startUrl, runToken
   // the first one; an open step ("Open the home page") is met by the session's opening navigation, which the no_navigation check
   // already requires. Every other step needs a real action. The author prompt requires a reload step after any step that stores data.
   const reloads = steps.filter((x) => typeof x === 'string' && RELOAD_STEP.test(x)).length;
-  const opens = steps.filter((x) => typeof x === 'string' && !RELOAD_STEP.test(x) && OPEN_STEP.test(x)).length;
+  const opens = steps.filter((x, k) => typeof x === 'string' && !RELOAD_STEP.test(x) && (OPEN_STEP.test(x) || (k === 0 && OPEN_FIRST.test(x)))).length;
   const navFrom = from >= 0 ? from : (idx.find(isStartNav) ?? Infinity);
-  const acts = idx.filter((i) => i > from && isAction(i)).length;
+  const acts = idx.filter((i) => i > from && isAction(i)).reduce((n, i) => n + (STEPS_PER_CALL[calls[i].tool] ?? 1), 0);
   const navs = idx.filter((i) => i > navFrom && isStartNav(i)).length;
   if (acts + Math.min(navs, reloads) + opens < steps.length) return no('evidence_missing');
   const finalAt = idx.filter((i) => calls[i].tool === 'browser_snapshot').at(-1);

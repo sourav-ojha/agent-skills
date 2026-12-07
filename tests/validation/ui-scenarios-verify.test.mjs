@@ -209,6 +209,19 @@ test('faults: two in a row throw EvaluatorFault with no verdict, the app stopped
   }
 });
 
+test('faults: a double fault after a scenario that already failed is recorded blocked, and the verdict is fail with the real symptom', async (t) => {
+  const w = await uworld(t, { scenarios: doc([ui1, ui2]) });
+  const r = await VF.verifyFeature(w.args(), useams(w, { runUiScenario: stubUi(w.log, (sc) => (sc.id === 'S-1' ? 'fail:content' : 'fault:timeout')) }));
+  assert.equal(r.verdict, 'fail');
+  assert.deepEqual(r.doc.results.map((x) => [x.id, x.status]), [['S-1', 'fail'], ['S-2', 'blocked']]);
+  assert.equal(r.faults, 2);
+  assert.equal(V.readVerdict('o__r', 'FEATURE-001', w.sha).verdict, 'fail');
+  // with no earlier failure the same double fault still throws
+  const w2 = await uworld(t, { scenarios: doc([ui1, ui2]) });
+  const e = await VF.verifyFeature(w2.args(), useams(w2, { runUiScenario: stubUi(w2.log, (sc) => (sc.id === 'S-1' ? 'pass' : 'fault:timeout')) })).then(() => null, (x) => x);
+  assert.ok(e instanceof EV.EvaluatorFault, String(e));
+});
+
 test('interruptions: a beforeSession stop or budget, a usage limit and a stop throw VerifyInterrupted with no verdict and no retry', async (t) => {
   for (const plan of ['limit', 'stop']) {
     const w = await uworld(t, { scenarios: doc([ui1]) });

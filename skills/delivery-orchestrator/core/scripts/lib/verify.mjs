@@ -624,7 +624,14 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
         } else if (ui) {
           const kept = cpDone.get(`${sc.id}#${k + 1}`);
           if (kept) { runs.push(kept.status); fams.push(kept.family); } else {
-            const r = await uiRun(sc);
+            let r;
+            try { r = await uiRun(sc); } catch (e) {
+              // A scenario that already failed makes the verdict fail whatever this one does: its double fault is recorded as blocked
+              // (never a pass) instead of throwing away the real symptom and holding the feature.
+              if (!(e instanceof EvaluatorFault) || !results.some((x) => x && x.status !== 'pass')) throw e;
+              runs.push('blocked'); fams.push(undefined);
+              break;
+            }
             runs.push(r.status); fams.push(r.family);
             cpRuns.push({ id: sc.id, run: k + 1, status: r.status, ...(r.family && UI_FAMILIES.includes(r.family) ? { family: r.family } : {}), ...(r.steered === true ? { steered: true } : {}) });
             try { writeCheckpoint(repoKey, id, cpDoc(cpRuns)); } catch { /* a checkpoint only saves work: a failed write costs a repeat, never a wrong result */ }
