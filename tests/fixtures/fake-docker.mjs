@@ -25,6 +25,14 @@
 //   resetIneffective: the reset DO block runs but leaves pg_db_role_setting as it was.
 //   redisReply:      string; every redis-cli stdin command gets this reply instead of OK.
 //   restartFails:    `docker restart` fails.
+// Images, volumes and the daemon (Task 6): `images` is the set of image refs (name@sha256:...) present locally; `docker image inspect
+// --format '{{json .RepoDigests}}' <ref>` answers from it, `docker pull <ref>` adds the ref (a pull never happens for a present image
+// in the driver; the fake records it in `calls` so tests can count).
+//   images:          iterable of refs present at the start.
+//   pullFails:       Set of refs whose pull fails.
+//   pullDigest:      string; a pull stores the image under this digest instead of the requested one (a tampered/moved tag).
+//   daemonDown:      every command fails like an unreachable daemon (docker version included).
+//   volumes:         { name: { 'factory.run': runId } } volumes at the start (dangling: no container uses them); `volume ls` and `volume rm`.
 const SERVICE_OF = (image) => (/^postgres[@:]/.test(image) ? 'postgres' : /^redis[@:]/.test(image) ? 'redis' : 'other');
 
 // Flags of `docker run` that take a value (so the image is the first argument after them that is not a flag).
@@ -36,9 +44,12 @@ export function createFakeDocker(inject = {}) {
     portHost: inject.portHost || '127.0.0.1', readyAfter: inject.readyAfter ?? 1, rmFails: new Set(inject.rmFails || []),
     missing: new Set(inject.missing || []), failStart: new Set(inject.failStart || []), runThrows: new Set(inject.runThrows || []),
     runGarbage: new Set(inject.runGarbage || []),
+    images: new Set(inject.images || []), pullFails: new Set(inject.pullFails || []), pullDigest: inject.pullDigest || null, daemonDown: !!inject.daemonDown,
     pgFail: null, pgFailAt: null, pgCountOutput: null, resetIneffective: false, redisReply: null, restartFails: false,
   };
   const containers = new Map();
+  const volumes = new Map(Object.entries(inject.volumes || {}));
+  const imageDigests = new Map([...cfg.images].map((r) => [r, [r]])); // ref -> RepoDigests
   const calls = [];
   let seq = 0;
   let nextPort = 49153;
@@ -146,7 +157,28 @@ export function createFakeDocker(inject = {}) {
   async function docker(argv, opts = {}) {
     calls.push({ argv: [...argv], opts });
     const [cmd, ...args] = argv;
+    if (cfg.daemonDown) return fail('Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?');
     switch (cmd) {
+      case 'version': return ok('27.0.0\n');
+      case 'image': {
+        if (args[0] !== 'inspect') return fail(`unknown image command: ${args[0]}`, 125);
+        const ref = args[args.length - 1];
+        return imageDigests.has(ref) ? ok(JSON.stringify(imageDigests.get(ref)) + '\n') : fail(`Error response from daemon: No such image: ${ref}`);
+      }
+      case 'pull': {
+        const ref = args[args.length - 1];
+        if (cfg.pullFails.has(ref)) return fail(`Error response from daemon: pull access denied for ${ref}`);
+        imageDigests.set(ref, [cfg.pullDigest ? ref.replace(/@sha256:.*/, `@sha256:${cfg.pullDigest}`) : ref]);
+        return ok(`Digest: ${ref}\n`);
+      }
+      case 'volume': {
+        if (args[0] === 'rm') { const gone = args.slice(1).filter((n) => volumes.delete(n)); return gone.length ? ok(gone.join('\n') + '\n') : fail(`Error response from daemon: get ${args[1]}: no such volume`); }
+        if (args[0] !== 'ls') return fail(`unknown volume command: ${args[0]}`, 125);
+        const filters = []; let fmt = null;
+        for (let i = 1; i < args.length; i++) { if (args[i] === '--filter') filters.push(args[++i]); else if (args[i] === '--format') fmt = args[++i]; }
+        const hit = [...volumes].filter(([, labels]) => filters.every((f) => { const m = /^label=([^=]+)(?:=(.*))?$/.exec(f); return !m ? f === 'dangling=true' : m[1] in labels && (m[2] === undefined || labels[m[1]] === m[2]); }));
+        return ok(hit.map(([n, labels]) => (fmt ? `${n} ${labels['factory.run'] ?? ''}` : n) + '\n').join(''));
+      }
       case 'run': return run(args, opts);
       case 'port': {
         const c = find(args[0]);
@@ -195,12 +227,14 @@ export function createFakeDocker(inject = {}) {
           if (!m) return false;
           return m[1] in c.labels && (m[2] === undefined || c.labels[m[1]] === m[2]);
         });
-        const ids = [...containers.values()].filter((c) => (all || c.status === 'running') && match(c)).map((c) => c.id.slice(0, 12));
-        return ok(ids.map((x) => x + '\n').join(''));
+        const fi = args.indexOf('--format');
+        const rows = [...containers.values()].filter((c) => (all || c.status === 'running') && match(c));
+        if (fi >= 0) return ok(rows.map((c) => `${c.id.slice(0, 12)} ${c.labels['factory.run'] ?? ''}\n`).join(''));
+        return ok(rows.map((c) => c.id.slice(0, 12) + '\n').join(''));
       }
       default: return fail(`unknown command: ${cmd}`, 125);
     }
   }
 
-  return { docker, calls, containers, add, cfg };
+  return { docker, calls, containers, volumes, imageDigests, add, cfg };
 }

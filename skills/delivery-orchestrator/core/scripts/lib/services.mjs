@@ -258,6 +258,69 @@ export async function sweepContainers({ docker, runId } = {}) {
   return { removed };
 }
 
+// ---- deliver prepare: the only place an image is pulled (spec "Docker provider rules" 1) -------------------------------------
+// `docker run` never pulls (--pull never), so every image a verification needs must already be local: `deliver prepare` pulls the
+// images named in the BASE config (the caller passes that parsed config; nothing builder-supplied reaches this) by digest, then
+// checks the digest of what it got. present = RepoDigests lists the requested digest; a pull is attempted only otherwise.
+const DIGEST_OF = (image) => image.slice(image.indexOf('@') + 1);
+async function repoDigests(docker, image, redact) {
+  const r = await call(docker, ['image', 'inspect', '--format', '{{json .RepoDigests}}', image], {}, { redact, service: null, what: 'image inspect' });
+  if (r.code !== 0) {
+    if (/No such (image|object)/i.test(r.stderr)) return null;
+    throw new InfraFault(`docker image inspect ${image} failed (code ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
+  }
+  try { const l = JSON.parse(r.stdout.trim()); return Array.isArray(l) ? l.filter((x) => typeof x === 'string') : []; } catch { throw new InfraFault(`docker image inspect ${image}: unexpected output`); }
+}
+export async function prepareImages({ config, docker } = {}) {
+  if (typeof docker !== 'function') throw new Error('prepareImages: docker seam required');
+  const services = config?.app?.services;
+  const images = [...new Set(Object.values(services || {}).map((s) => s?.image))];
+  for (const image of images) if (typeof image !== 'string' || !DIGEST_IMAGE.test(image)) throw new Error('prepareImages: every image must be pinned by digest (name@sha256:<64 hex>)');
+  const redact = redactor([]);
+  const pulled = []; const present = [];
+  for (const image of images) {
+    const has = (l) => Array.isArray(l) && l.some((d) => d.endsWith(`@${DIGEST_OF(image)}`));
+    if (has(await repoDigests(docker, image, redact))) { present.push(image); continue; }
+    const r = await call(docker, ['pull', image], {}, { redact, service: null, what: 'pull' });
+    if (r.code !== 0) throw new InfraFault(`docker pull ${image} failed (code ${r.code}): ${redact((r.stderr.trim() || r.stdout.trim()).slice(0, 300))}`);
+    if (!has(await repoDigests(docker, image, redact))) throw new InfraFault(`the image pulled for ${image} does not have the requested digest ${DIGEST_OF(image)}; it was not trusted (is the digest wrong for this platform, or was the image replaced?)`);
+    pulled.push(image);
+  }
+  return { pulled, present };
+}
+
+// ---- startup sweep (spec "Per-run lifecycle" step 1) ----------------------------------------------------------------------------
+// Removes what a dead run left behind: containers (and dangling volumes) carrying the factory.run label whose run is not live per
+// isLive(runId). Only labeled objects are ever listed or touched: other people's containers on this machine are never named to docker.
+// removed: container ids (12 hex) and `volume:<name>`; skipped: live ones and label values that are not run ids (left alone).
+export async function startupSweep({ docker, isLive } = {}) {
+  if (typeof docker !== 'function' || typeof isLive !== 'function') throw new Error('startupSweep: docker and isLive required');
+  const redact = redactor([]);
+  const list = async (argv, what) => {
+    const r = await call(docker, argv, {}, { redact, service: null, what });
+    if (r.code !== 0) throw new InfraFault(`docker ${what} failed (code ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
+    return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const i = l.indexOf(' '); return i < 0 ? [l, ''] : [l.slice(0, i), l.slice(i + 1).trim()]; });
+  };
+  const removed = []; const skipped = []; const failed = [];
+  const judge = (name, runId, okName) => {
+    if (!okName.test(name) || !RUN_ID.test(runId)) { skipped.push(name); return false; } // not something this driver created: leave it
+    if (isLive(runId)) { skipped.push(name); return false; }
+    return true;
+  };
+  for (const [id, runId] of await list(['ps', '-a', '--filter', `label=${LABEL}`, '--format', `{{.ID}} {{.Label "${LABEL}"}}`], 'ps')) {
+    if (!judge(id, runId, CONTAINER_ID)) continue;
+    const r = await call(docker, ['rm', '-f', '-v', id], {}, { redact, service: null, what: 'rm' });
+    if (r.code === 0 || /No such container/i.test(r.stderr)) removed.push(id); else failed.push(`${short(id)}: ${r.stderr.trim().slice(0, 200)}`);
+  }
+  for (const [name, runId] of await list(['volume', 'ls', '--filter', `label=${LABEL}`, '--filter', 'dangling=true', '--format', `{{.Name}} {{.Label "${LABEL}"}}`], 'volume ls')) {
+    if (!judge(name, runId, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/)) continue;
+    const r = await call(docker, ['volume', 'rm', name], {}, { redact, service: null, what: 'volume rm' });
+    if (r.code === 0 || /no such volume/i.test(r.stderr)) removed.push(`volume:${name}`); else failed.push(`volume ${name}: ${r.stderr.trim().slice(0, 200)}`);
+  }
+  if (failed.length) throw new InfraFault(`could not remove leftovers: ${failed.join('; ')}`);
+  return { removed, skipped };
+}
+
 // The real seam: runs the docker CLI without a shell. The client gets only an allowlisted env (what docker needs to find its
 // daemon and config) plus opts.env (used to hand a secret to `-e NAME` without putting it in argv). Output is capped; a timeout
 // kills the client and reports code 124.

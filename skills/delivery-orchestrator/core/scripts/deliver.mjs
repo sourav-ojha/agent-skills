@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { logEvent, runId } from './lib/runlog.mjs';
 import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, discover, buildQueue, pickNext, runStop, slugify, touchesCi, summarize, overrideValid } from './lib/queue.mjs';
 import { parseConfig, CONFIG_PATH, isProtectedBranch, matchesAny, remoteHost, isHttps } from './lib/config.mjs';
+import { prepareImages, dockerCli, InfraFault } from './lib/services.mjs';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { readAuthorUsage } from './lib/usage.mjs';
@@ -42,6 +43,7 @@ const HELP = `commands: init [--features-dir D] [--only IDS] [--limit N] [--base
   hold ID --reason R [--kind K [--sha S --ids G1,G4]]   (factory driver only: a queue under FACTORY_HOME; from building/fixing only --kind budget; --kind budget also from ci_passed)
   unhold ID --to building|fixing|ci_passed   (factory driver only: resumes a budget hold)
   readiness [--repeat N] [--json]   check the project against the factory readiness levels (writes $FACTORY_HOME/readiness/<repo>.json)
+  prepare   pull the service images named in the base config (app.services, by digest) so verification never pulls: the only command that pulls. Exit 2 without app.services or without a running Docker daemon
   config [--write]   show and validate the project policy (.product/delivery.json); --write creates it from the template   (all take --dir D)
   config explain <key> | explain --list | explain --docs [--local] [--json]   describe a config key
   config set <key> <json-value> [--local] | config unset <key> [--local]   change one key; a loosening needs a person to confirm at a terminal
@@ -464,6 +466,42 @@ C.readiness = async () => {
     console.log(`${fixes.length} fix item${fixes.length === 1 ? '' : 's'}; saved to ${where}`);
   }
   if (level < min) process.exitCode = 2;
+};
+
+// Pulls the images named in app.services of the config committed on origin/<base> (never the working copy: the policy in force
+// is the reviewed one), verifies each pulled digest, and prints what was pulled or already present. Not a read-only command, so
+// factoryGuard applies (refused while a factory run holds the repository); it takes no run lock and writes no state.
+C.prepare = async () => {
+  const top = git('rev-parse', '--show-toplevel');
+  if (top.code !== 0) die('not a git repository');
+  if (fs.realpathSync(top.out) !== fs.realpathSync(root)) die(`run from the repository root (${top.out}); --dir points at a subfolder`);
+  let raw;
+  const p = path.join(root, CONFIG_PATH);
+  if (fs.existsSync(p)) { try { raw = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { raw = undefined; } }
+  let boot = parseConfig(raw);
+  if (boot.errors.length) boot = parseConfig(undefined);
+  useAccount(boot.config.github.account, boot.config.github.host); // only picks credentials for the fetch; the policy comes from origin
+  const repo = ghJson(['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef'], 'gh repo view (is gh installed and logged in, and is there a GitHub remote?)');
+  factoryGuard(repo.nameWithOwner);
+  must(gitNet('fetch', 'origin'), 'git fetch');
+  const def = repo.defaultBranchRef?.name;
+  const defConfig = validRef(def) ? baseConfigNow(def) : null;
+  const base = opt.base || defConfig?.base || def;
+  if (!validRef(base)) die('could not determine a valid base branch; set "base" in the config on the default branch or pass --base');
+  const config = baseConfigNow(base);
+  if (!config) die(`${CONFIG_PATH} on origin/${base} is unreadable or invalid (run "deliver config" to see why)`);
+  if (!config.app.services) { console.error(`nothing to prepare: ${CONFIG_PATH} on origin/${base} has no app.services`); process.exitCode = 2; return; }
+  const ver = await dockerCli(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 20_000 });
+  if (ver.code !== 0) { console.error(`the Docker daemon is not reachable (${flat(ver.stderr || ver.stdout, 160)}); start Docker (Docker Desktop or the docker service) and run "deliver prepare" again`); process.exitCode = 2; return; }
+  try {
+    const r = await prepareImages({ config, docker: (a, o) => dockerCli(a, { timeoutMs: 15 * 60_000, ...o }) });
+    for (const i of r.present) console.log(`present ${i}`);
+    for (const i of r.pulled) console.log(`pulled  ${i}`);
+    extra.pulled = r.pulled.length;
+  } catch (e) {
+    if (!(e instanceof InfraFault)) throw e;
+    console.error(`prepare failed: ${flat(e.message, 400)}`); process.exitCode = 2;
+  }
 };
 
 C.next = () => {

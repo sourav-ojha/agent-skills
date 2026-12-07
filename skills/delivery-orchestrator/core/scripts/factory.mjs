@@ -27,6 +27,7 @@ import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
+import { startupSweep, dockerCli } from './lib/services.mjs';
 import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable } from './lib/verify.mjs';
 import { portOf, portInUse } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
@@ -1504,6 +1505,31 @@ function reportHardStops(ctx) {
   if (rows.length) addAttention(ctx.fh, ctx.key, { ...item, severity: 'medium', what, run: PROBE_RUN });
 }
 
+// Startup sweep of Docker leftovers (phase 1c): after the single-driver lock is held and before any run starts, remove the
+// factory.run-labeled containers and volumes that dead runs left. This driver holds this repository's lock, so no run of THIS
+// repository is live. Another repository's driver may be mid-verification, and its run ids are NOT yet recorded in its lock file
+// (Task 8 stores the run id there); until then any other live or unreadable lock makes every labeled container count as live, so
+// the sweep never kills a running verification. Only labeled objects are ever touched. Skipped entirely without app.services (no
+// docker call). An unreachable daemon is one warning here: refusing to verify without Docker is Task 8's job, not the sweep's.
+export async function dockerSweep(ctx) {
+  if (!ctx.policy?.app?.services) return;
+  const sys = ctx.deps.lockSys ? { sys: ctx.deps.lockSys } : {};
+  let otherLive = false;
+  let names = [];
+  try { names = fs.readdirSync(path.join(ctx.fh, 'locks')); } catch { /* no locks directory: no other driver */ }
+  for (const n of names) {
+    const m = /^(.+)\.lock$/.exec(n);
+    if (!m || m[1] === ctx.key) continue;
+    try { if (inspect(m[1], { home: ctx.fh, ...sys }).state !== 'stale') otherLive = true; } catch { otherLive = true; } // fail closed
+  }
+  try {
+    const r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive: () => otherLive });
+    if (r.removed.length) ctx.out(`docker sweep: removed ${r.removed.length} leftover object(s) from earlier runs`);
+  } catch (e) {
+    ctx.out(`warning: the Docker leftover sweep did not run (${redactLine(e)}); start Docker before a verification that needs services`);
+  }
+}
+
 export async function cmdRun(ctx) {
   const { opt } = ctx.args;
   const only = idList(opt.only);
@@ -1522,6 +1548,7 @@ export async function cmdRun(ctx) {
   ctx.queueFile = path.join(privateDir(path.join(ctx.fh, 'queues')), `${ctx.key}.json`);
   ctx.bRoot = builderRoot(ctx);
   ctx.attention = 0;
+  await dockerSweep(ctx);
   sweep(ctx);
   let q = fs.existsSync(ctx.queueFile) ? readQueue(ctx) : null;
   if (q && (q.repo !== ctx.id.repo || q.base !== ctx.base)) refuse('the stored queue is for another repository or base', `DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs reset --yes`);
