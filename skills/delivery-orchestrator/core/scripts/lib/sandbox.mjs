@@ -250,14 +250,20 @@ function portList(list, what) {
 
 // Docker daemon sockets. Builder code must never reach the daemon (it runs containers as the driver's user, outside the sandbox): only the
 // driver issues docker commands. Every network form already denies unix-socket connects outside the run temp; these explicit denies are
-// the LAST rules so no future allow re-opens them. /var/run/docker.sock is usually a symlink into ~/.docker/run; SBPL matches the resolved
-// path, so the per-home rules cover it (measured: a symlink to the socket is EPERM too). Fixed literals (not realpath'd) keep the profile
-// text machine independent.
+// the LAST rules so no future allow re-opens them. /var/run/docker.sock is usually a symlink (into ~/.docker/run, ~/.orbstack/run, ...);
+// SBPL matches the resolved path, so the per-home rules below are what actually bite (measured: a symlink to the socket is EPERM too);
+// the two /var/run literals are kept for the case where it is a real socket. Per home, the daemon locations denied are
+// ~/.docker/run/docker.sock and ~/.docker (Docker CLI/Desktop), ~/.orbstack/run (OrbStack) and ~/Library/Containers/com.docker.docker
+// (Docker Desktop's sandbox container), as subpaths, for reads and for unix-socket connects. Fixed literals (not realpath'd) keep the
+// profile text machine independent.
 export const DOCKER_SOCKETS = Object.freeze(['/private/var/run/docker.sock', '/var/run/docker.sock']);
 const DOCKER_HOME_SOCKET = '.docker/run/docker.sock';
-const dockerReadDeny = (homes) => [...DOCKER_SOCKETS.map(literal), ...homes.map((h) => literal(path.join(h, DOCKER_HOME_SOCKET)))];
+export const DOCKER_HOME_DIRS = Object.freeze(['.orbstack/run', 'Library/Containers/com.docker.docker']);
+const dockerReadDeny = (homes) => [...DOCKER_SOCKETS.map(literal), ...homes.map((h) => literal(path.join(h, DOCKER_HOME_SOCKET))),
+  ...homes.flatMap((h) => DOCKER_HOME_DIRS.map((d) => subpath(path.join(h, d))))];
 const dockerNetDeny = (homes) => `(deny network-outbound ${[...DOCKER_SOCKETS.map((s) => `(remote unix-socket (path-literal ${sbplString(s)}))`),
-  ...homes.flatMap((h) => [`(remote unix-socket (path-literal ${sbplString(path.join(h, DOCKER_HOME_SOCKET))}))`, `(remote unix-socket ${subpath(path.join(h, '.docker'))})`])].join(' ')})`;
+  ...homes.flatMap((h) => [`(remote unix-socket (path-literal ${sbplString(path.join(h, DOCKER_HOME_SOCKET))}))`, `(remote unix-socket ${subpath(path.join(h, '.docker'))})`,
+    ...DOCKER_HOME_DIRS.map((d) => `(remote unix-socket ${subpath(path.join(h, d))})`)])].join(' ')})`;
 
 // Read access for node itself. For each node binary (process.execPath and `node` on PATH by default) with prefix P = dirname(dirname(realpath)):
 //  - P outside every deny root (e.g. /opt/homebrew/Cellar/node/X, /usr/local)      -> allow P

@@ -30,7 +30,7 @@ const app = (r, network) => S.sandboxProfile({ ...r.common, writable: [r.wt], tm
 const browser = (r, network) => S.sandboxProfile({ ...r.common, role: 'browser', writable: [], tmpDir: r.tmp, network });
 // Every network rule line of a profile (allow/deny network*), in order.
 const netLines = (p) => p.split('\n').filter((l) => /^\((allow|deny) network/.test(l));
-const DOCKER_NET = (home) => `(deny network-outbound (remote unix-socket (path-literal "/private/var/run/docker.sock")) (remote unix-socket (path-literal "/var/run/docker.sock")) (remote unix-socket (path-literal "${home}/.docker/run/docker.sock")) (remote unix-socket (subpath "${home}/.docker")))`;
+const DOCKER_NET = (home) => `(deny network-outbound (remote unix-socket (path-literal "/private/var/run/docker.sock")) (remote unix-socket (path-literal "/var/run/docker.sock")) (remote unix-socket (path-literal "${home}/.docker/run/docker.sock")) (remote unix-socket (subpath "${home}/.docker")) (remote unix-socket (subpath "${home}/.orbstack/run")) (remote unix-socket (subpath "${home}/Library/Containers/com.docker.docker")))`;
 
 // ---- profile text: localhostPorts ---------------------------------------------------------------------------------------------
 test('localhostPorts renders one outbound rule per connect port and one bind/inbound rule per bind port, nothing else', (t) => {
@@ -99,7 +99,7 @@ test('every profile denies reads of and connects to /var/run/docker.sock and ~/.
     const lines = p.trim().split('\n');
     assert.equal(lines.at(-1), DOCKER_NET(r.home), `${JSON.stringify(network)}: the docker connect deny is the last rule`);
     const readDeny = lines.filter((l) => l.startsWith('(deny file-read*')).at(-1);
-    for (const lit of ['(literal "/private/var/run/docker.sock")', '(literal "/var/run/docker.sock")', `(literal "${r.home}/.docker/run/docker.sock")`, `(subpath "${r.home}/.docker")`]) {
+    for (const lit of ['(literal "/private/var/run/docker.sock")', '(literal "/var/run/docker.sock")', `(literal "${r.home}/.docker/run/docker.sock")`, `(subpath "${r.home}/.docker")`, `(subpath "${r.home}/.orbstack/run")`, `(subpath "${r.home}/Library/Containers/com.docker.docker")`]) {
       assert.ok(readDeny.includes(lit), `${JSON.stringify(network)}: the last read deny holds ${lit}`);
     }
     assert.ok(lines.indexOf(readDeny) > lines.findLastIndex((l) => l.startsWith('(allow file-read')), 'the read deny comes after every read allow');
@@ -188,4 +188,22 @@ test('real: a sandboxed process cannot connect to or stat ~/.docker/run/docker.s
   // Control: without the docker deny line the same widened profile reaches the socket (proves the line is what blocks it).
   const control = probe([...lines.slice(0, -1), widen].join('\n'), code, [sock, link]);
   assert.equal(control.sock, 'OK', 'control: the widened profile without the docker deny should connect');
+});
+
+// Task 5 review: the real daemon on this class of host is OrbStack (~/.orbstack/run/docker.sock) or Docker Desktop, not ~/.docker/run.
+test('real: a sandboxed process cannot connect to a socket under ~/.orbstack/run or ~/Library/Containers/com.docker.docker', { skip: SKIP }, async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync('/tmp/sbx-ob-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'h');
+  const socks = ['.orbstack/run/docker.sock', 'Library/Containers/com.docker.docker/Data/docker.raw.sock'].map((r) => path.join(home, r));
+  for (const sock of socks) {
+    fs.mkdirSync(path.dirname(sock), { recursive: true });
+    const srv = net.createServer((c) => c.end('hi')); await new Promise((res) => srv.listen(sock, res)); t.after(() => new Promise((r) => srv.close(r)));
+  }
+  const prof = realProfile(t, { localhostPorts: { bind: [], connect: [5432] } }, { home: [...S.homeDirs(), home] });
+  const code = `(async()=>console.log(JSON.stringify(await Promise.all(A.map(async p=>[await conn({path:p}), t(()=>fs.statSync(p))])))))()`;
+  assert.deepEqual(probe(prof, code, socks), [['EPERM', 'EPERM'], ['EPERM', 'EPERM']]);
+  // control: with a unix-socket allow and WITHOUT the docker deny line the same sockets are reachable (the deny line is what blocks them)
+  const lines = prof.trim().split('\n');
+  const control = [...lines.slice(0, -1), '(allow network-outbound (remote unix-socket))'].join('\n');
+  assert.deepEqual(probe(control, `(async()=>console.log(JSON.stringify(await Promise.all(A.map(p=>conn({path:p}))))))()`, socks), ['OK', 'OK'], 'control');
 });
