@@ -120,25 +120,28 @@ function findShell(browsersPath, shellDirs) {
 // instead of every browser tool erroring inside the session.
 export const BRUN_MAX_BYTES = 63;
 
-export function browserProfileText({ brun, port, tools, sandbox = {} }) {
+// `ports` (app.processes): the entry port plus the api ports it may call; without it the legacy single `port`.
+export function browserProfileText({ brun, port, ports, tools, sandbox = {} }) {
   return sandboxProfile({
-    role: 'browser', writable: [], tmpDir: brun, network: { connectPort: port },
+    role: 'browser', writable: [], tmpDir: brun, network: ports ? { connectPorts: ports } : { connectPort: port },
     readAllow: [...defaultReadAllow([].concat(sandbox.home ?? homeDirs()).map(canonical)), tools.dir], ...sandbox,
   });
 }
 
 // U15. The scenario never contributes to this argv; only the driver's own values do.
-export function browserServerArgv({ tools, profileText, brun, origin, viewport, probe = false }) {
+// `origins` (app.processes): every origin the browser may load from (the entry origin first); default just `origin`.
+export function browserServerArgv({ tools, profileText, brun, origin, origins, viewport, probe = false }) {
   const vp = UI_VIEWPORTS[viewport];
   if (!vp) throw new Error(`unknown viewport: ${String(viewport).slice(0, 20)}`);
-  if (typeof origin !== 'string' || !/^http:\/\/[\w.[\]:-]+$/.test(origin)) throw new Error('the origin must be an http origin');
+  const all = origins ?? [origin];
+  if (!Array.isArray(all) || !all.length || !all.every((o) => typeof o === 'string' && /^http:\/\/[\w.[\]:-]+$/.test(o))) throw new Error('the origin must be an http origin');
   if (typeof tools?.shellPath !== 'string' || !tools.shellPath) throw new Error('the headless shell executable is not known (checkBrowserTools)');
   if (Buffer.byteLength(String(brun)) > BRUN_MAX_BYTES) throw new Error(`the browser run temp path is longer than ${BRUN_MAX_BYTES} bytes (Playwright's socket path limit): use a shorter FACTORY_HOME`);
   // --no-webmcp: pages cannot register tools of their own. The server's cwd is the evidence dir (the tap's `cwd`): explicit screenshot
   // file names resolve against it, and the sandboxed node cannot start in a cwd it cannot read.
   return [SANDBOX_EXEC, '-p', profileText, '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', `HOME=${brun}/home`, `TMPDIR=${brun}`, `PLAYWRIGHT_BROWSERS_PATH=${tools.browsersPath}`,
     tools.nodeBin, tools.mcpEntry, '--headless', '--browser', 'chromium', '--executable-path', tools.shellPath, '--no-sandbox', '--isolated', '--no-webmcp',
-    '--output-dir', `${brun}/evidence`, '--allowed-origins', probe ? '*' : origin, '--viewport-size', vp.join('x'), '--image-responses', 'omit'];
+    '--output-dir', `${brun}/evidence`, '--allowed-origins', probe ? '*' : all.join(';'), '--viewport-size', vp.join('x'), '--image-responses', 'omit'];
 }
 
 // ---- the saved probe -----------------------------------------------------------------------------------------------------------------

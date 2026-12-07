@@ -395,7 +395,6 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
   // app.processes (Phase 1c): several processes on ports allocated per verification, optional Docker services. Legacy (app.start +
   // base_url) keeps the single fixed-port path below unchanged.
   const multi = !isCli && Array.isArray(config?.app?.processes);
-  if (multi && hasUi) throw new Error('ui scenarios are not supported yet with app.processes (phase 1c, Task 9): refusing to verify');
   const hasSvc = multi && !!plan.services && Object.keys(plan.services).length > 0;
   const scHash = scenariosHash(scenarios);
   // families: cli and ui sets (fixed words per failing scenario id); api sets keep their 1a result shape.
@@ -583,8 +582,8 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
           removeRunTemp: s.removeRunTemp, keepRunTemp: s.keepRunTemp,
           runSession: s.runSession, beforeSession: s.beforeSession, shouldAbort: s.shouldAbort, abortPollMs: s.abortPollMs,
           onSession: (e) => { uiSessions.push(e); s.onSession(e); },
-          serverArgv: s.serverArgv ?? (({ brun, origin, viewport, profileText }) => browserServerArgv({ tools, profileText, brun, origin, viewport })),
-          profileText: s.profileText ?? (({ brun, port }) => browserProfileText({ brun, port, tools })),
+          serverArgv: s.serverArgv ?? (({ brun, origin, viewport, profileText, origins }) => browserServerArgv({ tools, profileText, brun, origin, viewport, origins })),
+          profileText: s.profileText ?? (({ brun, port, ports }) => browserProfileText({ brun, port, ports, tools })),
           recordGroup: s.recordGroup, recordMarker: s.recordMarker, killGroup: s.killGroup, survivorPids: s.survivorPids, teardownGraceMs: s.teardownGraceMs,
           ...(s.holdLock ? { holdLock: s.holdLock } : {}), ...(s.registerCleanup ? { registerCleanup: s.registerCleanup } : {}),
           newRunToken: () => { const t = s.newRunToken(); runTokens.push(t); return t; },
@@ -592,14 +591,15 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
       };
     }
     const uiAttempts = new Map(); // scenario id -> sessions started (evidence r<n>)
-    const uiCall = async (sc) => {
+    // `run` (app.processes only): { origin, connectPorts, allowedOrigins } of this run's ports. A legacy run has none: the plan's fixed origin and port.
+    const uiCall = async (sc, run = null) => {
       // U29: at least 60 s left to start, and the session timeout clipped to what is left.
       const left = leftS();
       if (left < EVALUATOR_MIN_START_S) throw new Error('verification exceeded its time budget');
       const n = (uiAttempts.get(sc.id) ?? 0) + 1; uiAttempts.set(sc.id, n);
       const { evidenceDir, ...base } = uiCtxBase;
       const startPath = typeof sc.start === 'string' ? sc.start : plan.ui.entry;
-      return s.runUiScenario(sc, { ...base, startUrl: `${plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
+      return s.runUiScenario(sc, { ...base, ...(run ?? {}), startUrl: `${run?.origin ?? plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
     };
 
     // One run of an api or ui scenario: { status[, family][, steered] }.
@@ -663,6 +663,19 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
       serviceFaults.push(String(e.message).slice(0, 300)); // services.mjs messages are redacted
       return true;
     };
+    // The browser's reach (Task 9): the entry process's port plus the PROCESS ports the entry process lists in connects (connectPortsFor
+    // semantics: default all other processes), never a service port, so a `connects` that names postgres or redis adds nothing here.
+    // --allowed-origins is the entry origin plus those same processes' origins. The tap still navigates on the entry origin only.
+    const uiRunPorts = (ports) => {
+      const entry = plan.processes.find((x) => x.name === plan.entry);
+      const procPortSet = new Set(Object.values(ports.processes));
+      const peers = connectPortsFor(entry, { ports, plan }).connect.filter((p) => procPortSet.has(p));
+      const entryPort = ports.processes[plan.entry];
+      return {
+        origin: originOf(plan, ports), port: entryPort, connectPorts: [entryPort, ...peers],
+        allowedOrigins: [originOf(plan, ports), ...peers.map((p) => `http://127.0.0.1:${p}`)],
+      };
+    };
     const oneRunMulti = async (sc) => {
       checkBudget();
       try {
@@ -684,7 +697,7 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
       }
       const ports = runPorts();
       const ctx = { ports, handles: runtimeHandles() };
-      let status = 'blocked';
+      let status = 'blocked'; let extra = {}; let uiErr = null;
       try {
         let up = true;
         for (const name of startOrder(plan.processes)) {
@@ -697,20 +710,30 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
           procs.set(name, h); running = procs;
           if (!(await s.waitReady(resolveProcessReady(p, ctx), h) && s.alive(h))) { up = false; break; }
         }
-        if (up) {
+        if (up && sc.kind === 'ui') {
+          try {
+            const r = await uiCall(sc, uiRunPorts(ports));
+            status = STATUSES.has(r?.status) ? r.status : 'blocked';
+            if (r?.steered === true && status === 'fail') extra = { steered: true };
+            else if (UI_FAMILIES.includes(r?.family) && status !== 'pass') extra = { family: r.family };
+          } catch (e) { uiErr = e; }
+          if (!uiErr && [...procs.values()].some((h) => !s.alive(h))) { status = 'blocked'; extra = {}; }
+        } else if (up) {
           const r = await s.runApiScenario(sc, originOf(plan, ports));
           status = STATUSES.has(r?.status) ? r.status : 'blocked';
           if ([...procs.values()].some((h) => !s.alive(h))) status = 'blocked'; // a process died: whoever answered may not have been it
         }
       } finally { await stopRunning(); }
+      if (uiErr?.escaped) { escaped = true; throw uiErr; }
       await afterPhase('the app');
-      return { status };
+      if (uiErr) throw uiErr;
+      return { status, ...extra };
     };
     // U21: a faulted ui run is retried once; a second fault in a row ends verification (EvaluatorFault). Interruptions propagate.
     const uiRun = async (sc) => {
       for (let attempt = 0; ; attempt++) {
         try {
-          const r = await oneRun(sc);
+          const r = await (multi ? oneRunMulti : oneRun)(sc);
           if (r.steered) steeredRuns++;
           return r;
         } catch (e) {

@@ -458,8 +458,8 @@ export async function runUiScenario(sc, ctx) {
   let runToken;
   do { runToken = (s.newRunToken ?? newRunToken)(); } while (runToken === ctx.canary);
   const prompt = renderEvaluatorPrompt({ origin: ctx.origin, startUrl: ctx.startUrl, viewport: ctx.viewport, scenario: sc, canary: ctx.canary, runToken });
-  const profileText = s.profileText({ brun, port: ctx.port });
-  const server = s.serverArgv({ brun, origin: ctx.origin, viewport: ctx.viewport ?? 'desktop', profileText });
+  const profileText = s.profileText({ brun, port: ctx.port, ...(ctx.connectPorts ? { ports: ctx.connectPorts } : {}) });
+  const server = s.serverArgv({ brun, origin: ctx.origin, viewport: ctx.viewport ?? 'desktop', profileText, ...(ctx.allowedOrigins ? { origins: ctx.allowedOrigins } : {}) });
   const tapConfig = path.join(runDir, 'tap.json');
   writePrivate(tapConfig, JSON.stringify({ v: 1, server, origin: ctx.origin, probe: false, logDir: tapDir, cwd: evidence, caps: { ...TAP_CAPS } }));
   const mcpConfig = path.join(runDir, 'mcp.json');
