@@ -300,8 +300,9 @@ export function dockerCli(argv, { env = {}, input, timeoutMs = 120_000, bin = 'd
 //     REVOKE CONNECT FROM PUBLIC; tpl stays owned by the superuser, so builder roles can neither connect to nor alter it.
 //   - per scenario run: IS_TEMPLATE false and ALLOW_CONNECTIONS false on db, terminate connections, DROP DATABASE db WITH (FORCE),
 //     CREATE DATABASE db TEMPLATE tpl OWNER owner ALLOW_CONNECTIONS false, re-apply the database ACL (CREATE DATABASE does not
-//     copy it), put owner and app back to their bootstrap attributes and passwords, and only then allow connections; the handle
-//     then empties pg_db_role_setting and assertClean() checks it. A failed clone leaves db closed; a retry starts over.
+//     copy it), put owner and app back to their bootstrap attributes and passwords, empty pg_db_role_setting, and only then
+//     allow connections (the very last statement); assertClean() checks pg_db_role_setting. A failed clone leaves db closed; a
+//     retry starts over. A failed (re-)snapshot leaves no template: cloneFromTemplate refuses until a snapshot succeeds.
 //   - identifiers match IDENT and are always double-quoted; the only literals are validated names and generated hex passwords,
 //     quoted by sqlLiteral. No builder-controlled string ever enters driver SQL. SQL travels to psql on stdin, never argv.
 // Redis (spec T2, ruling I4): the builder user gets an explicit command allowlist (REDIS_BUILDER_COMMANDS), all keys and
@@ -419,7 +420,8 @@ export function snapshotTemplateSql(db, tpl) {
 
 // Pure: re-clone the working database from the template (from the postgres database). owner and app are required: the clone is
 // owned by owner and CREATE DATABASE does not copy the database ACL, so app's CONNECT is granted again. Both roles are put back
-// to their bootstrap attributes and passwords (resetRolesSql).
+// to their bootstrap attributes and passwords (resetRolesSql) and pg_db_role_setting is emptied (resetClusterStateSql), all before
+// the final statement opens the database.
 export function cloneFromTemplateSql(db, tpl, { owner, app, ownerPassword, appPassword } = {}) {
   const [D, T, O, A] = [sqlIdent(db), sqlIdent(tpl), sqlIdent(owner), sqlIdent(app)];
   if (db === tpl) throw new Error('template and working database must differ');
@@ -433,6 +435,7 @@ export function cloneFromTemplateSql(db, tpl, { owner, app, ownerPassword, appPa
     `REVOKE ALL ON DATABASE ${D} FROM PUBLIC;`,
     `GRANT CONNECT, TEMPORARY ON DATABASE ${D} TO ${A};`,
     ...resetRolesSql({ owner, app, ownerPassword, appPassword }),
+    ...resetClusterStateSql(),
     `ALTER DATABASE ${D} WITH ALLOW_CONNECTIONS true;`,
   ];
 }
@@ -520,12 +523,15 @@ function attachPostgres(h, ctx, extensions) {
   });
   define(h, 'snapshotTemplate', async () => {
     if (!st.bootstrapped) throw new Error('postgres.snapshotTemplate: bootstrap first');
+    // A re-snapshot drops the old template first, so until this one succeeds there is no template to clone from.
+    st.snapshotted = false;
     await psql(h, ctx, snapshotTemplateSql(N.db, N.tpl), 'snapshotTemplate');
     st.snapshotted = true;
   });
   define(h, 'cloneFromTemplate', async () => {
     if (!st.snapshotted) throw new Error('postgres.cloneFromTemplate: snapshotTemplate first');
-    await psql(h, ctx, [...cloneFromTemplateSql(N.db, N.tpl, { owner: N.owner, app: N.app, ownerPassword: st.ownerPassword, appPassword: st.appPassword }), ...resetClusterStateSql()], 'cloneFromTemplate');
+    // one psql input; its last statement opens the database, so nothing may follow it
+    await psql(h, ctx, cloneFromTemplateSql(N.db, N.tpl, { owner: N.owner, app: N.app, ownerPassword: st.ownerPassword, appPassword: st.appPassword }), 'cloneFromTemplate');
   });
   // Fails closed: a failed query, or output that is not exactly one count, is a fault, never "clean".
   define(h, 'assertClean', async () => {

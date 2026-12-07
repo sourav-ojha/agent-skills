@@ -144,6 +144,7 @@ test('cloneFromTemplateSql: IS_TEMPLATE false and no new connections, terminate,
     'GRANT CONNECT, TEMPORARY ON DATABASE "app" TO "app_user";',
     `ALTER ROLE "app_owner" WITH ${ATTRS} PASSWORD '${OWNER_PW}';`,
     `ALTER ROLE "app_user" WITH ${ATTRS} PASSWORD '${APP_PW}';`,
+    ...S.resetClusterStateSql().map(norm),
     'ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;',
   ]);
   assert.equal(sql.filter((x) => /ALLOW_CONNECTIONS true/.test(x)).length, 1, 'opened exactly once, last');
@@ -354,6 +355,7 @@ for (const [label, at] of [
   ['at the GRANT', /GRANT CONNECT, TEMPORARY ON DATABASE "app"/],
   ['at the owner role reset', /ALTER ROLE "app_owner" WITH/],
   ['at the app role reset', /ALTER ROLE "app_user" WITH/],
+  ['at the cluster-state (pg_db_role_setting) reset', /DO \$reset\$/],
   ['at the final ALLOW_CONNECTIONS true', /ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;/],
 ]) {
   test(`cloneFromTemplate failing ${label} leaves the database closed; a retry recovers`, async () => {
@@ -363,14 +365,17 @@ for (const [label, at] of [
     await pg.bootstrap(); await pg.snapshotTemplate();
     const c = fake.containers.get(pg.containerId);
     assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, true]);
-    c.pgRolePasswords.app_user = 'changed'; c.pgIsTemplate = true;
+    c.pgRolePasswords.app_user = 'changed'; c.pgIsTemplate = true; c.pgRoleSettings = 3;
     fake.cfg.pgFailAt = at;
     await rejectsInfra(pg.cloneFromTemplate(), /cloneFromTemplate/);
     assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, false], 'half-made database exists but accepts no connections');
+    const last = psqlCalls(fake).at(-1).opts.input.trim().split('\n').at(-1);
+    assert.equal(last, 'ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;', 'nothing follows the statement that opens the database');
     fake.cfg.pgFailAt = null;
     await pg.cloneFromTemplate();
     assert.deepEqual([c.pgDbExists, c.pgDbOpen, c.pgIsTemplate], [true, true, false]);
     assert.equal(c.pgRolePasswords.app_user, new URL(pg.appUrl).password);
+    assert.equal(c.pgRoleSettings, 0);
     await pg.assertClean();
     await pg.cloneFromTemplate(); // and again: idempotent
     assert.equal(c.pgDbOpen, true);
@@ -406,11 +411,35 @@ test('snapshotTemplate failing partway leaves the working database closed; a ret
     fake.cfg.pgFailAt = at;
     await rejectsInfra(pg.snapshotTemplate(), /snapshotTemplate/);
     assert.equal(c.pgDbOpen, false, `closed after a failure at ${at}`);
-    await assert.rejects(pg.cloneFromTemplate(), (e) => !(e instanceof S.InfraFault), 'no clone from a failed snapshot');
+    const n = psqlCalls(fake).length;
+    await assert.rejects(pg.cloneFromTemplate(), (e) => !(e instanceof S.InfraFault) && /snapshotTemplate first/.test(e.message), 'no clone from a failed snapshot');
+    assert.equal(psqlCalls(fake).length, n, 'the refused clone ran nothing');
+    assert.deepEqual([c.pgDbExists, c.pgDbOpen], [true, false], 'and the working database is still closed');
   }
   fake.cfg.pgFailAt = null;
   await pg.snapshotTemplate();
   assert.equal(c.pgDbOpen, true);
+  await pg.cloneFromTemplate(); await pg.assertClean();
+  assert.equal(c.pgDbOpen, true);
+  await h.stop();
+});
+
+test('a re-snapshot that fails after an earlier success leaves no template to clone from until a snapshot succeeds', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const pg = h.postgres;
+  await pg.bootstrap(); await pg.snapshotTemplate(); await pg.cloneFromTemplate();
+  const c = fake.containers.get(pg.containerId);
+  // the re-snapshot drops the old template before it fails, so a clone now would have nothing to copy
+  fake.cfg.pgFailAt = /CREATE DATABASE "app_template"/;
+  await rejectsInfra(pg.snapshotTemplate(), /snapshotTemplate/);
+  assert.match(psqlCalls(fake).at(-1).opts.input, /DROP DATABASE IF EXISTS "app_template"[\s\S]*CREATE DATABASE "app_template"/);
+  assert.equal(c.pgDbOpen, false);
+  fake.cfg.pgFailAt = null;
+  const n = psqlCalls(fake).length;
+  await assert.rejects(pg.cloneFromTemplate(), (e) => !(e instanceof S.InfraFault) && /snapshotTemplate first/.test(e.message));
+  assert.equal(psqlCalls(fake).length, n);
+  await pg.snapshotTemplate();
   await pg.cloneFromTemplate(); await pg.assertClean();
   assert.equal(c.pgDbOpen, true);
   await h.stop();
