@@ -636,3 +636,15 @@ test('deliver readiness and the init gate pass cliOnly: a cli-only config reache
   assert.equal(JSON.parse(fs.readFileSync(path.join(r.work, '.delivery', 'queue.json'), 'utf8')).readiness_level, 4);
   done(r);
 });
+
+// Phase 1c: a readiness result stored by a helper that did not know C11 to C14 is not accepted for a services config.
+test('init gate: an older-helper readiness result is refused when app.services is configured', async () => {
+  const svc = { services: { postgres: { image: `postgres@sha256:${'a'.repeat(64)}`, version: '17' } }, processes: [{ name: 'api', start: ['node', 'server.mjs'], ready: { url: 'http://127.0.0.1:{port}/' } }], migrate: { argv: ['node', 'migrate.mjs'] } };
+  const r = await gateRepo({ app: svc, readiness: { min_level: 1 } });
+  r.d('readiness'); // writes a result whatever the level (exit 2 below min_level is fine)
+  rewriteFile(r, (d) => { d.helper_version = '0.1.0'; d.level = 4; });
+  const x = r.d(...initArgs);
+  assert.equal(x.code, 1, x.out + x.err);
+  assert.match(x.err, /older helper/);
+  done(r);
+});

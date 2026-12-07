@@ -20,9 +20,10 @@ const st = (id, status) => ({ id, status });
 const SERVER = `import http from 'node:http';
 if (!/^postgres:\\/\\/app_user:/.test(process.env.DATABASE_URL || '')) { console.error('no app_url'); process.exit(1); }
 if (process.env.AWS_SECRET_ACCESS_KEY) process.exit(1);
+if (!/factory-c14-/.test(process.env.HOME || '') || !/factory-c14-/.test(process.env.TMPDIR || '')) { console.error('not a private home'); process.exit(1); }
 http.createServer((q, r) => r.end('ok')).listen(Number(process.env.PORT), '127.0.0.1');
 `;
-const MIGRATE_OK = `if (!/^postgres:\\/\\/app_owner:/.test(process.env.DATABASE_URL || '')) process.exit(3);\n`;
+const MIGRATE_OK = `if (!/factory-c1[24]-/.test(process.env.HOME || '')) process.exit(4);\nif (!/^postgres:\\/\\/app_owner:/.test(process.env.DATABASE_URL || '')) process.exit(3);\n`;
 const MIGRATE_ONCE = MIGRATE_OK + `import fs from 'node:fs';\nif (fs.existsSync('.ran')) { console.error('relation already exists'); process.exit(1); }\nfs.writeFileSync('.ran', '1');\n`;
 const MIGRATE_EXT = `console.error('ERROR: permission denied to create extension "postgis"'); process.exit(1);\n`;
 
@@ -51,7 +52,9 @@ function mkRepo({ app, files = {}, docker = {} } = {}) {
     worktree: (sha) => { const w = rd.gitWorktree(work, sha); trees.push(w); return w; },
     docker: fake.docker, svcOpts: { sleep: async () => {}, pollMs: 1 },
   });
-  return { ctx, fake, work, root, trees, cleanup: () => { for (const t of trees) t.remove(); fs.rmSync(root, { recursive: true, force: true }); } };
+  const recorded = [];
+  ctx.recordRunId = (id) => recorded.push([id, [...fake.containers.values()].length]);
+  return { ctx, fake, work, root, trees, recorded, cleanup: () => { for (const t of trees) t.remove(); fs.rmSync(root, { recursive: true, force: true }); } };
 }
 const only = async (r, ...ids) => Object.fromEntries((await rd.runChecks(r.ctx, { only: ids })).map((x) => [x.id, x]));
 const noContainers = (r) => assert.equal([...r.fake.containers.values()].length, 0, 'scratch containers are removed');
@@ -84,14 +87,16 @@ test('needsFix: a skipped infra check is not a fix item; a failed one is; every 
   }
 });
 
-test('not applicable: without app.services a full run has no C11-C14 results; asked for by id they skip', async () => {
+test('not applicable: an unfiltered run without app.services has no C11-C14 rows, touches no docker and keeps the level', async () => {
   const r = mkRepo({ app: { start: ['node', 'server.mjs'], ready: { url: 'http://localhost:3000/', timeout_s: 5 } } });
   try {
-    const all = await rd.runChecks(r.ctx, { only: ['C1', 'C13'] });
-    assert.deepEqual(all.map((x) => [x.id, x.status]), [['C1', 'fail'], ['C13', 'skip']]);
-    const full = await rd.runChecks(r.ctx, { only: ['C1', 'C2'] });
-    assert.ok(!full.some((x) => ['C11', 'C12', 'C13', 'C14'].includes(x.id)));
+    const out = await rd.runChecks(r.ctx);
+    assert.ok(out.length >= 5);
+    assert.ok(!out.some((x) => ['C11', 'C12', 'C13', 'C14'].includes(x.id)), 'no infra rows');
     assert.equal(r.fake.calls.length, 0, 'docker is never touched');
+    assert.equal(rd.computeLevel(out), rd.computeLevel(out.filter((x) => !['C11', 'C12', 'C13', 'C14'].includes(x.id))));
+    const asked = await rd.runChecks(r.ctx, { only: ['C11', 'C12', 'C13', 'C14'] });
+    assert.deepEqual(asked.map((x) => x.status), ['skip', 'skip', 'skip', 'skip']);
   } finally { r.cleanup(); }
 });
 
@@ -207,4 +212,108 @@ test('runChecks: with services configured a full infra run reports C11-C14; a fa
     const out = Object.fromEntries((await rd.runChecks(d.ctx, { only: ['C11', 'C12', 'C13', 'C14'] })).map((x) => [x.id, x]));
     assert.equal(out.C11.status, 'fail'); assert.equal(out.C12.status, 'fail'); assert.match(out.C12.reason, /not run: C11 failed/); assert.equal(out.C13.status, 'pass'); assert.equal(out.C14.status, 'fail');
   } finally { d.cleanup(); }
+});
+
+// ---- level with services (controller ruling #1, #2) ----
+const SVC = { services: true, processes: true };
+const row = (ids, status) => ids.map((id) => st(id, status));
+test('computeLevel with services: C1-C5 + C11-C14 pass and C6-C8, C10 skip is level 4', () => {
+  const rs = [...row(['C1', 'C2', 'C3', 'C4', 'C5', 'C11', 'C12', 'C13', 'C14'], 'pass'), ...row(['C6', 'C7', 'C8', 'C10'], 'skip')];
+  assert.equal(rd.computeLevel(rs, SVC), 4);
+  assert.equal(rd.computeLevel(rs, { services: true }), 3, 'without processes C6-C8 cannot be skipped');
+  assert.equal(rd.computeLevel(rs), 3, 'no services option: C6-C8 skip still blocks, as before');
+});
+test('computeLevel with services: any C11-C14 that is not pass (fail, unstable, skip, missing) gives level 3', () => {
+  const full = [...row(['C1', 'C2', 'C3', 'C4', 'C5', 'C11', 'C12', 'C13', 'C14'], 'pass'), ...row(['C6', 'C7', 'C8', 'C10'], 'skip')];
+  for (const id of ['C11', 'C12', 'C13', 'C14']) {
+    for (const status of ['fail', 'unstable', 'skip']) {
+      if (id === 'C12' && status === 'skip') continue; // no postgres: not applicable
+      assert.equal(rd.computeLevel(full.map((r) => (r.id === id ? st(id, status) : r)), SVC), 3, `${id} ${status}`);
+    }
+    assert.equal(rd.computeLevel(full.filter((r) => r.id !== id), SVC), 3, `${id} missing`);
+  }
+  assert.equal(rd.computeLevel(full.map((r) => (r.id === 'C12' ? st('C12', 'skip') : r)), SVC), 4, 'redis-only C12 skip is fine');
+});
+
+// ---- readiness lock and cleanup (ruling #3) ----
+test('the run id is recorded before any container exists, and the cleanup is registered and then released', async () => {
+  const r = mkRepo({ app: APP() });
+  const regs = []; let unregistered = 0;
+  r.ctx.registerCleanup = (fn) => { regs.push(fn); return () => { unregistered++; }; };
+  try {
+    const o = await only(r, 'C12');
+    assert.equal(o.C12.status, 'pass', o.C12.reason);
+    assert.ok(r.recorded.length >= 1 && r.recorded.every(([id, n]) => /^readiness-[0-9a-f]{12}$/.test(id) && n === 0), 'recorded while no container existed');
+    assert.equal(regs.length, r.recorded.length); assert.equal(unregistered, regs.length);
+  } finally { r.cleanup(); }
+});
+test('without the recordRunId seam C12 and C14 refuse (fail) and start nothing', async () => {
+  const r = mkRepo({ app: APP() });
+  delete r.ctx.recordRunId;
+  try {
+    const o = await only(r, 'C12', 'C14');
+    for (const id of ['C12', 'C14']) { assert.equal(o[id].status, 'fail'); assert.match(o[id].reason, /recordRunId/); }
+    assert.ok(!r.fake.calls.some((x) => x.argv[0] === 'run'));
+  } finally { r.cleanup(); }
+});
+test('labelCleanup removes only containers labeled with the run id, synchronously', () => {
+  const calls = [];
+  const spawn = (bin, args) => { calls.push([bin, ...args]); return { stdout: args[0] === 'ps' ? 'aaaaaaaaaaaa\nnot-an-id\nbbbbbbbbbbbb\n' : '' }; };
+  ic.labelCleanup('readiness-abc', spawn)();
+  assert.deepEqual(calls[0], ['docker', 'ps', '-aq', '--filter', 'label=factory.run=readiness-abc']);
+  assert.deepEqual(calls[1], ['docker', 'rm', '-f', '-v', 'aaaaaaaaaaaa', 'bbbbbbbbbbbb']);
+  const none = []; ic.labelCleanup('readiness-abc', (b, a) => { none.push(a[0]); return { stdout: '' }; })();
+  assert.deepEqual(none, ['ps']);
+});
+test('a docker sweep spares a run id the readiness lock records, and removes it after release', async () => {
+  const { acquire } = await import(path.join(SK, 'lock.mjs'));
+  const { dockerSweep } = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'factory.mjs'));
+  const fh = tmpDir('rd-lock-');
+  const fake = createFakeDocker({});
+  const id = fake.add({ labels: { 'factory.run': 'readiness-abcdef012345' } });
+  const lock = acquire('o__r-readiness', { home: fh, register: () => () => {} });
+  lock.recordRunId('readiness-abcdef012345');
+  const ctx = { policy: { app: { services: {} } }, deps: { docker: fake.docker }, fh, key: 'o__r', out: () => {} };
+  try {
+    await dockerSweep(ctx);
+    assert.ok(fake.containers.has(id), 'spared while the readiness lock records it');
+    lock.release();
+    await dockerSweep(ctx);
+    assert.ok(!fake.containers.has(id), 'removed after release');
+  } finally { lock.release(); fs.rmSync(fh, { recursive: true, force: true }); }
+});
+
+// ---- private home, final failures, applicability (rulings #4, #8, #9) ----
+test('C12 and C14 run builder commands with a private HOME and TMPDIR (the fixture exits 4/1 otherwise)', async () => {
+  const r = mkRepo({ app: APP() });
+  try { const o = await only(r, 'C12', 'C14'); assert.equal(o.C12.status, 'pass', o.C12.reason); assert.equal(o.C14.status, 'pass', o.C14.reason); } finally { r.cleanup(); }
+});
+test('C14 wording claims only what it proves: env_example values, no credentials, network not tested', () => {
+  const f = rd.fixItem('C14', { reason: 'x' });
+  assert.match(f.help, /only the values in app\.env_example/); assert.match(f.help, /Outbound network is not tested here/);
+  assert.ok(!/no outbound network at startup/i.test(f.help));
+});
+test('C14: a port already in use is final: not retried (one attempt, no unstable)', async () => {
+  const net = await import('node:net');
+  const srv = net.createServer(); await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
+  const busy = srv.address().port;
+  const r = mkRepo({ app: APP() });
+  r.ctx.allocatePort = async () => busy;
+  try {
+    const o = await only(r, 'C14');
+    assert.equal(o.C14.status, 'fail'); assert.match(o.C14.reason, /already in use/);
+    assert.equal(r.recorded.length, 1, 'one attempt only');
+  } finally { srv.close(); r.cleanup(); }
+});
+test('C12 not applicable (redis only) reports skip even when Docker is down', async () => {
+  const redisOnly = { services: { redis: { image: RD_, version: '7' } }, processes: [{ name: 'api', start: ['node', 'server.mjs'], ready: { url: 'http://127.0.0.1:{port}/' } }] };
+  const r = mkRepo({ app: redisOnly, docker: { daemonDown: true } });
+  try { const out = await rd.runChecks(r.ctx, { only: ['C11', 'C12'] }); assert.deepEqual(out.map((x) => [x.id, x.status]), [['C11', 'fail'], ['C12', 'skip']]); } finally { r.cleanup(); }
+});
+
+// ---- C13 minors (ruling #6) ----
+test('C13: whitespace-joined elements are split; \\w*PORT= and --x.port=N / -Dx.port=N are literal ports', () => {
+  for (const argv of [['sh', '-c', 'next dev -p 3000'], ['sh', '-c', 'node x.js --port=8080'], ['HTTP_PORT=8080', 'node'], ['java', '-Dserver.port=8080', '-jar', 'a.jar'], ['app', '--server.port=8080'], ['sh', '-c', 'PORT=3000 node x.js']]) assert.ok(ic.literalPortIn(argv) >= 0, argv.join(' '));
+  for (const argv of [['sh', '-c', 'next dev -p {port}'], ['java', '-Dserver.port={port}', '-jar', 'a.jar'], ['node', '--max-old-space-size=512', 'x.js'], ['sh', '-c', 'node x.js']]) assert.equal(ic.literalPortIn(argv), -1, argv.join(' '));
+  assert.doesNotMatch(rd.fixItem('C13', {}).help, /^Remove the literal port from the start argument list: read/);
 });

@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { parseConfig, CONFIG_PATH } from './config.mjs';
 import { CI_PATHS } from './queue.mjs';
 import { survivorPids } from './verify.mjs';
-import { c11, c12Attempt, c13, c14Attempt, PG_EXTENSIONS_ALLOWED } from './infrachecks.mjs';
+import { c11, c12Attempt, c12NotApplicable, c13, c14Attempt, PG_EXTENSIONS_ALLOWED } from './infrachecks.mjs';
 import { allowEnv, runCmd, runCapture, startApp, stopApp, portOf, hostOf, portInUse, waitReady, registerCleanup } from './proc.mjs';
 
 export const CHECKS = [
@@ -39,13 +39,18 @@ export const SECRET_PATTERNS = [/^\.env$/, /^\.env\..+$/, /\.pem$/, /\.key$/, /^
 // Highest L such that every check at levels 1..L passed. Missing, skip, fail and unstable all count as not passing, with two
 // exceptions at level 4: C9 may be skip or missing (the project has no app.cli), and with { cliOnly: true } (app.cli set, app.start
 // not) C6, C7 and C8 may be skip when C9 passed (there is no app to start). C10 (app.ui) may be skip or missing the same way as C9.
-export function computeLevel(results, { cliOnly = false } = {}) {
+// C11-C14 are not applicable (skip or missing) without { services }; with it (app.services configured) each must be a pass, a missing
+// row is not one (only a C12 skip, a services set with no postgres, is accepted), and with { processes } C6-C8 may be skip.
+export function computeLevel(results, { cliOnly = false, services = false, processes = false } = {}) {
   const status = new Map(results.map((r) => [r.id, r.status]));
   const c9 = status.get('C9');
   const ok = (id) => {
     const s = status.get(id);
     if (s === 'pass') return true;
-    if (id === 'C9' || id === 'C10' || INFRA_IDS.has(id)) return s === 'skip' || s === undefined; // C11-C14: not applicable without app.services
+    if (INFRA_IDS.has(id)) return services ? (id === 'C12' && s === 'skip') : s === 'skip' || s === undefined; // C11-C14: required with app.services, else not applicable
+    if (id === 'C9' || id === 'C10') return s === 'skip' || s === undefined;
+    // app.services with app.processes: C14 stands in for C6 (the app starts and is ready); C7 (logs) and C8 (seed) are waived in processes mode.
+    if (services && processes && s === 'skip' && ['C6', 'C7', 'C8'].includes(id)) return true;
     return cliOnly && s === 'skip' && c9 === 'pass' && ['C6', 'C7', 'C8'].includes(id);
   };
   let level = 0;
@@ -68,8 +73,8 @@ const HELP = {
   C10: { change: 'app.ui / app.base_url', help: 'Make the app serve app.ui.entry as an HTML page (a 2xx with content-type text/html, after at most 3 redirects within the same origin) at app.base_url once it is ready.' },
   C11: { change: 'app.services / Docker', help: 'Start Docker (Docker Desktop or the docker service) and run `deliver prepare` so every image in app.services is pulled by its pinned digest, then run readiness again.' },
   C12: { change: 'app.migrate / app.services.postgres.extensions', help: `Make app.migrate succeed twice in a row against an empty database as the owner role (use IF NOT EXISTS and idempotent statements). Superuser-only actions are blocked: if a migration runs CREATE EXTENSION, list the extension in app.services.postgres.extensions (allowed: ${PG_EXTENSIONS_ALLOWED.join(', ')}) instead of creating it in the migration.` },
-  C13: { change: 'app.processes[].start / app.start', help: 'Remove the literal port from the start argument list: read the port from the PORT environment variable or write {port} where the app needs it, because ports are allocated per run.' },
-  C14: { change: 'app.processes env / app.env_example', help: 'Make every process become ready with only the service URLs and env_example: point storage, mail and error reporting at in-memory or filesystem stubs through env (no credentials, no outbound network at startup).' },
+  C13: { change: 'app.processes[].start / app.start', help: 'Remove the literal port number (a port flag value, PORT=..., or a host:port address) from the start argument list: let the app read the PORT environment variable or write {port} where a port is needed, because ports are allocated per run.' },
+  C14: { change: 'app.processes env / app.env_example', help: 'Make every process become ready with only the values in app.env_example and the service URLs: no credentials in its environment or home, so point storage, mail and error reporting at in-memory or filesystem stubs through env. Outbound network is not tested here; the verification sandbox enforces it.' },
   A1: { change: 'GitHub branch protection or rulesets for the base branch', help: 'Advisory: enable branch protection or a ruleset on the base branch that lists required status checks. Not available on every plan.' },
 };
 // Is a check listed as something to fix? Every check below the pass bar is, except a skipped or missing C10: an app without a UI has
@@ -432,10 +437,11 @@ export async function runChecks(ctx, { only } = {}) {
       if (only) for (const id of infraIds) results.push({ id, ...res('skip', 'app.services is not configured'), ms: 0 });
     } else {
       let dockerOk = true;
-      const retried = (fn) => async () => { if (!sha) return noBase(); const first = await fn(ctx, sha); return first.status === 'fail' ? merge(first, await fn(ctx, sha)) : first; };
+      const retried = (fn) => async () => { if (!sha) return noBase(); const first = await fn(ctx, sha); return first.status === 'fail' && !first.final ? merge(first, await fn(ctx, sha)) : first; };
       for (const id of infraIds) {
         if (id === 'C11') { await timed('C11', async () => { const r = await c11(ctx); dockerOk = r.status === 'pass'; return r; }); continue; }
         if (id === 'C13') { await timed('C13', async () => c13(ctx)); continue; }
+        if (id === 'C12') { const na = c12NotApplicable(ctx); if (na) { await timed('C12', async () => na); continue; } }
         await timed(id, async () => (!dockerOk ? res('fail', 'not run: C11 failed (Docker or the pinned images are not available)') : retried(id === 'C12' ? c12Attempt : c14Attempt)()));
       }
     }

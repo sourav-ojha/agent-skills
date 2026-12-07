@@ -1,13 +1,17 @@
 // Readiness checks C11-C14 (phase 1c, "services"). Applicable only when app.services is configured; readiness.mjs decides that and
-// wires them in. Like C6-C9 these run the reviewed base code UNSANDBOXED with the allowlisted environment (the verification run adds
-// the sandbox and no outbound network); what they prove is that the app starts with the services and with env_example alone, i.e.
-// without any credential for an outside provider. Every failure is one line plus a fix item (HELP in readiness.mjs).
+// wires them in. Like C6-C9 these run the reviewed base code UNSANDBOXED, with the allowlisted environment and (C12, C14) a private
+// HOME and TMPDIR. What C14 proves: every process becomes ready with ONLY the values in app.env_example and the service URLs, no
+// credentials in its environment or home. It does NOT test outbound network: that is enforced by the verification sandbox, not here.
+// Every failure is one line plus a fix item (HELP in readiness.mjs).
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import { InfraFault, provisionServices, dockerCli, missingImages, PG_EXTENSIONS_ALLOWED } from './services.mjs';
 import { infraPlan, startOrder, resolvePhase, resolveProcessEnv, resolveProcessStart, resolveProcessReady } from './infraplan.mjs';
-import { allowEnv, runCmd, startApp, stopApp, waitReady, portInUse } from './proc.mjs';
+import { allowEnv, runCmd, startApp, stopApp, waitReady, portInUse, registerCleanup } from './proc.mjs';
 
 export { PG_EXTENSIONS_ALLOWED };
 const res = (status, reason = '') => ({ status, reason });
@@ -33,14 +37,19 @@ export async function c11(ctx) {
 const PORT_FLAG = /^(?:--?(?:port|p|listen|http-port|server-port|bind|addr|address))$/i;
 const PORT_FLAG_EQ = /^(?:--?(?:port|listen|http-port|server-port|bind|addr|address))=(.*)$/i;
 const PORT_FLAG_SHORT = /^-p(\d+)$/;
+const DOT_PORT = /^-{1,2}D?[\w-]+(?:\.[\w-]+)*\.port=(\d+)$/i; // --server.port=8080, -Dserver.port=8080
+const ENV_PORT = /^\w*PORT=(\d+)$/; // PORT=3000, HTTP_PORT=3000
 const ADDR_PORT = /(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)/i;
 const LISTEN_VALUE = /^(?:[A-Za-z0-9.\[\]:-]*:)?(\d+)$/;
 const nonZero = (n) => Number(n) > 0;
+// An element holding whitespace (a shell-style string such as "next dev -p 3000") is split into tokens and scanned as its own argv.
 export function literalPortIn(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (/\s/.test(a)) { if (literalPortIn(a.split(/\s+/).filter(Boolean)) >= 0) return i; continue; }
     let m;
-    if ((m = /^PORT=(\d+)$/.exec(a)) && nonZero(m[1])) return i;
+    if ((m = ENV_PORT.exec(a)) && nonZero(m[1])) return i;
+    if ((m = DOT_PORT.exec(a)) && nonZero(m[1])) return i;
     if ((m = PORT_FLAG_SHORT.exec(a)) && nonZero(m[1])) return i;
     if ((m = PORT_FLAG_EQ.exec(a))) { const v = LISTEN_VALUE.exec(m[1]); if (v && nonZero(v[1])) return i; }
     if (PORT_FLAG.test(a) && argv[i + 1] !== undefined) { const v = LISTEN_VALUE.exec(argv[i + 1]); if (v && nonZero(v[1])) return i; }
@@ -60,41 +69,71 @@ export function c13(ctx) {
 
 // ---- scratch services ---------------------------------------------------------------------------------------------------------
 const newRunId = () => `readiness-${crypto.randomBytes(6).toString('hex')}`;
-const svcOpts = (ctx) => ({ docker: docker(ctx), runId: newRunId(), ...(ctx.svcOpts ?? {}) });
+const svcOpts = (ctx, runId) => ({ docker: docker(ctx), ...(ctx.svcOpts ?? {}), runId });
+// Synchronous, label-based last resort for a signal or exit while scratch containers exist: remove every container labeled with this
+// run id. Only that label is ever named; nothing else on the machine is touched. `spawn` is a seam (spawnSync by default).
+export function labelCleanup(runId, spawn = (bin, args, o) => spawnSync(bin, args, o)) {
+  return () => {
+    try {
+      const env = Object.fromEntries(['PATH', 'HOME', 'DOCKER_HOST', 'DOCKER_CONFIG', 'DOCKER_CONTEXT', 'DOCKER_CERT_PATH', 'DOCKER_TLS_VERIFY'].filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]]));
+      const o = { encoding: 'utf8', env, timeout: 20000 };
+      const ls = spawn('docker', ['ps', '-aq', '--filter', `label=factory.run=${runId}`], o);
+      const ids = String(ls?.stdout || '').split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{12,64}$/.test(x));
+      if (ids.length) spawn('docker', ['rm', '-f', '-v', ...ids], o);
+    } catch { /* best effort at exit */ }
+  };
+}
 const handlesFor = (svc) => ({
   ...(svc.postgres ? { postgres: { owner_url: svc.postgres.ownerUrl, app_url: svc.postgres.appUrl } } : {}),
   ...(svc.redis ? { redis: { url: svc.redis.url } } : {}),
 });
 const cmdFail = (what, r) => `${what} ${r.timedOut ? 'timed out' : `exited ${r.code}`}${r.tail ? ` (${one(r.tail.split('\n').slice(-3).join(' '), 160)})` : ''}`;
 const EXT_RE = /extension|permission denied to create|must be superuser/i;
+// A private HOME and TMPDIR for the builder commands (C9 precedent): files under the real home are not what they see.
+const privateEnv = (env, tmp) => { const home = path.join(tmp, 'home'); fs.mkdirSync(home, { recursive: true }); return { ...env, HOME: home, TMPDIR: tmp }; };
 const envFile = (dir, config) => { try { return config?.app?.env_example ? fs.readFileSync(`${dir}/${config.app.env_example}`, 'utf8') : null; } catch { return null; } };
 
 async function withServices(ctx, specs, fn) {
+  // R14: the run id goes into a lock before any container carries it, so another driver's startup sweep spares it.
+  if (typeof ctx.recordRunId !== 'function') return res('fail', 'readiness with app.services needs the recordRunId seam (the readiness lock records the run id before any container starts)');
+  const runId = newRunId();
   let svc = null;
   let out;
+  const unregister = (ctx.registerCleanup ?? registerCleanup)(labelCleanup(runId, ctx.syncSpawn));
   try {
-    svc = await provisionServices(specs, svcOpts(ctx));
+    ctx.recordRunId(runId);
+    svc = await provisionServices(specs, svcOpts(ctx, runId));
     for (const h of [svc.postgres, svc.redis]) if (h) await h.bootstrap();
     out = await fn(svc);
   } catch (e) {
     out = res('fail', e instanceof InfraFault ? `the scratch services could not be provisioned: ${one(e.message)}` : `check crashed: ${one(e?.message)}`);
   } finally {
     if (svc) { try { await svc.stop(); } catch (e) { out = res('fail', `the scratch containers could not be removed: ${one(e?.message)}`); } }
+    unregister();
   }
   return out;
 }
 
 // ---- C12 ----------------------------------------------------------------------------------------------------------------------
-export async function c12Attempt(ctx, sha) {
+// null when C12 applies; otherwise the result (evaluated before anything needs Docker).
+export function c12NotApplicable(ctx) {
   const { app } = ctx.config;
   if (!app.services.postgres) return res('skip', 'app.services has no postgres; there is no database to migrate');
+  return null;
+}
+export async function c12Attempt(ctx, sha) {
+  const { app } = ctx.config;
+  const na = c12NotApplicable(ctx);
+  if (na) return na;
   if (!app.migrate) return res('fail', 'app.migrate is not set but app.services.postgres is');
   const wt = await ctx.worktree(sha);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-c12-'));
   try {
-    const env = allowEnv(envFile(wt.dir, ctx.config));
-    if (app.setup) { const r = await runCmd(app.setup, { cwd: wt.dir, env, timeoutS: 900 }); if (r.code !== 0 || r.timedOut) return res('fail', cmdFail('app.setup', r)); }
+    const plain = allowEnv(envFile(wt.dir, ctx.config));
+    if (app.setup) { const r = await runCmd(app.setup, { cwd: wt.dir, env: plain, timeoutS: 900 }); if (r.code !== 0 || r.timedOut) return res('fail', cmdFail('app.setup', r)); }
+    const env = privateEnv(plain, tmp);
     return await withServices(ctx, { postgres: app.services.postgres }, async (svc) => {
-      const ph = resolvePhase(app.migrate, { handles: handlesFor(svc) }); // owner URL only; migrate never gets the app role's
+      const ph = resolvePhase(app.migrate, { handles: handlesFor(svc) }); // as verify's phaseHandles: migrate is the owner phase (a runtime process never sees owner_url)
       for (const n of [1, 2]) {
         const r = await runCmd(ph.argv, { cwd: wt.dir, env: { ...env, ...ph.env }, timeoutS: 600 });
         if (r.code !== 0 || r.timedOut) {
@@ -104,7 +143,7 @@ export async function c12Attempt(ctx, sha) {
       }
       return res('pass', 'app.migrate ran twice against a scratch database without error');
     });
-  } finally { wt.remove(); }
+  } finally { wt.remove(); fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
 // ---- C14 ----------------------------------------------------------------------------------------------------------------------
@@ -115,11 +154,13 @@ export async function c14Attempt(ctx, sha) {
   try { plan = infraPlan(ctx.config); } catch (e) { return res('fail', `the app plan is unusable: ${one(e.message)}`); }
   if (!Array.isArray(app.processes)) return res('fail', 'app.services needs app.processes (a legacy app.start cannot be given service URLs)');
   const wt = await ctx.worktree(sha);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'factory-c14-'));
   const running = new Map();
   let env;
   try {
-    env = allowEnv(envFile(wt.dir, ctx.config));
-    if (app.setup) { const r = await runCmd(app.setup, { cwd: wt.dir, env, timeoutS: 900 }); if (r.code !== 0 || r.timedOut) return res('fail', cmdFail('app.setup', r)); }
+    const plain = allowEnv(envFile(wt.dir, ctx.config));
+    if (app.setup) { const r = await runCmd(app.setup, { cwd: wt.dir, env: plain, timeoutS: 900 }); if (r.code !== 0 || r.timedOut) return res('fail', cmdFail('app.setup', r)); }
+    env = privateEnv(plain, tmp);
     return await withServices(ctx, app.services, async (svc) => {
       const handles = handlesFor(svc);
       if (plan.migrate) {
@@ -141,12 +182,12 @@ export async function c14Attempt(ctx, sha) {
         for (const name of startOrder(plan.processes)) {
           const p = plan.processes.find((x) => x.name === name);
           const port = ports.processes[name];
-          if (await portInUse(port, '127.0.0.1')) return res('fail', `port ${port} for process "${name}" was already in use`);
+          if (await portInUse(port, '127.0.0.1')) return { ...res('fail', `port ${port} for process "${name}" was already in use`), final: true };
           const h = startApp(resolveProcessStart(p, rt), { cwd: wt.dir, env: { ...env, PORT: String(port), ...resolveProcessEnv(p, rt) } });
           running.set(name, h);
           if (!(await waitReady(resolveProcessReady(p, rt), h))) {
             const tail = one(h.output().split('\n').slice(-3).join(' '), 160);
-            failure = res('fail', `process "${name}" did not become ready within ${p.ready.timeout_s}s with providers stubbed and no credentials${tail ? ` (${tail})` : ''}`);
+            failure = res('fail', `process "${name}" did not become ready within ${p.ready.timeout_s}s with only env_example values and the service URLs${tail ? ` (${tail})` : ''}`);
             break;
           }
         }
@@ -154,11 +195,12 @@ export async function c14Attempt(ctx, sha) {
         for (const h of [...running.values()].reverse()) await stopApp(h, { stopArgv: null, cwd: wt.dir, env }).catch(() => {});
       }
       if (failure) return failure;
-      for (const [n, port] of Object.entries(ports.processes)) if (await portInUse(port, '127.0.0.1')) return res('fail', `process "${n}" still listens on port ${port} after stop`);
-      return res('pass', `all ${plan.processes.length} process${plan.processes.length > 1 ? 'es' : ''} became ready with the services and env_example only`);
+      for (const [n, port] of Object.entries(ports.processes)) if (await portInUse(port, '127.0.0.1')) return { ...res('fail', `process "${n}" still listens on port ${port} after stop`), final: true };
+      return res('pass', `all ${plan.processes.length} process${plan.processes.length > 1 ? 'es' : ''} became ready with only env_example values and the service URLs (outbound network is not tested here)`);
     });
   } finally {
     for (const h of running.values()) await stopApp(h, { stopArgv: null, cwd: wt.dir, env }).catch(() => {});
     wt.remove();
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 }

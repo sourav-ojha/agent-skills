@@ -22,7 +22,7 @@ import { loadScenarios, scenariosHash, isCurrentApproved } from './lib/scenarios
 import { checkDiff, classify, holdReason } from './lib/antigaming.mjs';
 import { gitSafeOpts, verifyGitConfig, checkRepoMetadata, checkNoReplaceRefs, checkNoHooks, GIT_SAFE_FLAGS } from './lib/gitsafe.mjs';
 import { runChecks, makeCtx, computeLevel, fixItem, needsFix, ALL_CHECKS } from './lib/readiness.mjs';
-import { inspect } from './lib/lock.mjs';
+import { inspect, acquire } from './lib/lock.mjs';
 import { runConfigCommand, SUBCOMMANDS } from './lib/configcmd.mjs';
 
 const BOOL = new Set(['merge', 'no-ci', 'merge-t3', 'dry-run', 'yes', 'json', 'write', 'list', 'docs', 'local']);
@@ -275,7 +275,7 @@ C.config = async () => {
   if (errors.length) process.exitCode = 1;
 };
 
-const cliOnlyOf = (cfg) => ({ cliOnly: !!cfg?.app?.cli && !cfg?.app?.start });
+const levelOpts = (cfg) => ({ cliOnly: !!cfg?.app?.cli && !cfg?.app?.start, services: !!cfg?.app?.services, processes: !!cfg?.app?.processes });
 
 // Merging runs in an opted-in project need a fresh readiness result for the config now on origin/<base>.
 // The cheap checks (C1, C2, C4, C5) are re-run and merged over the stored results before the level is recomputed.
@@ -285,6 +285,7 @@ async function readinessGate(config, nameWithOwner, base) {
   const doc = readJson(where);
   const fixList = (r) => (r.length ? `\n${r.map((f) => `  - ${f.id}: ${flat(f.what, 160)} -> ${flat(f.help, 200)}`).join('\n')}` : '');
   if (!doc || !Array.isArray(doc.results) || !Number.isInteger(doc.level)) return { refuse: `readiness is required to merge (readiness.min_level ${min}) but there is no usable result for ${nameWithOwner}: run "deliver readiness" first` };
+  if (config.app.services && doc.helper_version !== HELPER_VERSION) return { refuse: `the readiness result was written by an older helper (${flat(doc.helper_version ?? 'unrecorded', 20)}) that did not check the services (C11 to C14): run "deliver readiness" again` };
   const at = Date.parse(doc.at);
   if (Number.isFinite(at) && at - Date.now() > 86400000) return { refuse: `the readiness result is dated in the future (${flat(doc.at, 40)}): clock skew or an edited file; run "deliver readiness" again` };
   if (!Number.isFinite(at) || Date.now() - at > maxAge * 86400000) return { refuse: `the readiness result is older than ${maxAge} days (or undated): run "deliver readiness" again` };
@@ -294,7 +295,7 @@ async function readinessGate(config, nameWithOwner, base) {
   const fresh = await runChecks(ctx, { only: ['C1', 'C2', 'C4', 'C5'] });
   const freshIds = new Set(fresh.map((r) => r.id));
   const merged = [...doc.results.filter((r) => !freshIds.has(r.id)), ...fresh];
-  const level = Math.min(computeLevel(merged, cliOnlyOf(config)), doc.level); // the re-run can only lower the stored level, never raise it
+  const level = Math.min(computeLevel(merged, levelOpts(config)), doc.level); // the re-run can only lower the stored level, never raise it
   if (level < min) {
     const st = new Map(merged.map((r) => [r.id, r]));
     const fixes = ALL_CHECKS.filter((c) => needsFix(c, st)).map((c) => fixItem(c.id, st.get(c.id)));
@@ -405,7 +406,7 @@ C.init = async () => {
 };
 
 
-const HELPER_VERSION = '0.1.0';
+const HELPER_VERSION = '0.2.0'; // 0.2.0: C11-C14 (app.services); a stored result from before is not accepted for a services config
 C.readiness = async () => {
   const top = git('rev-parse', '--show-toplevel');
   if (top.code !== 0) die('not a git repository');
@@ -446,12 +447,22 @@ C.readiness = async () => {
     accountError = useAccount(runConfig.github.account, runConfig.github.host, { soft: true });
   }
   const ctx = makeCtx({ root, config: runConfig, base, git, gh, repo: repo.nameWithOwner, accountError });
-  let results = await runChecks(ctx);
-  for (let i = 1; i < repeat; i++) {
-    const again = new Map((await runChecks(ctx)).map((r) => [r.id, r]));
-    results = results.map((r) => (again.get(r.id)?.status === r.status ? r : { ...r, status: 'unstable', reason: `status differed between repeated runs (${r.status} then ${again.get(r.id)?.status}): ${r.reason}` }));
+  // With app.services the scratch containers of C12 and C14 carry a run id. A lock of its own (`<repo key>-readiness`, never the
+  // repository's driver lock) records each id BEFORE its containers start (R14), so a factory driver's startup sweep spares them.
+  let rlock = null;
+  if (runConfig.app.services) {
+    try { rlock = acquire(`${repoKey(repo.nameWithOwner)}-readiness`, { home: factoryHome() }); } catch (e) { die(`cannot take the readiness lock (is another "deliver readiness" running for this repository?): ${flat(e.message, 160)}`); }
+    ctx.recordRunId = (id) => rlock.recordRunId(id);
   }
-  const level = computeLevel(results, cliOnlyOf(runConfig));
+  let results;
+  try {
+    results = await runChecks(ctx);
+    for (let i = 1; i < repeat; i++) {
+      const again = new Map((await runChecks(ctx)).map((r) => [r.id, r]));
+      results = results.map((r) => (again.get(r.id)?.status === r.status ? r : { ...r, status: 'unstable', reason: `status differed between repeated runs (${r.status} then ${again.get(r.id)?.status}): ${r.reason}` }));
+    }
+  } finally { rlock?.release(); }
+  const level = computeLevel(results, levelOpts(runConfig));
   const status = new Map(results.map((r) => [r.id, r]));
   const fixes = ALL_CHECKS.filter((c) => needsFix(c, status)).map((c) => fixItem(c.id, status.get(c.id)));
   const doc = { helper_version: HELPER_VERSION, base, base_sha: sha.out, config_hash: configHash, level, results, fixes, at: new Date().toISOString() };
