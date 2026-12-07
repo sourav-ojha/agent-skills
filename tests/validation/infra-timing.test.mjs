@@ -99,3 +99,86 @@ test('a failing phase exits 1 and still removes every container it labeled', asy
   assert.equal(r.code, 1); assert.match(r.err, /migrate failed/);
   assert.equal([...fake.containers.values()].filter((c) => c.labels['factory.run']).length, 0);
 });
+
+const fakeDeps = (fake, over = {}) => ({
+  docker: fake.docker,
+  provision: (specs, o) => SVC.provisionServices(specs, { ...o, sleep: async () => {}, pollMs: 0 }),
+  runCapture: async () => ({ code: 0 }),
+  allocatePort: async () => 40001,
+  startApp: (argv) => ({ name: argv[1] }),
+  waitReady: async () => true,
+  stopApp: async () => {},
+  log: () => {},
+  ...over,
+});
+const left = (fake) => [...fake.containers.values()].filter((c) => c.labels['factory.run']).length;
+
+test('I1: the run id is printed first; SIGINT/SIGTERM/SIGHUP sweep that run id, then exit 128+n; handlers are removed afterwards', async (t) => {
+  for (const [sig, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) {
+    const dir = fixture(t);
+    const fake = createFakeDocker();
+    const { EventEmitter } = await import('node:events');
+    const em = new EventEmitter();
+    const logs = []; const exits = [];
+    let sweeps = 0;
+    const exited = new Promise((res) => { em.once('exited', res); });
+    const deps = fakeDeps(fake, {
+      signals: em, log: (m) => logs.push(m), exit: (c) => { exits.push(c); em.emit('exited'); },
+      // the signal arrives while migrate runs, with both containers up
+      runCapture: async () => { em.emit(sig); await exited; sweeps = left(fake); return { code: 1 }; },
+    });
+    const before = fake.calls.length;
+    const r = await T.main([dir, '--runs', '1'], deps);
+    assert.match(logs[0], /^infra-timing: run id t-[0-9a-f]+ /, 'the run id is printed before provisioning');
+    assert.deepEqual(exits, [128 + n], sig);
+    assert.equal(sweeps, 0, 'the containers were already removed when exit was called');
+    assert.ok(fake.calls.slice(before).some((c) => c.argv[0] === 'rm'), 'a docker rm happened for the sweep');
+    assert.equal(left(fake), 0);
+    assert.equal(r.code, 1);
+    assert.equal(em.listenerCount(sig), 0, 'handlers removed in the finally');
+  }
+});
+
+test('M3/M4/M6: a failed wait still stops the processes and removes the containers; a stop failure is reported with the run failure', async (t) => {
+  const dir = fixture(t);
+  const fake = createFakeDocker();
+  const stopped = [];
+  const r = await T.main([dir, '--runs', '1'], fakeDeps(fake, {
+    waitReady: async () => false,
+    stopApp: async (h) => { stopped.push(h.name); throw new Error('group would not die'); },
+  }));
+  assert.equal(r.code, 1);
+  assert.match(r.err, /process api was not ready/);
+  assert.match(r.err, /cleanup failed: stop process: group would not die/, 'both errors are reported');
+  assert.deepEqual(stopped, ['api.js']);
+  assert.equal(left(fake), 0);
+});
+
+test('M3: a container that cannot be removed is reported together with the run failure', async (t) => {
+  const dir = fixture(t);
+  const fake = createFakeDocker();
+  const r = await T.main([dir, '--runs', '1'], fakeDeps(fake, {
+    runCapture: async () => { for (const c of fake.containers.values()) fake.cfg.rmFails.add(c.id); return { code: 1 }; },
+  }));
+  assert.equal(r.code, 1);
+  assert.match(r.err, /migrate failed/);
+  assert.match(r.err, /cleanup failed: .*remove services/);
+});
+
+test('M5: neither the output nor an error carries an admin or owner password or URL', async (t) => {
+  const dir = fixture(t);
+  for (const args of [['--json'], [], ['--json', '--fail']]) {
+    const fake = createFakeDocker();
+    const secrets = []; let H = null;
+    const failing = args.includes('--fail');
+    const r = await T.main([dir, '--runs', '1', ...args.filter((a) => a !== '--fail')], fakeDeps(fake, {
+      provision: async (specs, o) => { H = await SVC.provisionServices(specs, { ...o, sleep: async () => {}, pollMs: 0 }); return H; },
+      runCapture: async () => ({ code: failing ? 1 : 0 }),
+    }));
+    secrets.push(H.postgres.adminPassword, H.redis.adminPassword, H.postgres.ownerUrl, H.postgres.appUrl, H.postgres.ownerUrl.match(/:\/\/[^:]+:([^@]+)@/)[1]);
+    const text = r.out + r.err;
+    assert.ok(secrets.length >= 4);
+    for (const sct of secrets) assert.ok(!text.includes(sct), 'a secret reached the output');
+    assert.ok(!/postgres:\/\/|redis:\/\//.test(text));
+  }
+});
