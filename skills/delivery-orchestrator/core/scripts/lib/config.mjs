@@ -135,6 +135,7 @@ function parseProcesses(v, services, errs) {
     const o = {};
     if (typeof p.name === 'string' && PROC_NAME.test(p.name)) {
       if (seen.has(p.name)) errs.push(`${at}.name: duplicate process name "${p.name}"`);
+      if (p.name === 'postgres' || p.name === 'redis') errs.push(`${at}.name: "${p.name}" clashes with the ${p.name} service name`);
       seen.add(p.name); o.name = p.name;
     } else errs.push(`${at}.name: lower-case letters, digits, "-" or "_", starting with a letter, up to 32 characters`);
     const scope = { port: true, noOwner: true, processes: names, postgres: !!services?.postgres, redis: !!services?.redis };

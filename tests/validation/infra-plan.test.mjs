@@ -80,24 +80,68 @@ test('startOrder: topological, stable, diamond', () => {
   assert.throws(() => startOrder([mk('a', ['zz'])]), /unknown process "zz"/);
 });
 
-test('connectPortsFor: default is all other processes and no services; explicit service connect; own bind', () => {
+const planOf = (...names) => ({ processes: names.map((name) => ({ name })) });
+
+test('connectPortsFor: default is all other plan processes and no services; explicit service connect; own bind', () => {
   const ports = { processes: { web: 3001, api: 3002, worker: 3003 }, services: { postgres: 5432, redis: 6379 } };
-  assert.deepEqual(connectPortsFor({ name: 'web', connects: null }, { ports }), { bind: [3001], connect: [3002, 3003] });
-  assert.deepEqual(connectPortsFor({ name: 'api', connects: ['postgres', 'redis'] }, { ports }), { bind: [3002], connect: [5432, 6379] });
-  assert.deepEqual(connectPortsFor({ name: 'api', connects: ['worker', 'postgres'] }, { ports }), { bind: [3002], connect: [3003, 5432] });
-  assert.deepEqual(connectPortsFor({ name: 'worker', connects: [] }, { ports }), { bind: [3003], connect: [] });
+  const plan = planOf('web', 'api', 'worker');
+  assert.deepEqual(connectPortsFor({ name: 'web', connects: null }, { ports, plan }), { bind: [3001], connect: [3002, 3003] });
+  assert.deepEqual(connectPortsFor({ name: 'api', connects: ['postgres', 'redis'] }, { ports, plan }), { bind: [3002], connect: [5432, 6379] });
+  assert.deepEqual(connectPortsFor({ name: 'api', connects: ['worker', 'postgres', 'worker'] }, { ports, plan }), { bind: [3002], connect: [3003, 5432] });
+  assert.deepEqual(connectPortsFor({ name: 'worker', connects: [] }, { ports, plan }), { bind: [3003], connect: [] });
 });
 
 test('connectPortsFor: unknown names, unconfigured services and Docker daemon ports are errors', () => {
   const ports = { processes: { a: 3001, b: 3002 }, services: { postgres: 5432 } };
-  assert.throws(() => connectPortsFor({ name: 'a', connects: ['redis'] }, { ports }), /service "redis".*not configured/);
-  assert.throws(() => connectPortsFor({ name: 'a', connects: ['nope'] }, { ports }), /unknown process "nope"/);
-  assert.throws(() => connectPortsFor({ name: 'c', connects: null }, { ports }), /no port allocated/);
+  const plan = planOf('a', 'b');
+  assert.throws(() => connectPortsFor({ name: 'a', connects: ['redis'] }, { ports, plan }), /service "redis".*not configured/);
+  assert.throws(() => connectPortsFor({ name: 'a', connects: ['nope'] }, { ports, plan }), /unknown process "nope"/);
+  assert.throws(() => connectPortsFor({ name: 'c', connects: null }, { ports, plan }), /not an integer/);
   for (const bad of [2375, 2376]) {
-    assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: bad, b: 3002 } } }), /Docker daemon port/);
-    assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: 3001, b: bad } } }), /Docker daemon port/);
-    assert.throws(() => connectPortsFor({ name: 'a', connects: ['postgres'] }, { ports: { processes: { a: 3001 }, services: { postgres: bad } } }), /Docker daemon port/);
+    assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: bad, b: 3002 } }, plan }), /Docker daemon port/);
+    assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: 3001, b: bad } }, plan }), /Docker daemon port/);
+    assert.throws(() => connectPortsFor({ name: 'a', connects: ['postgres'] }, { ports: { processes: { a: 3001 }, services: { postgres: bad } }, plan }), /Docker daemon port/);
   }
+});
+
+test('I2: connectPortsFor fails closed on invalid ports, ignores ports.processes keys outside the plan, never lists the own port', () => {
+  const plan = planOf('a', 'b');
+  for (const bad of [0, 65536, -1, 1.5, '3002', NaN, null, undefined]) {
+    assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: 3001, b: bad } }, plan }), /not an integer 1-65535/, String(bad));
+    assert.throws(() => connectPortsFor({ name: 'a', connects: ['b'] }, { ports: { processes: { a: 3001, b: bad } }, plan }), /not an integer 1-65535/, String(bad));
+    assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: bad, b: 3002 } }, plan }), /not an integer 1-65535/, String(bad));
+    assert.throws(() => connectPortsFor({ name: 'a', connects: ['postgres'] }, { ports: { processes: { a: 3001 }, services: { postgres: bad } }, plan }), /not an integer 1-65535|not configured/, String(bad));
+  }
+  // a stray key in ports.processes is not granted by default
+  assert.deepEqual(connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: 3001, b: 3002, stray: 9999 } }, plan }), { bind: [3001], connect: [3002] });
+  // a peer or service sharing the own port is refused rather than listed
+  assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: 3001, b: 3001 } }, plan }), /shares its own port/);
+  assert.throws(() => connectPortsFor({ name: 'a', connects: ['postgres'] }, { ports: { processes: { a: 3001 }, services: { postgres: 3001 } }, plan }), /shares its own port/);
+  // no plan, no default
+  assert.throws(() => connectPortsFor({ name: 'a', connects: null }, { ports: { processes: { a: 3001 } } }), /needs the plan/);
+});
+
+test('I1: ready.url must carry {port} as the URL port, exactly once; localhost is pinned case-insensitively', () => {
+  const one = (url) => infraPlan({ app: { processes: [{ name: 'a', entry: true, start: ['x'], ready: { url } }] } });
+  for (const bad of ['http://127.0.0.1:5432/h?p={port}', 'http://127.0.0.1:{port}{port}/', 'http://127.0.0.1:{port}{port}', 'http://127.0.0.1:5432/{port}', 'http://127.0.0.1/{port}', 'http://127.0.0.1:{port}x/h', 'http://user@evil.com:{port}/']) {
+    assert.throws(() => one(bad), /ready\.url/, bad);
+  }
+  assert.equal(one('http://LOCALHOST:{port}/h').processes[0].ready.url, 'http://127.0.0.1:{port}/h');
+  assert.equal(one('HTTP://LocalHost:{port}/').processes[0].ready.url, 'http://127.0.0.1:{port}/');
+  assert.equal(one('http://127.0.0.1:{port}/h?x={port}').processes[0].ready.url.startsWith('http://127.0.0.1:{port}/'), true);
+});
+
+test('I3: a process named postgres or redis is refused (plan time and config)', () => {
+  for (const n of ['postgres', 'redis']) {
+    assert.throws(() => infraPlan({ app: { processes: [{ name: n, entry: true, start: ['x'], ready: { log_pattern: 'up' } }] } }), new RegExp(`"${n}" clashes with the ${n} service`));
+    assert.ok(parseConfig({ app: { processes: [proc(n)] } }).errors.some((m) => new RegExp(`"${n}" clashes`).test(m)));
+  }
+});
+
+test('M3: app.services or app.migrate with legacy app.start is refused', () => {
+  const legacy = { start: ['x'], base_url: 'http://127.0.0.1:3000', ready: { log_pattern: 'up' } };
+  assert.throws(() => infraPlan({ app: { ...legacy, services: SVC } }), /need app\.processes/);
+  assert.throws(() => infraPlan({ app: { ...legacy, migrate: { argv: ['m'] } } }), /need app\.processes/);
 });
 
 test('per-process env resolves with that process context only; the owner URL never reaches a runtime process', () => {
