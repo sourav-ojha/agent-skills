@@ -114,30 +114,50 @@ test('identifier validation rejects hostile names in every builder; password lit
   assert.throws(() => S.sqlLiteral('a\u0000b'));
 });
 
-test('snapshotTemplateSql: terminate, snapshot, datallowconn = false (ALLOW_CONNECTIONS false), REVOKE CONNECT FROM PUBLIC; all from postgres', () => {
+const LOCK_APP = `DO $lock$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = 'app') THEN ALTER DATABASE "app" WITH IS_TEMPLATE false; ALTER DATABASE "app" WITH ALLOW_CONNECTIONS false; END IF; END $lock$;`;
+const ATTRS = "LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS CONNECTION LIMIT -1 VALID UNTIL 'infinity'";
+
+test('snapshotTemplateSql: lock the source, terminate, snapshot, datallowconn = false (ALLOW_CONNECTIONS false), REVOKE CONNECT FROM PUBLIC, reopen the source', () => {
   const sql = S.snapshotTemplateSql('app', 'app_template').map(norm);
   assert.ok(!sql.some((s) => s.startsWith('\\')), 'no \\connect: the driver stays in the postgres database');
-  const i = (re) => sql.findIndex((s) => re.test(s));
-  const term = i(/^SELECT pg_terminate_backend\(pid\) FROM pg_stat_activity WHERE datname = 'app' AND pid <> pg_backend_pid\(\);$/);
-  const drop = i(/^DROP DATABASE IF EXISTS "app_template" WITH \(FORCE\);$/);
-  const create = i(/^CREATE DATABASE "app_template" TEMPLATE "app";$/);
-  const noconn = i(/^ALTER DATABASE "app_template" WITH ALLOW_CONNECTIONS false;$/);
-  const revoke = i(/^REVOKE CONNECT, TEMPORARY ON DATABASE "app_template" FROM PUBLIC;$/);
-  for (const [n, x] of Object.entries({ term, drop, create, noconn, revoke })) assert.ok(x >= 0, `${n} missing in ${JSON.stringify(sql)}`);
-  assert.ok(term < create && drop < create && create < noconn && create < revoke);
+  assert.deepEqual(sql, [
+    LOCK_APP,
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'app' AND pid <> pg_backend_pid();",
+    'DROP DATABASE IF EXISTS "app_template" WITH (FORCE);',
+    'CREATE DATABASE "app_template" TEMPLATE "app";',
+    'ALTER DATABASE "app_template" WITH ALLOW_CONNECTIONS false;',
+    'REVOKE CONNECT, TEMPORARY ON DATABASE "app_template" FROM PUBLIC;',
+    'ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;',
+  ]);
   assert.ok(!sql.some((s) => /OWNER/.test(s)), 'the template stays owned by the driver superuser: builder roles cannot alter it');
 });
 
-test('cloneFromTemplateSql: terminate, DROP ... WITH (FORCE), CREATE ... TEMPLATE tpl OWNER owner, re-apply connect rights', () => {
+test('cloneFromTemplateSql: IS_TEMPLATE false and no new connections, terminate, DROP WITH (FORCE), CREATE TEMPLATE tpl OWNER owner, reopen, connect rights, role reset', () => {
   assert.throws(() => S.cloneFromTemplateSql('app', 'app_template'), Error, 'owner and app are required');
-  const sql = S.cloneFromTemplateSql('app', 'app_template', NAMES).map(norm);
+  const sql = S.cloneFromTemplateSql('app', 'app_template', { ...NAMES, ownerPassword: OWNER_PW, appPassword: APP_PW }).map(norm);
   assert.deepEqual(sql, [
+    LOCK_APP,
     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'app' AND pid <> pg_backend_pid();",
     'DROP DATABASE IF EXISTS "app" WITH (FORCE);',
     'CREATE DATABASE "app" TEMPLATE "app_template" OWNER "app_owner";',
+    'ALTER DATABASE "app" WITH ALLOW_CONNECTIONS true;',
     'REVOKE ALL ON DATABASE "app" FROM PUBLIC;',
     'GRANT CONNECT, TEMPORARY ON DATABASE "app" TO "app_user";',
+    `ALTER ROLE "app_owner" WITH ${ATTRS} PASSWORD '${OWNER_PW}';`,
+    `ALTER ROLE "app_user" WITH ${ATTRS} PASSWORD '${APP_PW}';`,
   ]);
+  assert.throws(() => S.cloneFromTemplateSql('app', 'app_template', { ...NAMES, appPassword: "x'; DROP" }), Error);
+});
+
+test('resetRolesSql: the bootstrap attribute set and passwords; bootstrap creates the roles with the same attributes', () => {
+  assert.deepEqual(S.resetRolesSql({ owner: 'app_owner', app: 'app_user', ownerPassword: OWNER_PW, appPassword: APP_PW }), [
+    `ALTER ROLE "app_owner" WITH ${ATTRS} PASSWORD '${OWNER_PW}';`,
+    `ALTER ROLE "app_user" WITH ${ATTRS} PASSWORD '${APP_PW}';`,
+  ]);
+  const boot = S.postgresBootstrapSql({ ...NAMES, extensions: [], ownerPassword: OWNER_PW, appPassword: APP_PW });
+  assert.ok(boot.includes(`CREATE ROLE "app_owner" WITH ${ATTRS} PASSWORD '${OWNER_PW}';`));
+  for (const bad of HOSTILE) assert.throws(() => S.resetRolesSql({ owner: bad, app: 'app_user' }), Error);
+  assert.throws(() => S.resetRolesSql({ owner: 'app_user', app: 'app_user' }), Error);
 });
 
 test('resetClusterStateSql: empties pg_db_role_setting with ALTER ROLE / ALTER DATABASE ... RESET ALL, from postgres', () => {
@@ -206,7 +226,7 @@ test('postgres.bootstrap: roles, database, extensions; ownerUrl and appUrl are 1
   const json = JSON.stringify(h);
   assert.ok(!json.includes(pg.adminPassword) && !json.includes(h.redis.adminPassword));
   assert.ok(!Object.keys(pg).includes('bootstrap'));
-  await assert.rejects(pg.bootstrap(), (e) => !(e instanceof S.InfraFault), 'bootstrap twice is a programmer error');
+  await assert.rejects(pg.bootstrap(), (e) => !(e instanceof S.InfraFault) && /bootstrap already running or done/.test(e.message), 'bootstrap twice is a programmer error');
   await h.stop();
 });
 
@@ -288,6 +308,57 @@ test('a failing psql step is a redacted InfraFault (admin and role passwords nev
   assert.match(err.message, /\[redacted\]/, 'the fake echoes the failing statement, as psql does');
   assert.equal(h.postgres.ownerUrl, null, 'urls stay unset when bootstrap fails');
   fake.cfg.pgFail = null;
+  await h.stop();
+});
+
+test('regression: the owner marked the working database IS_TEMPLATE; cloneFromTemplate still drops and re-clones it', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const pg = h.postgres;
+  await pg.bootstrap(); await pg.snapshotTemplate();
+  const c = fake.containers.get(pg.containerId);
+  // the fake really refuses the drop without the undo: the statements of the first version of the clone fail
+  c.pgIsTemplate = true;
+  const old = S.cloneFromTemplateSql('app', 'app_template', NAMES).filter((x) => !x.startsWith('DO $lock$'));
+  const r = await fake.docker(['exec', '-i', '-e', 'PGPASSWORD', pg.containerId, 'psql', '-d', 'postgres'], { env: { PGPASSWORD: pg.adminPassword }, input: old.join('\n') });
+  assert.match(r.stderr, /cannot drop a template database/);
+  await pg.cloneFromTemplate();
+  assert.equal(c.pgIsTemplate, false);
+  await pg.assertClean();
+  // the same in the snapshot: IS_TEMPLATE on the source is undone first
+  assert.match(psqlCalls(fake).find((x) => x.opts.input.includes('CREATE DATABASE "app_template"')).opts.input, /^DO \$lock\$[\s\S]*IS_TEMPLATE false[\s\S]*pg_terminate_backend/);
+  await h.stop();
+});
+
+test('cloneFromTemplate puts role passwords back: a password changed by the role itself does not survive', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const pg = h.postgres;
+  await pg.bootstrap(); await pg.snapshotTemplate();
+  const c = fake.containers.get(pg.containerId);
+  const pwOf = (u) => new URL(u).password;
+  assert.deepEqual(c.pgRolePasswords, { app_owner: pwOf(pg.ownerUrl), app_user: pwOf(pg.appUrl) });
+  c.pgRolePasswords.app_user = 'changed'; c.pgRolePasswords.app_owner = 'changed';
+  await pg.cloneFromTemplate();
+  assert.deepEqual(c.pgRolePasswords, { app_owner: pwOf(pg.ownerUrl), app_user: pwOf(pg.appUrl) });
+  const input = psqlCalls(fake).at(-1).opts.input;
+  assert.ok(input.indexOf('CREATE DATABASE "app" TEMPLATE') < input.indexOf('ALTER ROLE "app_owner" WITH'));
+  for (const x of fake.calls) for (const s of [pwOf(pg.ownerUrl), pwOf(pg.appUrl)]) assert.ok(!x.argv.some((a) => a.includes(s)), 'role password in argv');
+  await h.stop();
+});
+
+test('redis.restart: a failed ACL re-apply leaves port and url as they were', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const rd = h.redis;
+  await rd.bootstrap();
+  const [port, url] = [rd.port, rd.url];
+  fake.cfg.redisReply = 'ERR simulated';
+  await rejectsInfra(rd.restart(), /ACL/);
+  assert.deepEqual([rd.port, rd.url], [port, url]);
+  fake.cfg.redisReply = null;
+  await rd.restart();
+  assert.notEqual(rd.port, port);
   await h.stop();
 });
 

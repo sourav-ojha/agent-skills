@@ -298,8 +298,9 @@ export function dockerCli(argv, { env = {}, input, timeoutMs = 120_000, bin = 'd
 //     default privileges (all per-database). After migrate it never connects to a database builder code has touched.
 //   - template: after migrate, `CREATE DATABASE tpl TEMPLATE db`, then ALLOW_CONNECTIONS false (datallowconn = false) and
 //     REVOKE CONNECT FROM PUBLIC; tpl stays owned by the superuser, so builder roles can neither connect to nor alter it.
-//   - per scenario run: terminate connections, DROP DATABASE db WITH (FORCE), CREATE DATABASE db TEMPLATE tpl OWNER owner,
-//     re-apply the database ACL (CREATE DATABASE does not copy it), empty pg_db_role_setting; assertClean() checks it is empty.
+//   - per scenario run: IS_TEMPLATE false and ALLOW_CONNECTIONS false on db, terminate connections, DROP DATABASE db WITH (FORCE),
+//     CREATE DATABASE db TEMPLATE tpl OWNER owner, allow connections, re-apply the database ACL (CREATE DATABASE does not copy
+//     it), put owner and app back to their bootstrap attributes and passwords, empty pg_db_role_setting; assertClean() checks it.
 //   - identifiers match IDENT and are always double-quoted; the only literals are validated names and generated hex passwords,
 //     quoted by sqlLiteral. No builder-controlled string ever enters driver SQL. SQL travels to psql on stdin, never argv.
 // Redis (spec T2, ruling I4): the builder user gets an explicit command allowlist (REDIS_BUILDER_COMMANDS), all keys and
@@ -338,7 +339,17 @@ function checkExtensions(extensions) {
   }
   return extensions;
 }
-const roleSql = (name, pw) => `CREATE ROLE ${sqlIdent(name)} WITH LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS PASSWORD ${pw === undefined ? 'NULL' : secretLiteral(pw)};`;
+// The full attribute set of a builder role. Bootstrap creates the roles with it and every clone re-applies it: a role may change
+// its own password (ALTER ROLE self PASSWORD), which would otherwise carry over to the next scenario run.
+const roleAttrs = (pw) => `LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS CONNECTION LIMIT -1 VALID UNTIL 'infinity' PASSWORD ${pw === undefined ? 'NULL' : secretLiteral(pw)}`;
+const roleSql = (name, pw) => `CREATE ROLE ${sqlIdent(name)} WITH ${roleAttrs(pw)};`;
+
+// Pure: put owner and app back to their bootstrap attributes and passwords (omitted password: PASSWORD NULL).
+export function resetRolesSql({ owner, app, ownerPassword, appPassword } = {}) {
+  const [O, A] = [sqlIdent(owner), sqlIdent(app)];
+  if (owner === app) throw new Error('owner and app must be different roles');
+  return [`ALTER ROLE ${O} WITH ${roleAttrs(ownerPassword)};`, `ALTER ROLE ${A} WITH ${roleAttrs(appPassword)};`];
+}
 
 const GUARD_FN = `CREATE FUNCTION factory_guard.deny_extension() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$
 BEGIN
@@ -378,31 +389,48 @@ export function postgresBootstrapSql({ db, owner, app, extensions, ownerPassword
 }
 
 const terminateSql = (db) => `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${sqlLiteral(ident(db))} AND pid <> pg_backend_pid();`;
+// Before the working database is terminated and copied or dropped: undo IS_TEMPLATE (its owner can set it, and a template
+// database cannot be dropped) and refuse new connections, so a reconnecting builder process cannot race the terminate.
+// Guarded: the database may be missing (a scenario run dropped it; the owner may).
+const lockDbSql = (db) => `DO $lock$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = ${sqlLiteral(ident(db))}) THEN
+    ALTER DATABASE ${sqlIdent(db)} WITH IS_TEMPLATE false;
+    ALTER DATABASE ${sqlIdent(db)} WITH ALLOW_CONNECTIONS false;
+  END IF;
+END
+$lock$;`;
 
 // Pure: snapshot the migrated working database into the protected template (from the postgres database).
 export function snapshotTemplateSql(db, tpl) {
   const [D, T] = [sqlIdent(db), sqlIdent(tpl)];
   if (db === tpl) throw new Error('template and working database must differ');
   return [
+    lockDbSql(db),
     terminateSql(db),
     `DROP DATABASE IF EXISTS ${T} WITH (FORCE);`,
     `CREATE DATABASE ${T} TEMPLATE ${D};`,
     `ALTER DATABASE ${T} WITH ALLOW_CONNECTIONS false;`,
     `REVOKE CONNECT, TEMPORARY ON DATABASE ${T} FROM PUBLIC;`,
+    `ALTER DATABASE ${D} WITH ALLOW_CONNECTIONS true;`,
   ];
 }
 
 // Pure: re-clone the working database from the template (from the postgres database). owner and app are required: the clone is
-// owned by owner and CREATE DATABASE does not copy the database ACL, so app's CONNECT is granted again.
-export function cloneFromTemplateSql(db, tpl, { owner, app } = {}) {
+// owned by owner and CREATE DATABASE does not copy the database ACL, so app's CONNECT is granted again. Both roles are put back
+// to their bootstrap attributes and passwords (resetRolesSql).
+export function cloneFromTemplateSql(db, tpl, { owner, app, ownerPassword, appPassword } = {}) {
   const [D, T, O, A] = [sqlIdent(db), sqlIdent(tpl), sqlIdent(owner), sqlIdent(app)];
   if (db === tpl) throw new Error('template and working database must differ');
   return [
+    lockDbSql(db),
     terminateSql(db),
     `DROP DATABASE IF EXISTS ${D} WITH (FORCE);`,
     `CREATE DATABASE ${D} TEMPLATE ${T} OWNER ${O};`,
+    `ALTER DATABASE ${D} WITH ALLOW_CONNECTIONS true;`,
     `REVOKE ALL ON DATABASE ${D} FROM PUBLIC;`,
     `GRANT CONNECT, TEMPORARY ON DATABASE ${D} TO ${A};`,
+    ...resetRolesSql({ owner, app, ownerPassword, appPassword }),
   ];
 }
 
@@ -472,15 +500,16 @@ async function psql(h, ctx, statements, what) {
 }
 
 function attachPostgres(h, ctx, extensions) {
-  const st = { bootstrapped: false, busy: false, snapshotted: false };
+  const st = { bootstrapped: false, busy: false, snapshotted: false, ownerPassword: null, appPassword: null };
   const N = PG_NAMES;
   define(h, 'bootstrap', async () => {
-    if (st.bootstrapped || st.busy) throw new Error('postgres.bootstrap: already bootstrapped');
+    if (st.bootstrapped || st.busy) throw new Error('postgres.bootstrap: bootstrap already running or done');
     st.busy = true;
     try {
       const ownerPassword = newSecret(); const appPassword = newSecret();
       ctx.known.push(ownerPassword, appPassword);
       await psql(h, ctx, postgresBootstrapSql({ db: N.db, owner: N.owner, app: N.app, extensions, ownerPassword, appPassword }), 'bootstrap');
+      Object.assign(st, { ownerPassword, appPassword });
       h.ownerUrl = `postgres://${N.owner}:${ownerPassword}@127.0.0.1:${h.port}/${N.db}`;
       h.appUrl = `postgres://${N.app}:${appPassword}@127.0.0.1:${h.port}/${N.db}`;
       st.bootstrapped = true;
@@ -493,7 +522,7 @@ function attachPostgres(h, ctx, extensions) {
   });
   define(h, 'cloneFromTemplate', async () => {
     if (!st.snapshotted) throw new Error('postgres.cloneFromTemplate: snapshotTemplate first');
-    await psql(h, ctx, [...cloneFromTemplateSql(N.db, N.tpl, { owner: N.owner, app: N.app }), ...resetClusterStateSql()], 'cloneFromTemplate');
+    await psql(h, ctx, [...cloneFromTemplateSql(N.db, N.tpl, { owner: N.owner, app: N.app, ownerPassword: st.ownerPassword, appPassword: st.appPassword }), ...resetClusterStateSql()], 'cloneFromTemplate');
   });
   // Fails closed: a failed query, or output that is not exactly one count, is a fault, never "clean".
   define(h, 'assertClean', async () => {
@@ -515,7 +544,7 @@ function attachRedis(h, ctx) {
     }
   };
   define(h, 'bootstrap', async () => {
-    if (st.builderPassword) throw new Error('redis.bootstrap: already bootstrapped');
+    if (st.builderPassword) throw new Error('redis.bootstrap: bootstrap already running or done');
     const pw = newSecret();
     ctx.known.push(pw);
     st.builderPassword = pw;
@@ -537,8 +566,9 @@ function attachRedis(h, ctx) {
     const pr = await call(ctx.docker, ['port', h.containerId, `${SERVICES.redis.port}/tcp`], {}, { redact: ctx.redact, service: 'redis', what: 'port' });
     const port = pr.code === 0 ? parsePublishedPort(pr.stdout) : null;
     if (port === null) throw fail('published port is not a single 127.0.0.1 binding after restart');
-    h.port = port;
     await applyAcl('restart');
+    // only now, so a failed restart never leaves a handle that points at a port without the builder user
+    h.port = port;
     h.url = `redis://${REDIS_BUILDER_USER}:${st.builderPassword}@127.0.0.1:${h.port}`;
   });
 }
