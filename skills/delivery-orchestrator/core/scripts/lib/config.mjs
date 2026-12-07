@@ -56,7 +56,7 @@ export function defaults() {
 
 
 // ---- Phase 1c: services, migrate/seed phases and processes ----
-const DIGEST_IMAGE = /^[a-z0-9][a-z0-9._/-]{0,199}@sha256:[0-9a-f]{64}$/;
+export const DIGEST_IMAGE = /^[a-z0-9][a-z0-9._/-]{0,199}@sha256:[0-9a-f]{64}$/;
 const SERVICE_KEYS = { postgres: ['image', 'version', 'extensions'], redis: ['image', 'version'] };
 const PROC_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;

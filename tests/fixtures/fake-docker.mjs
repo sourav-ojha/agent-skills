@@ -10,15 +10,21 @@
 //   portHost:     host address that `docker port` reports (default 127.0.0.1); '0.0.0.0' simulates a non-loopback publish.
 //   readyAfter:   number of failing readiness checks before success (default 1).
 //   rmFails:      Set of container ids whose `rm` fails with a daemon error.
+//   missing:      Set of services whose image is not present locally: with `--pull never`, run fails with "No such image".
+//   failStart:    Set of services whose container is created (labeled, status `created`) but fails to start: code 125, no id.
+//   runThrows:    Set of services whose container is created, then the seam throws (a client timeout).
+//   runGarbage:   Set of services whose container is created, but run exits 0 with stdout that is not a container id.
 const SERVICE_OF = (image) => (/^postgres[@:]/.test(image) ? 'postgres' : /^redis[@:]/.test(image) ? 'redis' : 'other');
 
 // Flags of `docker run` that take a value (so the image is the first argument after them that is not a flag).
-const RUN_VALUE_FLAGS = new Set(['--cap-drop', '--security-opt', '--pids-limit', '--memory', '--cpus', '--tmpfs', '--label', '-p', '-e', '--user', '--name', '--network', '-v', '--volume', '--mount']);
+const RUN_VALUE_FLAGS = new Set(['--pull', '--cap-drop', '--security-opt', '--pids-limit', '--memory', '--cpus', '--tmpfs', '--label', '-p', '-e', '--user', '--name', '--network', '-v', '--volume', '--mount']);
 
 export function createFakeDocker(inject = {}) {
   const cfg = {
     failRun: new Set(inject.failRun || []), exitEarly: new Set(inject.exitEarly || []), neverReady: new Set(inject.neverReady || []),
     portHost: inject.portHost || '127.0.0.1', readyAfter: inject.readyAfter ?? 1, rmFails: new Set(inject.rmFails || []),
+    missing: new Set(inject.missing || []), failStart: new Set(inject.failStart || []), runThrows: new Set(inject.runThrows || []),
+    runGarbage: new Set(inject.runGarbage || []),
   };
   const containers = new Map();
   const calls = [];
@@ -35,7 +41,7 @@ export function createFakeDocker(inject = {}) {
     return id;
   }
 
-  function run(args) {
+  function run(args, opts) {
     const labels = {}; const env = {}; const ports = {};
     let i = 0;
     for (; i < args.length; i++) {
@@ -45,15 +51,20 @@ export function createFakeDocker(inject = {}) {
       if (!RUN_VALUE_FLAGS.has(a)) return fail(`unknown flag: ${a}`, 125);
       const v = args[++i];
       if (a === '--label') { const k = v.indexOf('='); labels[v.slice(0, k)] = v.slice(k + 1); }
-      if (a === '-e') { const k = v.indexOf('='); env[v.slice(0, k)] = v.slice(k + 1); }
+      if (a === '-e') { const k = v.indexOf('='); if (k < 0) env[v] = opts?.env?.[v]; else env[v.slice(0, k)] = v.slice(k + 1); }
       if (a === '-p') { const m = /^127\.0\.0\.1::(\d+)$/.exec(v); if (!m) return fail(`bad publish ${v}`, 125); ports[m[1]] = nextPort++; }
     }
     const image = args[i];
     if (!image) return fail('"docker run" requires at least 1 argument.', 125);
     const service = SERVICE_OF(image);
+    if (cfg.missing.has(service)) return fail(`docker: Error response from daemon: No such image: ${image}`, 125);
     if (cfg.failRun.has(service)) return fail(`docker: Error response from daemon: failed to start: ${args.join(' ')}`, 125);
     const id = newId();
-    containers.set(id, { id, labels, image, service, env, cmd: args.slice(i + 1), ports, status: cfg.exitEarly.has(service) ? 'exited' : 'running', checks: 0, argv: args });
+    const created = cfg.failStart.has(service);
+    containers.set(id, { id, labels, image, service, env, cmd: args.slice(i + 1), ports, status: created ? 'created' : cfg.exitEarly.has(service) ? 'exited' : 'running', checks: 0, argv: args });
+    if (created) return fail('docker: Error response from daemon: failed to create task for container: OCI runtime create failed', 125);
+    if (cfg.runThrows.has(service)) throw new Error('docker client timed out');
+    if (cfg.runGarbage.has(service)) return ok('WARNING: something odd happened\n');
     return ok(id + '\n');
   }
 
@@ -79,7 +90,7 @@ export function createFakeDocker(inject = {}) {
     calls.push({ argv: [...argv], opts });
     const [cmd, ...args] = argv;
     switch (cmd) {
-      case 'run': return run(args);
+      case 'run': return run(args, opts);
       case 'port': {
         const c = find(args[0]);
         if (!c) return fail(`Error response from daemon: No such container: ${args[0]}`);
