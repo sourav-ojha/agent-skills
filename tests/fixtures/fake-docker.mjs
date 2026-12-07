@@ -1,0 +1,129 @@
+// In-memory simulator of the docker CLI for services.mjs tests (phase 1c). It speaks the seam
+// `async (argv, opts) => { code, stdout, stderr }` and supports run, port, exec, inspect, logs, rm and ps. Every call is
+// recorded in `calls` as { argv, opts } so tests can check what the driver sent.
+//
+// Failure injection (each keyed by service name, 'postgres' or 'redis', taken from the image name):
+//   failRun:      Set of services whose `docker run` fails (code 125); stderr echoes the whole argv, as a daemon error
+//                 might, so tests can check that secrets in it are redacted.
+//   exitEarly:    Set of services whose container exits right after start; readiness checks fail, inspect says exited.
+//   neverReady:   Set of services whose readiness check never succeeds while the container keeps running.
+//   portHost:     host address that `docker port` reports (default 127.0.0.1); '0.0.0.0' simulates a non-loopback publish.
+//   readyAfter:   number of failing readiness checks before success (default 1).
+//   rmFails:      Set of container ids whose `rm` fails with a daemon error.
+const SERVICE_OF = (image) => (/^postgres[@:]/.test(image) ? 'postgres' : /^redis[@:]/.test(image) ? 'redis' : 'other');
+
+// Flags of `docker run` that take a value (so the image is the first argument after them that is not a flag).
+const RUN_VALUE_FLAGS = new Set(['--cap-drop', '--security-opt', '--pids-limit', '--memory', '--cpus', '--tmpfs', '--label', '-p', '-e', '--user', '--name', '--network', '-v', '--volume', '--mount']);
+
+export function createFakeDocker(inject = {}) {
+  const cfg = {
+    failRun: new Set(inject.failRun || []), exitEarly: new Set(inject.exitEarly || []), neverReady: new Set(inject.neverReady || []),
+    portHost: inject.portHost || '127.0.0.1', readyAfter: inject.readyAfter ?? 1, rmFails: new Set(inject.rmFails || []),
+  };
+  const containers = new Map();
+  const calls = [];
+  let seq = 0;
+  let nextPort = 49153;
+  const newId = () => (++seq).toString(16).padStart(12, '0') +'f'.repeat(52);
+  const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+  const fail = (stderr, code = 1) => ({ code, stdout: '', stderr });
+  const find = (ref) => containers.get(ref) || [...containers.values()].find((c) => c.id.startsWith(ref));
+
+  function add({ labels = {}, image = 'busybox@sha256:' + '0'.repeat(64), status = 'running' } = {}) {
+    const id = newId();
+    containers.set(id, { id, labels, image, service: SERVICE_OF(image), env: {}, cmd: [], ports: {}, status, checks: 0, argv: [] });
+    return id;
+  }
+
+  function run(args) {
+    const labels = {}; const env = {}; const ports = {};
+    let i = 0;
+    for (; i < args.length; i++) {
+      const a = args[i];
+      if (a === '-d' || a === '--read-only') continue;
+      if (!a.startsWith('-')) break;
+      if (!RUN_VALUE_FLAGS.has(a)) return fail(`unknown flag: ${a}`, 125);
+      const v = args[++i];
+      if (a === '--label') { const k = v.indexOf('='); labels[v.slice(0, k)] = v.slice(k + 1); }
+      if (a === '-e') { const k = v.indexOf('='); env[v.slice(0, k)] = v.slice(k + 1); }
+      if (a === '-p') { const m = /^127\.0\.0\.1::(\d+)$/.exec(v); if (!m) return fail(`bad publish ${v}`, 125); ports[m[1]] = nextPort++; }
+    }
+    const image = args[i];
+    if (!image) return fail('"docker run" requires at least 1 argument.', 125);
+    const service = SERVICE_OF(image);
+    if (cfg.failRun.has(service)) return fail(`docker: Error response from daemon: failed to start: ${args.join(' ')}`, 125);
+    const id = newId();
+    containers.set(id, { id, labels, image, service, env, cmd: args.slice(i + 1), ports, status: cfg.exitEarly.has(service) ? 'exited' : 'running', checks: 0, argv: args });
+    return ok(id + '\n');
+  }
+
+  function exec(args, opts) {
+    let i = 0; const env = {};
+    for (; i < args.length && args[i].startsWith('-'); i++) {
+      if (args[i] === '-e') { const v = args[++i]; const k = v.indexOf('='); if (k < 0) env[v] = opts?.env?.[v]; else env[v.slice(0, k)] = v.slice(k + 1); }
+    }
+    const c = find(args[i]);
+    if (!c) return fail(`Error response from daemon: No such container: ${args[i]}`);
+    if (c.status !== 'running') return fail(`Error response from daemon: container ${c.id} is not running`);
+    const cmd = args.slice(i + 1);
+    const ready = !cfg.neverReady.has(c.service) && ++c.checks > cfg.readyAfter;
+    if (cmd[0] === 'pg_isready') return ready ? ok('127.0.0.1:5432 - accepting connections\n') : fail('127.0.0.1:5432 - no response\n', 2);
+    if (cmd[0] === 'redis-cli') {
+      if (env.REDISCLI_AUTH !== c.cmd[c.cmd.indexOf('--requirepass') + 1]) return ok('NOAUTH Authentication required.\n');
+      return ready ? ok('PONG\n') : fail('Could not connect to Redis at 127.0.0.1:6379: Connection refused\n');
+    }
+    return fail(`exec: unknown command ${cmd[0]}`, 127);
+  }
+
+  async function docker(argv, opts = {}) {
+    calls.push({ argv: [...argv], opts });
+    const [cmd, ...args] = argv;
+    switch (cmd) {
+      case 'run': return run(args);
+      case 'port': {
+        const c = find(args[0]);
+        if (!c) return fail(`Error response from daemon: No such container: ${args[0]}`);
+        const cp = String(args[1] || '').replace(/\/tcp$/, '');
+        if (!(cp in c.ports)) return fail(`Error: No public port '${args[1]}' published for ${c.id}`);
+        return ok(`${cfg.portHost}:${c.ports[cp]}\n`);
+      }
+      case 'exec': return exec(args, opts);
+      case 'inspect': {
+        const c = find(args[args.length - 1]);
+        return c ? ok(c.status + '\n') : fail(`Error: No such object: ${args[args.length - 1]}`);
+      }
+      case 'logs': {
+        const c = find(args[args.length - 1]);
+        if (!c) return fail(`Error response from daemon: No such container: ${args[args.length - 1]}`);
+        const pw = c.env.POSTGRES_PASSWORD || c.cmd[c.cmd.indexOf('--requirepass') + 1] || '';
+        return { code: 0, stdout: `starting ${c.service}\nconfig: password=${pw}\n`, stderr: `FATAL: ${c.service} gave up (secret ${pw})\n` };
+      }
+      case 'rm': {
+        const ids = args.filter((a) => !a.startsWith('-'));
+        const errs = []; const out = [];
+        for (const ref of ids) {
+          const c = find(ref);
+          if (cfg.rmFails.has(c?.id)) { errs.push(`Error response from daemon: could not kill ${ref}`); continue; }
+          if (!c) { errs.push(`Error response from daemon: No such container: ${ref}`); continue; }
+          containers.delete(c.id); out.push(ref);
+        }
+        return { code: errs.length ? 1 : 0, stdout: out.join('\n') + (out.length ? '\n' : ''), stderr: errs.join('\n') };
+      }
+      case 'ps': {
+        const all = args.includes('-a') || args.includes('-aq');
+        const filters = [];
+        for (let i = 0; i < args.length; i++) if (args[i] === '--filter') filters.push(args[++i]);
+        const match = (c) => filters.every((f) => {
+          const m = /^label=([^=]+)(?:=(.*))?$/.exec(f);
+          if (!m) return false;
+          return m[1] in c.labels && (m[2] === undefined || c.labels[m[1]] === m[2]);
+        });
+        const ids = [...containers.values()].filter((c) => (all || c.status === 'running') && match(c)).map((c) => c.id.slice(0, 12));
+        return ok(ids.map((x) => x + '\n').join(''));
+      }
+      default: return fail(`unknown command: ${cmd}`, 125);
+    }
+  }
+
+  return { docker, calls, containers, add, cfg };
+}

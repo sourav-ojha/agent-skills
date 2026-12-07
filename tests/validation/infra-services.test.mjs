@@ -1,0 +1,241 @@
+// Phase 1c Task 3: the Docker service provider (services.mjs) against an in-memory docker CLI. No Docker needed.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { REPO } from './helpers.mjs';
+
+const LIB = path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib');
+const S = await import(path.join(LIB, 'services.mjs'));
+const { createFakeDocker } = await import(path.join(REPO, 'tests', 'fixtures', 'fake-docker.mjs'));
+
+const PG = `postgres@sha256:${'a'.repeat(64)}`;
+const RD = `redis@sha256:${'b'.repeat(64)}`;
+const SPECS = { postgres: { image: PG, version: '17', extensions: ['pgcrypto'] }, redis: { image: RD, version: '7' } };
+const RUN = 'run-20261208-abc';
+const SECRET = 'c'.repeat(48);
+
+// A clock that advances only when the provider sleeps, so polling tests are instant and deterministic.
+const clock = () => { let t = 0; return { now: () => t, sleep: async (ms) => { t += ms; } }; };
+const provision = (fake, specs = SPECS, extra = {}) => S.provisionServices(specs, { runId: RUN, docker: fake.docker, ...clock(), ...extra });
+const flagValues = (argv, flag) => argv.flatMap((a, i) => (a === flag ? [argv[i + 1]] : []));
+const secretsOf = (h) => [h.postgres?.adminPassword, h.redis?.adminPassword].filter(Boolean);
+const rejectsInfra = async (p, re) => {
+  let err;
+  try { await p; } catch (e) { err = e; }
+  assert.ok(err, 'expected a rejection');
+  assert.ok(err instanceof S.InfraFault, `expected InfraFault, got ${err?.name}: ${err?.message}`);
+  assert.equal(err.name, 'InfraFault');
+  if (re) assert.match(err.message, re);
+  return err;
+};
+
+test('dockerRunArgv (postgres): every fixed flag, digest image, loopback publish, tmpfs data, /tmp and socket dir', () => {
+  const a = S.dockerRunArgv(SPECS.postgres, { runId: RUN, name: 'postgres', secret: SECRET });
+  assert.equal(a[0], 'run');
+  assert.ok(a.includes('-d'));
+  assert.deepEqual(flagValues(a, '--user'), ['postgres'], 'runs as the image user (cap-drop ALL leaves no setuid)');
+  assert.deepEqual(flagValues(a, '--cap-drop'), ['ALL']);
+  assert.deepEqual(flagValues(a, '--security-opt'), ['no-new-privileges']);
+  assert.deepEqual(flagValues(a, '--pids-limit'), ['512']);
+  assert.ok(a.includes('--read-only'));
+  assert.deepEqual(flagValues(a, '--memory'), [S.LIMITS.postgres.memory]);
+  assert.deepEqual(flagValues(a, '--cpus'), [S.LIMITS.postgres.cpus]);
+  assert.deepEqual(flagValues(a, '--label'), [`factory.run=${RUN}`]);
+  assert.deepEqual(flagValues(a, '-p'), ['127.0.0.1::5432']);
+  const tmpfs = flagValues(a, '--tmpfs').map((t) => t.split(':')[0]);
+  for (const p of ['/var/lib/postgresql/data', '/tmp', '/var/run/postgresql']) assert.ok(tmpfs.includes(p), `tmpfs ${p} missing: ${tmpfs}`);
+  const env = flagValues(a, '-e');
+  const pgdata = env.find((e) => e.startsWith('PGDATA='))?.slice(7);
+  assert.ok(pgdata && tmpfs.some((t) => pgdata === t || pgdata.startsWith(t + '/')), `PGDATA ${pgdata} must be on a tmpfs`);
+  assert.ok(env.includes(`POSTGRES_PASSWORD=${SECRET}`));
+  // the image is the digest from config, verbatim, and the command keeps listen_addresses inside the container
+  const img = a.indexOf(PG);
+  assert.ok(img > 0);
+  assert.deepEqual(a.slice(img + 1), ['postgres', '-c', 'listen_addresses=*']);
+  for (const bad of ['-v', '--volume', '--mount', '--privileged', '--network', '--net', 'host', '--cap-add', '--device', '--pid', '--ipc']) assert.ok(!a.includes(bad), `forbidden ${bad}`);
+  assert.ok(!a.some((x) => /^--(network|net)=/.test(x) || /^-v/.test(x) || /^--(volume|mount)=/.test(x)));
+  // the secret appears exactly once, as the POSTGRES_PASSWORD env arg
+  assert.deepEqual(a.filter((x) => x.includes(SECRET)), [`POSTGRES_PASSWORD=${SECRET}`]);
+});
+
+test('dockerRunArgv (redis): fixed flags, requirepass only as command arg, debug and module commands off, no --user ACL', () => {
+  const a = S.dockerRunArgv(SPECS.redis, { runId: RUN, name: 'redis', secret: SECRET });
+  for (const f of [['--cap-drop', 'ALL'], ['--security-opt', 'no-new-privileges'], ['--pids-limit', '512'], ['--memory', S.LIMITS.redis.memory], ['--cpus', S.LIMITS.redis.cpus], ['-p', '127.0.0.1::6379'], ['--label', `factory.run=${RUN}`]]) {
+    assert.deepEqual(flagValues(a, f[0]), [f[1]], f[0]);
+  }
+  assert.ok(a.includes('--read-only'));
+  const tmpfs = flagValues(a, '--tmpfs').map((t) => t.split(':')[0]);
+  for (const p of ['/data', '/tmp']) assert.ok(tmpfs.includes(p), `tmpfs ${p} missing`);
+  const img = a.indexOf(RD);
+  assert.deepEqual(a.slice(img + 1), ['redis-server', '--requirepass', SECRET, '--enable-debug-command', 'no', '--enable-module-command', 'no']);
+  assert.deepEqual(flagValues(a.slice(0, img), '--user'), ['redis'], 'runs as the image user (cap-drop ALL leaves no setuid)');
+  assert.ok(!a.slice(img + 1).includes('--user'), 'no ACL --user on the command line (Task 4 sets ACLs)');
+  assert.deepEqual(a.filter((x) => x.includes(SECRET)), [SECRET]);
+  for (const bad of ['-v', '--volume', '--mount', '--privileged', '--network']) assert.ok(!a.includes(bad));
+});
+
+test('dockerRunArgv refuses programmer misuse with a plain Error: tag image, bad run id, unknown service, bad secret', () => {
+  const ok = { runId: RUN, name: 'postgres', secret: SECRET };
+  for (const [spec, o] of [
+    [{ image: 'postgres:17', version: '17' }, ok],
+    [{ image: `postgres@sha256:${'a'.repeat(63)}`, version: '17' }, ok],
+    [SPECS.postgres, { ...ok, runId: 'x y' }],
+    [SPECS.postgres, { ...ok, runId: '--privileged' }],
+    [SPECS.postgres, { ...ok, name: 'mysql' }],
+    [SPECS.postgres, { ...ok, secret: 'short' }],
+  ]) {
+    assert.throws(() => S.dockerRunArgv(spec, o), (e) => e instanceof Error && !(e instanceof S.InfraFault));
+  }
+});
+
+test('newSecret: two calls give different hex passwords', () => {
+  const a = S.newSecret(); const b = S.newSecret();
+  assert.match(a, /^[0-9a-f]{48}$/); assert.notEqual(a, b);
+});
+
+test('provisionServices: starts both, reads the loopback port back, waits ready, exposes admin info; stop removes with rm -f -v', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  const pg = h.postgres; const rd = h.redis;
+  assert.equal(pg.port, 49153); assert.equal(rd.port, 49154);
+  assert.equal(pg.ownerUrl, null); assert.equal(pg.appUrl, null); assert.equal(rd.url, null);
+  assert.equal(pg.adminUrl, `postgres://postgres:${pg.adminPassword}@127.0.0.1:49153/postgres`);
+  assert.equal(rd.adminUrl, `redis://:${rd.adminPassword}@127.0.0.1:49154`);
+  assert.match(pg.containerId, /^[0-9a-f]{64}$/); assert.match(rd.containerId, /^[0-9a-f]{64}$/);
+  assert.notEqual(pg.adminPassword, rd.adminPassword);
+  const argvs = fake.calls.map((c) => c.argv);
+  assert.ok(argvs.some((a) => a.join(' ') === `port ${pg.containerId} 5432/tcp`));
+  assert.ok(argvs.some((a) => a.join(' ') === `exec ${pg.containerId} pg_isready -U postgres -h 127.0.0.1`));
+  const rexec = fake.calls.filter((c) => c.argv[0] === 'exec' && c.argv.includes('redis-cli'));
+  assert.ok(rexec.length >= 2, 'redis readiness polled');
+  for (const c of rexec) {
+    assert.deepEqual(c.argv, ['exec', '-e', 'REDISCLI_AUTH', rd.containerId, 'redis-cli', 'ping']);
+    assert.equal(c.opts.env.REDISCLI_AUTH, rd.adminPassword);
+  }
+  assert.equal(fake.containers.size, 2);
+  await h.stop();
+  assert.equal(fake.containers.size, 0);
+  const rms = fake.calls.filter((c) => c.argv[0] === 'rm').map((c) => c.argv.join(' '));
+  assert.deepEqual(rms.sort(), [`rm -f -v ${pg.containerId}`, `rm -f -v ${rd.containerId}`].sort());
+  await h.stop(); // idempotent: nothing more to remove, no throw
+  assert.equal(fake.calls.filter((c) => c.argv[0] === 'rm').length, 2);
+});
+
+test('provisionServices: only the services configured are started', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake, { redis: SPECS.redis });
+  assert.equal(h.postgres, undefined); assert.ok(h.redis);
+  assert.equal(fake.containers.size, 1);
+  await h.stop();
+});
+
+test('passwords: different per run, never in labels, exec argv, other docker argv or JSON of the handles', async () => {
+  const fake = createFakeDocker();
+  const h1 = await provision(fake); const h2 = await provision(fake);
+  const all = [...secretsOf(h1), ...secretsOf(h2)];
+  assert.equal(new Set(all).size, 4);
+  for (const c of fake.containers.values()) for (const [k, v] of Object.entries(c.labels)) for (const s of all) assert.ok(!k.includes(s) && !v.includes(s), 'secret in label');
+  for (const c of fake.calls) {
+    if (c.argv[0] === 'run') continue; // the run argv carries it once, as asserted in the dockerRunArgv tests
+    for (const s of all) assert.ok(!c.argv.some((a) => a.includes(s)), `secret in argv of ${c.argv[0]}`);
+  }
+  const json = JSON.stringify(h1);
+  for (const s of secretsOf(h1)) assert.ok(!json.includes(s), 'secret in JSON of handles');
+  await h1.stop(); await h2.stop();
+});
+
+test('a docker run failure is an InfraFault, redacted, and the already started service is removed (all or nothing)', async () => {
+  const fake = createFakeDocker({ failRun: ['redis'] });
+  const err = await rejectsInfra(provision(fake), /redis/);
+  assert.equal(fake.containers.size, 0, 'postgres container removed after redis failed');
+  const pgRun = fake.calls.find((c) => c.argv[0] === 'run' && c.argv.includes(PG));
+  const rdRun = fake.calls.find((c) => c.argv[0] === 'run' && c.argv.includes(RD));
+  const pw = [flagValues(pgRun.argv, '-e').find((e) => e.startsWith('POSTGRES_PASSWORD=')).slice(18), rdRun.argv[rdRun.argv.indexOf('--requirepass') + 1]];
+  for (const s of pw) { assert.ok(!err.message.includes(s), 'secret in error message'); assert.ok(!String(err.stack).includes(s)); }
+  assert.match(err.message, /\[redacted\]/);
+  assert.ok(fake.calls.some((c) => c.argv[0] === 'rm' && c.argv.join(' ').startsWith('rm -f -v ')));
+});
+
+test('a container that exits early is an InfraFault with its redacted log tail, and is removed', async () => {
+  const fake = createFakeDocker({ exitEarly: ['postgres'] });
+  const err = await rejectsInfra(provision(fake), /postgres.*exited/);
+  assert.ok(fake.calls.some((c) => c.argv[0] === 'logs' && c.argv.includes('--tail') && c.argv.includes('20')));
+  assert.match(err.message, /gave up/);
+  assert.match(err.message, /\[redacted\]/);
+  const run = fake.calls.find((c) => c.argv[0] === 'run');
+  const pw = flagValues(run.argv, '-e').find((e) => e.startsWith('POSTGRES_PASSWORD=')).slice(18);
+  assert.ok(!err.message.includes(pw));
+  assert.equal(fake.containers.size, 0);
+  assert.equal(fake.calls.filter((c) => c.argv[0] === 'run').length, 1, 'redis is not started after postgres failed');
+});
+
+test('readiness that never comes times out as InfraFault after the configured timeout, polling on the injected clock', async () => {
+  const fake = createFakeDocker({ neverReady: ['redis'] });
+  const c = clock();
+  const err = await rejectsInfra(S.provisionServices(SPECS, { runId: RUN, docker: fake.docker, ...c, readyTimeoutMs: 5000, pollMs: 250 }), /redis.*not ready.*5 s/);
+  assert.ok(c.now() >= 5000 && c.now() < 6000, `clock ${c.now()}`);
+  const polls = fake.calls.filter((x) => x.argv.includes('redis-cli')).length;
+  assert.ok(polls >= 15 && polls <= 22, `polls ${polls}`);
+  assert.equal(fake.containers.size, 0, 'both removed');
+  const pw = fake.calls.find((x) => x.argv.includes(RD)).argv.slice(-5)[0];
+  assert.ok(!err.message.includes(pw));
+});
+
+test('a port published on anything but 127.0.0.1 is refused as InfraFault and the container is removed', async () => {
+  const fake = createFakeDocker({ portHost: '0.0.0.0' });
+  await rejectsInfra(provision(fake), /127\.0\.0\.1/);
+  assert.equal(fake.containers.size, 0);
+  assert.equal(S.parsePublishedPort('127.0.0.1:49153\n'), 49153);
+  for (const bad of ['0.0.0.0:49153', '127.0.0.1:49153\n[::]:49153', '[::1]:49153', '', 'garbage', '127.0.0.1:0', '127.0.0.1:99999']) assert.equal(S.parsePublishedPort(bad), null, bad);
+});
+
+test('a docker seam that throws (CLI missing) becomes an InfraFault', async () => {
+  const docker = async () => { throw Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }); };
+  await rejectsInfra(S.provisionServices(SPECS, { runId: RUN, docker, ...clock() }), /ENOENT/);
+});
+
+test('stop() after a partial rm failure reports InfraFault and a retry removes what is left', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  fake.cfg.rmFails.add(h.redis.containerId);
+  await rejectsInfra(h.stop(), /redis/);
+  assert.equal(fake.containers.size, 1);
+  fake.cfg.rmFails.clear();
+  await h.stop();
+  assert.equal(fake.containers.size, 0);
+});
+
+test('stop() treats an already removed container as removed', async () => {
+  const fake = createFakeDocker();
+  const h = await provision(fake);
+  fake.containers.clear();
+  await h.stop();
+});
+
+test('sweepContainers removes every labeled container and only those; runId narrows it', async () => {
+  const fake = createFakeDocker();
+  const a = fake.add({ labels: { 'factory.run': 'run-a' } });
+  const b = fake.add({ labels: { 'factory.run': 'run-b' }, status: 'exited' });
+  const other = fake.add({ labels: { 'com.example': 'x' } });
+  const plain = fake.add();
+  const one = await S.sweepContainers({ docker: fake.docker, runId: 'run-a' });
+  assert.deepEqual(one.removed, [a.slice(0, 12)]);
+  assert.ok(fake.calls.some((c) => c.argv.join(' ') === 'ps -aq --filter label=factory.run=run-a'));
+  const rest = await S.sweepContainers({ docker: fake.docker });
+  assert.deepEqual(rest.removed, [b.slice(0, 12)]);
+  assert.ok(fake.calls.some((c) => c.argv.join(' ') === 'ps -aq --filter label=factory.run'));
+  assert.ok(fake.calls.filter((c) => c.argv[0] === 'rm').every((c) => c.argv[1] === '-f' && c.argv[2] === '-v'));
+  assert.deepEqual([...fake.containers.keys()].sort(), [other, plain].sort());
+  assert.deepEqual(await S.sweepContainers({ docker: fake.docker }), { removed: [] });
+  await assert.rejects(S.sweepContainers({ docker: fake.docker, runId: 'a b' }), (e) => !(e instanceof S.InfraFault));
+});
+
+test('listLabeled returns labeled containers, running or not', async () => {
+  const fake = createFakeDocker();
+  const a = fake.add({ labels: { 'factory.run': 'r1' } });
+  const b = fake.add({ labels: { 'factory.run': 'r2' }, status: 'exited' });
+  fake.add();
+  assert.deepEqual((await S.listLabeled({ docker: fake.docker })).sort(), [a.slice(0, 12), b.slice(0, 12)].sort());
+  const broken = async () => ({ code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' });
+  await rejectsInfra(S.listLabeled({ docker: broken }), /Docker daemon/);
+});
