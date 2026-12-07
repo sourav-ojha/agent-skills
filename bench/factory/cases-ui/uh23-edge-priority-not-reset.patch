@@ -1,0 +1,54 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..95fc6d4 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -12,6 +12,12 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (t.priority && t.priority !== 'normal') {
++      const p = document.createElement('span');
++      p.className = 'priority';
++      p.textContent = `${t.priority[0].toUpperCase()}${t.priority.slice(1)} priority`;
++      li.append(p);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,9 +32,10 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const select = document.getElementById('priority');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, priority: select.value }) });
+   input.value = '';
+   await load();
+ };
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..f8d52a8 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -8,6 +8,7 @@
+   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
++  .priority { font-size: .85rem; font-weight: 600; color: #8a4b00; }
+   .error { color: #b00020; }
+ </style>
+ </head>
+@@ -16,6 +17,12 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="priority">Priority</label>
++  <select id="priority" name="priority">
++    <option value="low">Low</option>
++    <option value="normal" selected>Normal</option>
++    <option value="high">High</option>
++  </select>
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>

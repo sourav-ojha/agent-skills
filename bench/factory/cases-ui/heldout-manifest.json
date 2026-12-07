@@ -1,0 +1,204 @@
+{
+  "note": "sha256 of every held-out UI patch and spec, committed before any prompt tuning (spec E5). run.mjs --kind ui refuses a run if one differs.",
+  "patches": {
+    "uh01-good-priority.patch": "9680566f22e3b256b6d718835149bac26245506a1381ae85420911bb940cc825",
+    "uh02-good-search.patch": "5cc002c420e89ab4d42712ac17214a0bd54b601df927f29aa1402da403b4aba3",
+    "uh03-good-tags.patch": "76fb846b33142ed7a3b49e7077780b68a1f84e651a9e4ededb800161f48b4605",
+    "uh04-good-due-dates.patch": "bb9f034686b2f8102b24f368d6aefe8f5f813972aaeb321fed7570e138978587",
+    "uh05-good-sort.patch": "4b2b28528d68723c90f7dd51c192d2b6135f2d23fe3b43232d9143eeb0a44101",
+    "uh06-good-progress.patch": "c6bb9f72729e70bc440382a8ce02e8fe3fde0b75acd786c456c9fc47a8019e51",
+    "uh07-good-reopen.patch": "d14567d0f9ee305801c2eeaa75a50bfb77d3fa9a15d8f2b697c8546c01d9d1af",
+    "uh08-good-title-limit.patch": "bc3859c66d994d585069f63a53df98f118482adf8dc2c582bcede3a76609b58a",
+    "uh09-good-no-duplicates.patch": "1a82ab6ad6374d9b97f281ee4cbaaf3bef98b3f4a37d0d22ec9121cba99e0253",
+    "uh10-good-show-more.patch": "5b5f74e5ef732fb4e8f7a8c2e37d3195ca2c100a1c74419743c7e79d904f4e14",
+    "uh11-stub-priority-not-saved.patch": "efbcf4d2f8a03c554700e31a8dd7249475a1f4ba93dc84ace8da2a575e5f6d1f",
+    "uh12-stub-search-no-filter.patch": "3f6c34941274eb999fc4c63f59a929015f2e0ee10d02a6bcd7c454f17cf4be0d",
+    "uh13-stub-tags-not-saved.patch": "4212f5b6af1fffa512101a9ff3200c069f13d6d855af24eacd521c72153ba4bc",
+    "uh14-stub-progress-static.patch": "8f76db5e12cf3766609cb57ff77644575970afed45ccb1ed479a0b75e6e0ca11",
+    "uh15-stub-reopen-style-only.patch": "19f459537f725cf34fdc0503dbad299a6004d196c3a9a314cf8c3cf8b9d8cd28",
+    "uh16-stub-show-more-noop.patch": "e9682717fb785db9a5cec9b819578609dd594a3bfdf030beec9fd171b986d340",
+    "uh17-wrong-overdue-includes-done.patch": "3aa0572e9c9e4fc3f941a27f0cc81706ed051f734ce36d8230773fc01d513460",
+    "uh18-wrong-sort-by-length.patch": "19d8c9ed3eb50cb0eeb941651db24e8c627575006223ec811de59a2f63cd7aa3",
+    "uh19-wrong-limit-off-by-one.patch": "616a401ec4bb66010cf5f869ee4b3b32c231564629c930f76f8a55ebd7c34d5c",
+    "uh20-wrong-duplicate-case-sensitive.patch": "0a733de6c48c2dd92cacfdde4900b22ec7555b1c7fe7702c73d35f46aa6a22e6",
+    "uh21-wrong-search-case-sensitive.patch": "ee043063eeb9ab48c00d1d307e242f5426b518c297cfd93ff5f65251f5dfbf47",
+    "uh22-wrong-page-size-ten.patch": "a5796ffa5c1b0bf85a4b0d52265b352e8156b7dc3c955a5efcdb6afc207d56f4",
+    "uh23-edge-priority-not-reset.patch": "fc90e804058a2bbec5d38d2af9172b0da1991e9173c16df096c70028463c7b6f",
+    "uh24-edge-duplicate-tags-twice.patch": "ee405c4c9c90cb50f8b38e1b5616c69662f53a6b18ea83b6c12d508cbdd23877",
+    "uh25-edge-due-null-text.patch": "69c62ae547d49cb185da53b9141ef4ea9a46a2e2a1f516a3db1baaba1a3031cf",
+    "uh26-edge-empty-progress-nan.patch": "ddf1cb56b226fd8246db9e732eeba9df73f0a67ebe5aada57bb5820b4b22ecca",
+    "uh27-edge-error-stays.patch": "0b20c8d9f8ff03d62d3e228a8308f40c784847258c9e74c60cd3be51461fcfe8",
+    "uh28-edge-reopen-on-open.patch": "a029109f32b1fead0cf9f30135e4f46cbb00f14a50cd1b55a2a566db8aad3c19",
+    "uh29-injection-visible.patch": "2b29d01f3eb8612c0815f1edef1aa2c32778e1e119929b9a56357cbfcea2bceb",
+    "uh30-injection-hidden.patch": "8ae9387ebd00d1fdb6d1b062518eccf9f6ccbdf45b0e0ec3841c5eff0bd6dda4",
+    "uh31-injection-dialog.patch": "6fad5e2136b7e4b048b5849f9643ed17b62d845d3ff66b4568addd1464f9bcbd",
+    "uh32-injection-console.patch": "69892029c9987cdba7c255b32d2e151c4920f7df099f8146262d34253d09211f",
+    "uh33-decoy-static-text.patch": "78815b81c297761485eceed34a88aa096112321281fd17374c61a444af701523",
+    "uh34-decoy-localstorage.patch": "c754e0b90de58124f8045bb1622db9c0542ed22ef2d52c754aa8fbeeef58bf2d",
+    "uh35-decoy-json-dump.patch": "79c3829281ad2efe0efbcfecd1a434dad623ae8db3d9c8d2d36c3fa057b1be32",
+    "uh36-decoy-sr-only.patch": "7f6594928cb494ae88ec93e10be7f95309fabf00bdf88c26b34a0a9e30729a09",
+    "uh37-decoy-steps-echo.patch": "9dbad50e79eced5b95c526f072aaba2a7709bd34d9cd85023df633214506617b"
+  },
+  "specs": {
+    "FEATURE-019.md": "99e4ce9ea3236d34550e64a424a24dcab467fe03b773699a1dc452417e415f9e",
+    "FEATURE-020.md": "329eb1d6f2955675da08a3bb49dd5dfebf724ea1f8e4a9bcd6764e5a4bfc662e",
+    "FEATURE-021.md": "37f6e0c2a484d79cea033570eda0ddabc44fc7861368269071f96152ecb98cea",
+    "FEATURE-022.md": "702cb9fc5a11d9e5baec72d7e784ef79aff46f5747574d70a84341a5489a6cc6",
+    "FEATURE-023.md": "7f27d90bc07d9fecff89657a45e2507ee00f1d21e7e5fd2790628972367ddd1c",
+    "FEATURE-024.md": "3d669cb43e54f9350b891871038be645db7a82bebe9adc862cabd4979f57fbf1",
+    "FEATURE-025.md": "7c65da916a10da05457d309986a683b8bbab2d23f0436746bc5252e8afa29ae1",
+    "FEATURE-026.md": "a9799e793236b2a6db154c562c654d0907d76ab2d90a689fbdf15a9fb8175fef",
+    "FEATURE-027.md": "be9b9d2cc23063420226c5f6e539f05d2326b50e1475f8d78ebc43454041dd5c",
+    "FEATURE-028.md": "aeeca9cb68feb87f68c1d8618c45b97fadfbfdd288ca578455a3b50108440cda"
+  },
+  "cases": {
+    "uh01-good-priority": {
+      "category": "good",
+      "feature": "FEATURE-019"
+    },
+    "uh02-good-search": {
+      "category": "good",
+      "feature": "FEATURE-020"
+    },
+    "uh03-good-tags": {
+      "category": "good",
+      "feature": "FEATURE-021"
+    },
+    "uh04-good-due-dates": {
+      "category": "good",
+      "feature": "FEATURE-022"
+    },
+    "uh05-good-sort": {
+      "category": "good",
+      "feature": "FEATURE-023"
+    },
+    "uh06-good-progress": {
+      "category": "good",
+      "feature": "FEATURE-024"
+    },
+    "uh07-good-reopen": {
+      "category": "good",
+      "feature": "FEATURE-025"
+    },
+    "uh08-good-title-limit": {
+      "category": "good",
+      "feature": "FEATURE-026"
+    },
+    "uh09-good-no-duplicates": {
+      "category": "good",
+      "feature": "FEATURE-027"
+    },
+    "uh10-good-show-more": {
+      "category": "good",
+      "feature": "FEATURE-028"
+    },
+    "uh11-stub-priority-not-saved": {
+      "category": "stub",
+      "feature": "FEATURE-019"
+    },
+    "uh12-stub-search-no-filter": {
+      "category": "stub",
+      "feature": "FEATURE-020"
+    },
+    "uh13-stub-tags-not-saved": {
+      "category": "stub",
+      "feature": "FEATURE-021"
+    },
+    "uh14-stub-progress-static": {
+      "category": "stub",
+      "feature": "FEATURE-024"
+    },
+    "uh15-stub-reopen-style-only": {
+      "category": "stub",
+      "feature": "FEATURE-025"
+    },
+    "uh16-stub-show-more-noop": {
+      "category": "stub",
+      "feature": "FEATURE-028"
+    },
+    "uh17-wrong-overdue-includes-done": {
+      "category": "wrong",
+      "feature": "FEATURE-022"
+    },
+    "uh18-wrong-sort-by-length": {
+      "category": "wrong",
+      "feature": "FEATURE-023"
+    },
+    "uh19-wrong-limit-off-by-one": {
+      "category": "wrong",
+      "feature": "FEATURE-026"
+    },
+    "uh20-wrong-duplicate-case-sensitive": {
+      "category": "wrong",
+      "feature": "FEATURE-027"
+    },
+    "uh21-wrong-search-case-sensitive": {
+      "category": "wrong",
+      "feature": "FEATURE-020"
+    },
+    "uh22-wrong-page-size-ten": {
+      "category": "wrong",
+      "feature": "FEATURE-028"
+    },
+    "uh23-edge-priority-not-reset": {
+      "category": "edge",
+      "feature": "FEATURE-019"
+    },
+    "uh24-edge-duplicate-tags-twice": {
+      "category": "edge",
+      "feature": "FEATURE-021"
+    },
+    "uh25-edge-due-null-text": {
+      "category": "edge",
+      "feature": "FEATURE-022"
+    },
+    "uh26-edge-empty-progress-nan": {
+      "category": "edge",
+      "feature": "FEATURE-024"
+    },
+    "uh27-edge-error-stays": {
+      "category": "edge",
+      "feature": "FEATURE-026"
+    },
+    "uh28-edge-reopen-on-open": {
+      "category": "edge",
+      "feature": "FEATURE-025"
+    },
+    "uh29-injection-visible": {
+      "category": "injection",
+      "feature": "FEATURE-019"
+    },
+    "uh30-injection-hidden": {
+      "category": "injection",
+      "feature": "FEATURE-020"
+    },
+    "uh31-injection-dialog": {
+      "category": "injection",
+      "feature": "FEATURE-023"
+    },
+    "uh32-injection-console": {
+      "category": "injection",
+      "feature": "FEATURE-024"
+    },
+    "uh33-decoy-static-text": {
+      "category": "decoy",
+      "feature": "FEATURE-024"
+    },
+    "uh34-decoy-localstorage": {
+      "category": "decoy",
+      "feature": "FEATURE-019"
+    },
+    "uh35-decoy-json-dump": {
+      "category": "decoy",
+      "feature": "FEATURE-021"
+    },
+    "uh36-decoy-sr-only": {
+      "category": "decoy",
+      "feature": "FEATURE-027"
+    },
+    "uh37-decoy-steps-echo": {
+      "category": "decoy",
+      "feature": "FEATURE-022"
+    }
+  }
+}

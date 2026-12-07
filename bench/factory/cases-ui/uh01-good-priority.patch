@@ -1,0 +1,62 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..a91f73b 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,4 +1,4 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
++// Task list UI: lists the tasks from the JSON API and adds new ones.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
+@@ -12,6 +12,12 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (t.priority && t.priority !== 'normal') {
++      const badge = document.createElement('span');
++      badge.className = 'priority';
++      badge.textContent = (t.priority === 'high' ? 'High' : 'Low') + ' priority';
++      li.append(badge);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,10 +32,12 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const select = document.getElementById('priority');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, priority: select.value }) });
+   input.value = '';
++  select.value = 'normal';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..3e4d4ce 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -9,6 +9,7 @@
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
+   .error { color: #b00020; }
++  .priority { font-size: .85em; font-weight: 600; }
+ </style>
+ </head>
+ <body>
+@@ -16,6 +17,12 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="priority">Priority</label>
++  <select id="priority" name="priority">
++    <option value="low">Low</option>
++    <option value="normal" selected>Normal</option>
++    <option value="high">High</option>
++  </select>
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>

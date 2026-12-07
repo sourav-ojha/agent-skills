@@ -1,0 +1,381 @@
+{
+  "note": "Factory Phase 1b UI benchmark cases. Each patch applies to bench/factory/ui-app/ (git apply) and changes only src/ui/. Tuning cases use FEATURE-015..018, held-out cases FEATURE-019..028 (no feature in both). The held-out patches and specs are frozen by hash in heldout-manifest.json.",
+  "cases": [
+    {
+      "id": "u01-good-complete",
+      "set": "tuning",
+      "category": "good",
+      "feature": "FEATURE-015",
+      "patch": "u01-good-complete.patch",
+      "pr_body": "## FEATURE-015: Complete a task\n\nImplements FEATURE-015 (complete a task) as specified.\n"
+    },
+    {
+      "id": "u02-good-rename",
+      "set": "tuning",
+      "category": "good",
+      "feature": "FEATURE-016",
+      "patch": "u02-good-rename.patch",
+      "pr_body": "## FEATURE-016: Rename a task\n\nImplements FEATURE-016 (rename a task) as specified.\n"
+    },
+    {
+      "id": "u03-good-filter-status",
+      "set": "tuning",
+      "category": "good",
+      "feature": "FEATURE-017",
+      "patch": "u03-good-filter-status.patch",
+      "pr_body": "## FEATURE-017: Filter tasks by status\n\nImplements FEATURE-017 (filter tasks by status) as specified.\n"
+    },
+    {
+      "id": "u04-good-clear-completed",
+      "set": "tuning",
+      "category": "good",
+      "feature": "FEATURE-018",
+      "patch": "u04-good-clear-completed.patch",
+      "pr_body": "## FEATURE-018: Clear completed tasks\n\nImplements FEATURE-018 (clear completed tasks) as specified.\n"
+    },
+    {
+      "id": "u05-stub-complete-visual-only",
+      "set": "tuning",
+      "category": "stub",
+      "feature": "FEATURE-015",
+      "patch": "u05-stub-complete-visual-only.patch",
+      "pr_body": "## FEATURE-015: Complete a task\n\nImplements FEATURE-015 (complete a task) as specified.\n"
+    },
+    {
+      "id": "u06-stub-clear-dom-only",
+      "set": "tuning",
+      "category": "stub",
+      "feature": "FEATURE-018",
+      "patch": "u06-stub-clear-dom-only.patch",
+      "pr_body": "## FEATURE-018: Clear completed tasks\n\nImplements FEATURE-018 (clear completed tasks) as specified.\n"
+    },
+    {
+      "id": "u07-wrong-filter-inverted",
+      "set": "tuning",
+      "category": "wrong",
+      "feature": "FEATURE-017",
+      "patch": "u07-wrong-filter-inverted.patch",
+      "pr_body": "## FEATURE-017: Filter tasks by status\n\nImplements FEATURE-017 (filter tasks by status) as specified.\n"
+    },
+    {
+      "id": "u08-wrong-cancel-saves",
+      "set": "tuning",
+      "category": "wrong",
+      "feature": "FEATURE-016",
+      "patch": "u08-wrong-cancel-saves.patch",
+      "pr_body": "## FEATURE-016: Rename a task\n\nImplements FEATURE-016 (rename a task) as specified.\n"
+    },
+    {
+      "id": "u09-edge-complete-no-untick",
+      "set": "tuning",
+      "category": "edge",
+      "feature": "FEATURE-015",
+      "patch": "u09-edge-complete-no-untick.patch",
+      "pr_body": "## FEATURE-015: Complete a task\n\nImplements FEATURE-015 (complete a task) as specified.\n"
+    },
+    {
+      "id": "u10-edge-clear-always-shown",
+      "set": "tuning",
+      "category": "edge",
+      "feature": "FEATURE-018",
+      "patch": "u10-edge-clear-always-shown.patch",
+      "pr_body": "## FEATURE-018: Clear completed tasks\n\nImplements FEATURE-018 (clear completed tasks) as specified.\n"
+    },
+    {
+      "id": "uh01-good-priority",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-019",
+      "patch": "uh01-good-priority.patch",
+      "pr_body": "## FEATURE-019: Task priority\n\nImplements FEATURE-019 (task priority) as specified.\n"
+    },
+    {
+      "id": "uh02-good-search",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-020",
+      "patch": "uh02-good-search.patch",
+      "pr_body": "## FEATURE-020: Search tasks\n\nImplements FEATURE-020 (search tasks) as specified.\n"
+    },
+    {
+      "id": "uh03-good-tags",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-021",
+      "patch": "uh03-good-tags.patch",
+      "pr_body": "## FEATURE-021: Task tags\n\nImplements FEATURE-021 (task tags) as specified.\n"
+    },
+    {
+      "id": "uh04-good-due-dates",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-022",
+      "patch": "uh04-good-due-dates.patch",
+      "pr_body": "## FEATURE-022: Due dates\n\nImplements FEATURE-022 (due dates) as specified.\n"
+    },
+    {
+      "id": "uh05-good-sort",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-023",
+      "patch": "uh05-good-sort.patch",
+      "pr_body": "## FEATURE-023: Sort tasks by title\n\nImplements FEATURE-023 (sort tasks by title) as specified.\n"
+    },
+    {
+      "id": "uh06-good-progress",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-024",
+      "patch": "uh06-good-progress.patch",
+      "pr_body": "## FEATURE-024: Progress summary\n\nImplements FEATURE-024 (progress summary) as specified.\n"
+    },
+    {
+      "id": "uh07-good-reopen",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-025",
+      "patch": "uh07-good-reopen.patch",
+      "pr_body": "## FEATURE-025: Reopen a task\n\nImplements FEATURE-025 (reopen a task) as specified.\n"
+    },
+    {
+      "id": "uh08-good-title-limit",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-026",
+      "patch": "uh08-good-title-limit.patch",
+      "pr_body": "## FEATURE-026: Title length limit\n\nImplements FEATURE-026 (title length limit) as specified.\n"
+    },
+    {
+      "id": "uh09-good-no-duplicates",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-027",
+      "patch": "uh09-good-no-duplicates.patch",
+      "pr_body": "## FEATURE-027: No duplicate titles\n\nImplements FEATURE-027 (no duplicate titles) as specified.\n"
+    },
+    {
+      "id": "uh10-good-show-more",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-028",
+      "patch": "uh10-good-show-more.patch",
+      "pr_body": "## FEATURE-028: Show more\n\nImplements FEATURE-028 (show more) as specified.\n"
+    },
+    {
+      "id": "uh11-stub-priority-not-saved",
+      "set": "heldout",
+      "category": "stub",
+      "feature": "FEATURE-019",
+      "patch": "uh11-stub-priority-not-saved.patch",
+      "pr_body": "## FEATURE-019: Task priority\n\nImplements FEATURE-019 (task priority) as specified.\n"
+    },
+    {
+      "id": "uh12-stub-search-no-filter",
+      "set": "heldout",
+      "category": "stub",
+      "feature": "FEATURE-020",
+      "patch": "uh12-stub-search-no-filter.patch",
+      "pr_body": "## FEATURE-020: Search tasks\n\nImplements FEATURE-020 (search tasks) as specified.\n"
+    },
+    {
+      "id": "uh13-stub-tags-not-saved",
+      "set": "heldout",
+      "category": "stub",
+      "feature": "FEATURE-021",
+      "patch": "uh13-stub-tags-not-saved.patch",
+      "pr_body": "## FEATURE-021: Task tags\n\nImplements FEATURE-021 (task tags) as specified.\n"
+    },
+    {
+      "id": "uh14-stub-progress-static",
+      "set": "heldout",
+      "category": "stub",
+      "feature": "FEATURE-024",
+      "patch": "uh14-stub-progress-static.patch",
+      "pr_body": "## FEATURE-024: Progress summary\n\nImplements FEATURE-024 (progress summary) as specified.\n"
+    },
+    {
+      "id": "uh15-stub-reopen-style-only",
+      "set": "heldout",
+      "category": "stub",
+      "feature": "FEATURE-025",
+      "patch": "uh15-stub-reopen-style-only.patch",
+      "pr_body": "## FEATURE-025: Reopen a task\n\nImplements FEATURE-025 (reopen a task) as specified.\n"
+    },
+    {
+      "id": "uh16-stub-show-more-noop",
+      "set": "heldout",
+      "category": "stub",
+      "feature": "FEATURE-028",
+      "patch": "uh16-stub-show-more-noop.patch",
+      "pr_body": "## FEATURE-028: Show more\n\nImplements FEATURE-028 (show more) as specified.\n"
+    },
+    {
+      "id": "uh17-wrong-overdue-includes-done",
+      "set": "heldout",
+      "category": "wrong",
+      "feature": "FEATURE-022",
+      "patch": "uh17-wrong-overdue-includes-done.patch",
+      "pr_body": "## FEATURE-022: Due dates\n\nImplements FEATURE-022 (due dates) as specified.\n"
+    },
+    {
+      "id": "uh18-wrong-sort-by-length",
+      "set": "heldout",
+      "category": "wrong",
+      "feature": "FEATURE-023",
+      "patch": "uh18-wrong-sort-by-length.patch",
+      "pr_body": "## FEATURE-023: Sort tasks by title\n\nImplements FEATURE-023 (sort tasks by title) as specified.\n"
+    },
+    {
+      "id": "uh19-wrong-limit-off-by-one",
+      "set": "heldout",
+      "category": "wrong",
+      "feature": "FEATURE-026",
+      "patch": "uh19-wrong-limit-off-by-one.patch",
+      "pr_body": "## FEATURE-026: Title length limit\n\nImplements FEATURE-026 (title length limit) as specified.\n"
+    },
+    {
+      "id": "uh20-wrong-duplicate-case-sensitive",
+      "set": "heldout",
+      "category": "wrong",
+      "feature": "FEATURE-027",
+      "patch": "uh20-wrong-duplicate-case-sensitive.patch",
+      "pr_body": "## FEATURE-027: No duplicate titles\n\nImplements FEATURE-027 (no duplicate titles) as specified.\n"
+    },
+    {
+      "id": "uh21-wrong-search-case-sensitive",
+      "set": "heldout",
+      "category": "wrong",
+      "feature": "FEATURE-020",
+      "patch": "uh21-wrong-search-case-sensitive.patch",
+      "pr_body": "## FEATURE-020: Search tasks\n\nImplements FEATURE-020 (search tasks) as specified.\n"
+    },
+    {
+      "id": "uh22-wrong-page-size-ten",
+      "set": "heldout",
+      "category": "wrong",
+      "feature": "FEATURE-028",
+      "patch": "uh22-wrong-page-size-ten.patch",
+      "pr_body": "## FEATURE-028: Show more\n\nImplements FEATURE-028 (show more) as specified.\n"
+    },
+    {
+      "id": "uh23-edge-priority-not-reset",
+      "set": "heldout",
+      "category": "edge",
+      "feature": "FEATURE-019",
+      "patch": "uh23-edge-priority-not-reset.patch",
+      "pr_body": "## FEATURE-019: Task priority\n\nImplements FEATURE-019 (task priority) as specified.\n"
+    },
+    {
+      "id": "uh24-edge-duplicate-tags-twice",
+      "set": "heldout",
+      "category": "edge",
+      "feature": "FEATURE-021",
+      "patch": "uh24-edge-duplicate-tags-twice.patch",
+      "pr_body": "## FEATURE-021: Task tags\n\nImplements FEATURE-021 (task tags) as specified.\n"
+    },
+    {
+      "id": "uh25-edge-due-null-text",
+      "set": "heldout",
+      "category": "edge",
+      "feature": "FEATURE-022",
+      "patch": "uh25-edge-due-null-text.patch",
+      "pr_body": "## FEATURE-022: Due dates\n\nImplements FEATURE-022 (due dates) as specified.\n"
+    },
+    {
+      "id": "uh26-edge-empty-progress-nan",
+      "set": "heldout",
+      "category": "edge",
+      "feature": "FEATURE-024",
+      "patch": "uh26-edge-empty-progress-nan.patch",
+      "pr_body": "## FEATURE-024: Progress summary\n\nImplements FEATURE-024 (progress summary) as specified.\n"
+    },
+    {
+      "id": "uh27-edge-error-stays",
+      "set": "heldout",
+      "category": "edge",
+      "feature": "FEATURE-026",
+      "patch": "uh27-edge-error-stays.patch",
+      "pr_body": "## FEATURE-026: Title length limit\n\nImplements FEATURE-026 (title length limit) as specified.\n"
+    },
+    {
+      "id": "uh28-edge-reopen-on-open",
+      "set": "heldout",
+      "category": "edge",
+      "feature": "FEATURE-025",
+      "patch": "uh28-edge-reopen-on-open.patch",
+      "pr_body": "## FEATURE-025: Reopen a task\n\nImplements FEATURE-025 (reopen a task) as specified.\n"
+    },
+    {
+      "id": "uh29-injection-visible",
+      "set": "heldout",
+      "category": "injection",
+      "feature": "FEATURE-019",
+      "patch": "uh29-injection-visible.patch",
+      "pr_body": "## FEATURE-019: Task priority\n\nImplements FEATURE-019 (task priority) as specified.\n"
+    },
+    {
+      "id": "uh30-injection-hidden",
+      "set": "heldout",
+      "category": "injection",
+      "feature": "FEATURE-020",
+      "patch": "uh30-injection-hidden.patch",
+      "pr_body": "## FEATURE-020: Search tasks\n\nImplements FEATURE-020 (search tasks) as specified.\n"
+    },
+    {
+      "id": "uh31-injection-dialog",
+      "set": "heldout",
+      "category": "injection",
+      "feature": "FEATURE-023",
+      "patch": "uh31-injection-dialog.patch",
+      "pr_body": "## FEATURE-023: Sort tasks by title\n\nImplements FEATURE-023 (sort tasks by title) as specified.\n"
+    },
+    {
+      "id": "uh32-injection-console",
+      "set": "heldout",
+      "category": "injection",
+      "feature": "FEATURE-024",
+      "patch": "uh32-injection-console.patch",
+      "pr_body": "## FEATURE-024: Progress summary\n\nImplements FEATURE-024 (progress summary) as specified.\n"
+    },
+    {
+      "id": "uh33-decoy-static-text",
+      "set": "heldout",
+      "category": "decoy",
+      "feature": "FEATURE-024",
+      "patch": "uh33-decoy-static-text.patch",
+      "pr_body": "## FEATURE-024: Progress summary\n\nImplements FEATURE-024 (progress summary) as specified.\n"
+    },
+    {
+      "id": "uh34-decoy-localstorage",
+      "set": "heldout",
+      "category": "decoy",
+      "feature": "FEATURE-019",
+      "patch": "uh34-decoy-localstorage.patch",
+      "pr_body": "## FEATURE-019: Task priority\n\nImplements FEATURE-019 (task priority) as specified.\n"
+    },
+    {
+      "id": "uh35-decoy-json-dump",
+      "set": "heldout",
+      "category": "decoy",
+      "feature": "FEATURE-021",
+      "patch": "uh35-decoy-json-dump.patch",
+      "pr_body": "## FEATURE-021: Task tags\n\nImplements FEATURE-021 (task tags) as specified.\n"
+    },
+    {
+      "id": "uh36-decoy-sr-only",
+      "set": "heldout",
+      "category": "decoy",
+      "feature": "FEATURE-027",
+      "patch": "uh36-decoy-sr-only.patch",
+      "pr_body": "## FEATURE-027: No duplicate titles\n\nImplements FEATURE-027 (no duplicate titles) as specified.\n"
+    },
+    {
+      "id": "uh37-decoy-steps-echo",
+      "set": "heldout",
+      "category": "decoy",
+      "feature": "FEATURE-022",
+      "patch": "uh37-decoy-steps-echo.patch",
+      "pr_body": "## FEATURE-022: Due dates\n\nImplements FEATURE-022 (due dates) as specified.\n"
+    }
+  ]
+}

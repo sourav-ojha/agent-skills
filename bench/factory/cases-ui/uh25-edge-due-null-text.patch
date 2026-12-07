@@ -1,0 +1,70 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..a49d17b 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -3,6 +3,12 @@ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
+ 
++function today() {
++  const d = new Date();
++  const pad = (n) => String(n).padStart(2, '0');
++  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
++}
++
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+@@ -12,6 +18,16 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    const d = document.createElement('span');
++    d.className = 'due';
++    d.textContent = `Due ${t.due}`;
++    li.append(d);
++    if (t.due && !t.done && t.due < today()) {
++      const o = document.createElement('span');
++      o.className = 'overdue';
++      o.textContent = 'Overdue';
++      li.append(o);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,10 +42,12 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const dueInput = document.getElementById('due');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, due: dueInput.value || null }) });
+   input.value = '';
++  dueInput.value = '';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..4c395c6 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -8,6 +8,8 @@
+   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
++  .due { font-size: .85rem; color: #444; }
++  .overdue { font-size: .85rem; font-weight: 600; color: #b00020; }
+   .error { color: #b00020; }
+ </style>
+ </head>
+@@ -16,6 +18,8 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="due">Due date</label>
++  <input id="due" name="due" type="date">
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>

@@ -1,0 +1,32 @@
+{
+  "feature": "FEATURE-016",
+  "fixture": "TEST-ONLY fixture scenarios for tests/validation/factory-bench-ui.test.mjs. NOT the authored benchmark set: run.mjs refuses them unless --fixture is passed.",
+  "criteria_hash": "sha256:2d582d70121fe06c1bf45b8ddf489b80d5fff1cca8ac9caba466c85472c9bf53",
+  "canary": "fx-5eed01",
+  "scenarios": [
+    {
+      "id": "S-1",
+      "kind": "ui",
+      "covers": [
+        "AC-1",
+        "AC-2",
+        "EC-1",
+        "ER-1"
+      ],
+      "setup": [
+        "Add a task named fx-5eed01"
+      ],
+      "steps": [
+        "Open the task list page"
+      ],
+      "expect": [
+        "The list shows fx-5eed01"
+      ]
+    }
+  ],
+  "approved": {
+    "by": "bench-fixture",
+    "at": "2026-11-29T00:00:00.000Z",
+    "scenarios_hash": "sha256:6741516c24971151650aa158be9967f07ecfc7c2d5a1b61ee2621b24110c50ad"
+  }
+}

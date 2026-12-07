@@ -1,0 +1,55 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..200da68 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,8 +1,17 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
+ 
++async function patch(id, fields) {
++  await fetch(`/api/tasks/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
++  await load();
++}
++
++async function remove(id) {
++  await fetch(`/api/tasks/${id}`, { method: 'DELETE' });
++  await load();
++}
++
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+@@ -12,6 +21,19 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (!t.done) {
++      const box = document.createElement('input');
++      box.type = 'checkbox';
++      box.setAttribute('aria-label', `Complete ${t.title}`);
++      box.onchange = () => patch(t.id, { done: true });
++      li.prepend(box);
++    }
++    const del = document.createElement('button');
++    del.type = 'button';
++    del.textContent = 'Delete';
++    del.setAttribute('aria-label', `Delete ${t.title}`);
++    del.onclick = () => remove(t.id);
++    li.append(del);
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..471b9cf 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="progress">0 of 0 done</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

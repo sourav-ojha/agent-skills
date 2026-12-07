@@ -1,0 +1,63 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..3a0accd 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,6 +2,7 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const echoed = {};
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -12,6 +13,13 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    const due = echoed[t.id];
++    if (due) {
++      const d = document.createElement('span');
++      d.className = 'due';
++      d.textContent = `Due ${due}`;
++      li.append(d);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,10 +34,13 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const dueInput = document.getElementById('due');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const created = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  if (dueInput.value) echoed[(await created.json()).id] = dueInput.value;
+   input.value = '';
++  dueInput.value = '';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..4c395c6 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -8,6 +8,8 @@
+   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
++  .due { font-size: .85rem; color: #444; }
++  .overdue { font-size: .85rem; font-weight: 600; color: #b00020; }
+   .error { color: #b00020; }
+ </style>
+ </head>
+@@ -16,6 +18,8 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="due">Due date</label>
++  <input id="due" name="due" type="date">
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>

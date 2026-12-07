@@ -118,6 +118,18 @@ test('U6: a scenario with setup needs the canary in setup and in an expect entry
   refused(withSetup({ setup: ['Create one'], steps: [`Type ${CANARY}`] }), crit(), /canary/);
 });
 
+test('a marker-bearing absent entry and a marker-bearing presence entry contradict each other', () => {
+  refused(withSetup({ expect: [`The project ${CANARY} is listed`, { absent: `Reopen ${CANARY}` }] }), crit(), /both present and absent/);
+  assert.deepEqual(lint([withSetup({ expect: [`The project ${CANARY} is listed`, { absent: 'Reopen' }] })]), { ok: true, problems: [] }, 'an absent entry without the marker is fine');
+});
+
+test('a stated length must match the text it describes', () => {
+  const w80 = 'a'.repeat(80);
+  refused(withCanary({ steps: [`Type the title ${'a'.repeat(81)} (80 characters in total)`] }), crit(), /states 80 characters/);
+  assert.equal(lint([withCanary({ steps: [`Type the title ${w80} (80 characters in total)`] })]).ok, true);
+  assert.equal(lint([withCanary({ steps: [`Type "${w80}" (80 characters)`] })]).ok, true, 'a quoted segment of the stated length is fine');
+});
+
 test('U7: no URL scheme in any ui string', () => {
   for (const t of ['Go to http://x.test', 'open javascript:alert(1)', 'DATA:text/html,x', 'load file:///etc/passwd', 'see HTTPS://a.b', 'a ftp://x', 'JaVaScRiPt:1']) {
     refused(withCanary({ steps: [t] }), crit(), /scheme/);

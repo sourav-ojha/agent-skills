@@ -1,0 +1,59 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..20f97a1 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,6 +2,8 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const clearBtn = document.getElementById('clear-completed');
++let items = [];
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -11,16 +13,31 @@ function render(items) {
+     const span = document.createElement('span');
+     span.className = 'title';
+     span.textContent = t.title;
+-    li.append(span);
++    const box = document.createElement('input');
++    box.type = 'checkbox';
++    box.checked = t.done;
++    box.setAttribute('aria-label', `Complete ${t.title}`);
++    box.onchange = async () => {
++      await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done: box.checked }) });
++      await load();
++    };
++    li.append(box, span);
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+   empty.hidden = items.length > 0;
++  clearBtn.hidden = !(items.some((t) => t.done));
+ }
+ 
++clearBtn.onclick = async () => {
++  items = items.filter((t) => !t.done);
++  render(items);
++};
++
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  items = (await r.json()).items;
++  render(items);
+ }
+ 
+ document.getElementById('add').onsubmit = async (e) => {
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..7601ac8 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -20,6 +20,7 @@
+ </form>
+ <p id="count">0 tasks</p>
+ <p id="empty">No tasks yet</p>
++<button type="button" id="clear-completed" hidden>Clear completed</button>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>
+ </body>

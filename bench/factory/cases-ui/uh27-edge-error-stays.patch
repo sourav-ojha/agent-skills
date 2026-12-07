@@ -1,0 +1,30 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..2c0c5ec 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -26,8 +26,13 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const error = document.getElementById('form-error');
+   const title = input.value.trim();
+   if (!title) return;
++  if (title.length > 80) {
++    error.textContent = 'Title is too long (max 80)';
++    return;
++  }
+   await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+   input.value = '';
+   await load();
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..b55a951 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -18,6 +18,7 @@
+   <input id="title" name="title" autocomplete="off">
+   <button type="submit">Add</button>
+ </form>
++<p id="form-error" class="error" role="alert"></p>
+ <p id="count">0 tasks</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>

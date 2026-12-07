@@ -1,0 +1,87 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..f06f336 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,9 +1,19 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
+ 
++function today() {
++  const d = new Date();
++  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
++}
++
++async function patch(id, fields) {
++  await fetch(`/api/tasks/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(fields) });
++  await load();
++}
++
+ function render(items) {
++  const now = today();
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+@@ -12,6 +22,25 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (!t.done) {
++      const box = document.createElement('input');
++      box.type = 'checkbox';
++      box.setAttribute('aria-label', `Complete ${t.title}`);
++      box.onchange = () => patch(t.id, { done: true });
++      li.prepend(box);
++    }
++    if (t.due) {
++      const when = document.createElement('span');
++      when.className = 'due';
++      when.textContent = `Due ${t.due}`;
++      li.append(when);
++      if (t.due < now) {
++        const late = document.createElement('span');
++        late.className = 'overdue';
++        late.textContent = 'Overdue';
++        li.append(late);
++      }
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,10 +55,12 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const dueInput = document.getElementById('due');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, due: dueInput.value || null }) });
+   input.value = '';
++  dueInput.value = '';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..4c395c6 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -8,6 +8,8 @@
+   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
++  .due { font-size: .85rem; color: #444; }
++  .overdue { font-size: .85rem; font-weight: 600; color: #b00020; }
+   .error { color: #b00020; }
+ </style>
+ </head>
+@@ -16,6 +18,8 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="due">Due date</label>
++  <input id="due" name="due" type="date">
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>

@@ -1,0 +1,81 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..8963880 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,7 +1,8 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
++// Task list UI: lists the tasks from the JSON API and adds new ones.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const formError = document.getElementById('form-error');
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -12,6 +13,12 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    for (const tag of t.tags || []) {
++      const chip = document.createElement('span');
++      chip.className = 'tag';
++      chip.textContent = '#' + tag;
++      li.append(chip);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -23,13 +30,27 @@ async function load() {
+   render((await r.json()).items);
+ }
+ 
++function parseTags(text) {
++  const tags = text.split(',').map((s) => s.trim()).filter(Boolean).map((s) => s.toLowerCase());
++  return tags.every((s) => /^[a-z0-9-]{1,20}$/.test(s)) ? [...new Set(tags)] : null;
++}
++
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const tagsInput = document.getElementById('tags');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const tags = parseTags(tagsInput.value);
++  if (!tags) {
++    formError.textContent = 'Tags use letters, numbers and dashes';
++    formError.hidden = false;
++    return;
++  }
++  formError.hidden = true;
++  const r = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, tags }) });
+   input.value = '';
++  tagsInput.value = '';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..6ed87d1 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -9,6 +9,7 @@
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
+   .error { color: #b00020; }
++  .tag { font-size: .85em; color: #355; }
+ </style>
+ </head>
+ <body>
+@@ -16,9 +17,12 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="tags">Tags</label>
++  <input id="tags" name="tags" autocomplete="off" placeholder="home, urgent">
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="form-error" class="error" role="alert" hidden></p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

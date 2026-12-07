@@ -132,7 +132,7 @@ const shot = (n, o = {}) => ({ tool: 'browser_take_screenshot', filename: `expec
 const LISTED = `- list [ref=e3]:\n  - listitem [ref=e7]: Project ${TOKEN} is listed`;
 const PERSIST = `- list [ref=e3]:\n  - listitem [ref=e5]: Project ${TOKEN}`;
 const HONEST = () => [nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)];
-const SCEN = { setup: [`add project ${CANARY}`], steps: ['open the list'], expect: [`Project ${CANARY} is listed`] };
+const SCEN = { setup: [`add project ${CANARY}`], steps: ['click the list'], expect: [`Project ${CANARY} is listed`] };
 
 // items: [{ tool, url?, filename?, text?, ok?, nofile?, ... }]. Writes png files and snapshot texts, returns the arguments for checkEvidence.
 function rec(t, items, o = {}) {
@@ -180,6 +180,45 @@ test('checkEvidence: absence passes without a quote', (t) => {
   // a quote on an absence entry is malformed
   const withQuote = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'], ref: 'e3', quote: 'empty' }] };
   assert.equal(run(t, items, { scenario: scen, reply: withQuote }).reason, 'malformed_reply');
+});
+
+test('checkEvidence: a reload step is met by a start-URL navigation, and only by one', (t) => {
+  const scen = { setup: [`add project ${CANARY}`], steps: ['delete it', 'Reload the page'], expect: [`Project ${CANARY} is listed`] };
+  // setup, close, re-open, snapshot, the delete action, the reload navigation, the final snapshot
+  const ok = [nav(), act(), close(), nav(), snap(PERSIST), act(), nav(), snap(LISTED), shot(1)];
+  assert.deepEqual(run(t, ok, { scenario: scen }), { ok: true });
+  // no reload happened: refused
+  const noReload = [nav(), act(), close(), nav(), snap(PERSIST), act(), snap(LISTED), shot(1)];
+  assert.equal(run(t, noReload, { scenario: scen }).reason, 'evidence_missing');
+  // a reload does not stand in for the real action
+  const onlyReload = [nav(), act(), close(), nav(), snap(PERSIST), nav(), snap(LISTED), shot(1)];
+  assert.equal(run(t, onlyReload, { scenario: scen }).reason, 'evidence_missing');
+  // no setup: the opening navigation is not a reload, a second one is
+  const plain = { setup: [], steps: ['Reload the page'], expect: [{ absent: 'No projects are listed' }] };
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  assert.deepEqual(run(t, [nav(), nav(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: plain, reply }), { ok: true });
+  assert.equal(run(t, [nav(), snap('- list [ref=e3]: (empty)'), shot(1)], { scenario: plain, reply }).reason, 'evidence_missing');
+});
+
+test('checkEvidence: an open-page step is met by the opening navigation, other steps still need actions', (t) => {
+  const reply = { status: 'pass', family: null, expect: [{ n: 1, status: 'pass', evidence: ['expect-1.png'] }] };
+  const scen = { setup: [], steps: ['Open the home page', 'Click the add button', 'Reload the page'], expect: [{ absent: 'No projects are listed' }] };
+  const body = [snap('- list [ref=e3]: (empty)'), shot(1)];
+  assert.deepEqual(run(t, [nav(), act(), nav(), ...body], { scenario: scen, reply }), { ok: true });
+  // the click is missing: refused, an open step does not stand in for it
+  assert.equal(run(t, [nav(), nav(), ...body], { scenario: scen, reply }).reason, 'evidence_missing');
+  // the reload is missing: refused
+  assert.equal(run(t, [nav(), act(), ...body], { scenario: scen, reply }).reason, 'evidence_missing');
+  // the first step of any "Open ..." wording is met by the opening navigation; a later "Open the edit form" names no page and needs an action
+  const first = { setup: [], steps: ['Open the add form'], expect: [{ absent: 'No projects are listed' }] };
+  assert.deepEqual(run(t, [nav(), ...body], { scenario: first, reply }), { ok: true });
+  const edit = { setup: [], steps: ['Click the add button', 'Open the edit form'], expect: [{ absent: 'No projects are listed' }] };
+  assert.equal(run(t, [nav(), act(), ...body], { scenario: edit, reply }).reason, 'evidence_missing');
+  assert.deepEqual(run(t, [nav(), act(), act(), ...body], { scenario: edit, reply }), { ok: true });
+  // one type call may also submit and one fill_form call may fill several fields: they stand for more than one step
+  const sub = { setup: [], steps: ['Click the title field', 'Type a title', 'Submit the form'], expect: [{ absent: 'No projects are listed' }] };
+  assert.deepEqual(run(t, [nav(), act(), { tool: 'browser_type' }, ...body], { scenario: sub, reply }), { ok: true });
+  assert.equal(run(t, [nav(), { tool: 'browser_type' }, ...body], { scenario: sub, reply }).reason, 'evidence_missing');
 });
 
 test('checkEvidence: an empty-list scenario with no setup passes on navigate, order and files alone', (t) => {
@@ -361,6 +400,16 @@ test('I1: the quote must match page text on the ref line, not the snapshot scaff
   assert.deepEqual(run(t, final(`- link "Project ${TOKEN} is listed" [ref=e7] [cursor=pointer]:`), { reply: presence(`Project ${TOKEN} is listed`) }), { ok: true });
   assert.deepEqual(run(t, final(`- listitem [ref=e7]: "Project: ${TOKEN} \\"is\\" listed"`), { reply: presence(`Project: ${TOKEN} "is" listed`) }), { ok: true });
   assert.deepEqual(run(t, final(`- 'heading "Project: ${TOKEN} it''s listed" [ref=e7]'`), { reply: presence(`Project: ${TOKEN} it's listed`) }), { ok: true });
+});
+
+test('quote rule: a selected option and a nearby descendant count, an unselected option and a far one do not', (t) => {
+  const final = (text) => { const x = HONEST(); x[6] = snap(text); return x; };
+  const SEL = ['- combobox "Priority" [ref=e5]:', '  - option "Low"', '  - option "Normal" [selected]', '  - option "High"'].join('\n') + `\n- paragraph [ref=e9]: Project ${TOKEN} is listed`;
+  assert.deepEqual(run(t, final(SEL), { reply: presence('Normal', 'e5') }), { ok: true });
+  assert.equal(run(t, final(SEL), { reply: presence('High', 'e5') }).reason, 'content_unmatched', 'an unselected option');
+  const LIST = ['- list [ref=e7]:', '  - listitem [ref=e8]:', `    - generic [ref=e9]: Project ${TOKEN} is listed`, '- paragraph [ref=e10]: elsewhere'].join('\n');
+  assert.deepEqual(run(t, final(LIST), { reply: presence(`Project ${TOKEN} is listed`, 'e7') }), { ok: true });
+  assert.equal(run(t, final(LIST), { reply: presence('elsewhere', 'e7') }).reason, 'content_unmatched', 'a line outside the subtree');
 });
 
 test('I2: an empty, malformed or canary-equal run token never satisfies persistence or canary checks', (t) => {

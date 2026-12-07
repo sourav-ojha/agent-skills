@@ -106,7 +106,9 @@ test('every case patch applies cleanly to a separate copy of the base app', (t) 
 
 test('the fixture scenarios are TEST-ONLY, lint clean against the base specs, approved and bound to the current criteria', () => {
   const features = [...new Set(cases.map((c) => c.feature))].sort();
-  assert.deepEqual(fs.readdirSync(FIXTURE_DIR).filter((f) => f.endsWith('.json')).sort(), features.map((f) => `${f}.json`));
+  // the directory also holds the UI benchmark's fixtures (FEATURE-015 and up, tests/validation/factory-bench-ui.test.mjs)
+  const apiFixtures = fs.readdirSync(FIXTURE_DIR).filter((f) => f.endsWith('.json') && Number(f.match(/\d+/)[0]) <= 14);
+  assert.deepEqual(apiFixtures.sort(), features.map((f) => `${f}.json`));
   for (const f of features) {
     const doc = fixtureDoc(f);
     assert.equal(doc.feature, f);
@@ -216,6 +218,10 @@ test('run.mjs and the bench sources never start claude', () => {
     const text = fs.readFileSync(f, 'utf8');
     assert.doesNotMatch(text, /sessions\.mjs|runSession|['"`]claude['"`]/, `${path.relative(REPO, f)} must not run a claude session`);
   }
+  // the one place a model session can start is the --kind ui evaluator: bench/factory/ui-session.mjs, never reached by the api kind
+  const holders = fs.readdirSync(BENCH).filter((f) => f.endsWith('.mjs') && /sessions\.mjs|runSession/.test(fs.readFileSync(path.join(BENCH, f), 'utf8')));
+  assert.deepEqual(holders, ['ui-session.mjs']);
+  assert.match(fs.readFileSync(RUN, 'utf8'), /ctx\.kind === 'ui' \? uiSeams\(ctx\) : \{\}/, 'uiSeams is only built for a ui run');
 });
 
 test('run.mjs with the default scenarios path (no --scenarios-dir) refuses with the missing-stored-scenarios message', (t) => {

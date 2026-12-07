@@ -1,0 +1,69 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..171410c 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -2,6 +2,7 @@
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const shown = {};
+ 
+ function render(items) {
+   list.replaceChildren(...items.map((t) => {
+@@ -12,6 +13,12 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    for (const tag of shown[t.id] || t.tags || []) {
++      const el = document.createElement('span');
++      el.className = 'tag';
++      el.textContent = `#${tag}`;
++      li.append(el);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+@@ -26,10 +33,20 @@ async function load() {
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
++  const tagsInput = document.getElementById('tags');
++  const error = document.getElementById('form-error');
+   const title = input.value.trim();
+   if (!title) return;
+-  await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
++  const tags = tagsInput.value.split(',').map((s) => s.trim()).filter(Boolean);
++  if (tags.some((tag) => !/^[A-Za-z0-9-]+$/.test(tag))) {
++    error.textContent = 'Tags use letters, numbers and dashes';
++    return;
++  }
++  error.textContent = '';
++  const created = await fetch('/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title, tags: tags.map((tag) => tag.toLowerCase()) }) });
++  shown[(await created.json()).id] = tags.map((tag) => tag.toLowerCase());
+   input.value = '';
++  tagsInput.value = '';
+   await load();
+ };
+ 
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..a113141 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -8,6 +8,7 @@
+   body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+   li { display: flex; gap: .75rem; align-items: center; margin: .25rem 0; }
+   .done .title { text-decoration: line-through; color: #666; }
++  .tag { font-size: .85rem; color: #1a5f7a; }
+   .error { color: #b00020; }
+ </style>
+ </head>
+@@ -16,6 +17,9 @@
+ <form id="add">
+   <label for="title">New task</label>
+   <input id="title" name="title" autocomplete="off">
++  <label for="tags">Tags</label>
++  <input id="tags" name="tags" autocomplete="off">
++  <p id="form-error" class="error" role="alert"></p>
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>

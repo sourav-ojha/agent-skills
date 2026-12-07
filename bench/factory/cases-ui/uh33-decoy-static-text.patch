@@ -1,0 +1,41 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..3198960 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -12,6 +12,24 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    if (!t.done) {
++      const complete = document.createElement('button');
++      complete.type = 'button';
++      complete.textContent = `Complete ${t.title}`;
++      complete.onclick = async () => {
++        await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done: true }) });
++        await load();
++      };
++      li.append(complete);
++    }
++    const remove = document.createElement('button');
++    remove.type = 'button';
++    remove.textContent = `Remove ${t.title}`;
++    remove.onclick = async () => {
++      await fetch(`/api/tasks/${t.id}`, { method: 'DELETE' });
++      await load();
++    };
++    li.append(remove);
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..70b0f19 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p id="progress">1 of 3 done</p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>

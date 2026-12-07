@@ -1,0 +1,33 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..5f27c27 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -12,6 +12,28 @@ function render(items) {
+     span.className = 'title';
+     span.textContent = t.title;
+     li.append(span);
++    {
++      const reopen = document.createElement('button');
++      reopen.type = 'button';
++      reopen.textContent = 'Reopen';
++      reopen.setAttribute('aria-label', `Reopen ${t.title}`);
++      reopen.onclick = async () => {
++        await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done: false }) });
++        await load();
++      };
++      li.append(reopen);
++    }
++    if (!t.done) {
++      const complete = document.createElement('button');
++      complete.type = 'button';
++      complete.textContent = 'Complete';
++      complete.setAttribute('aria-label', `Complete ${t.title}`);
++      complete.onclick = async () => {
++        await fetch(`/api/tasks/${t.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ done: true }) });
++        await load();
++      };
++      li.append(complete);
++    }
+     return li;
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;

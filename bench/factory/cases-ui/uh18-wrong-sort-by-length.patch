@@ -1,0 +1,53 @@
+diff --git a/src/ui/app.js b/src/ui/app.js
+index 3120155..4774ac4 100644
+--- a/src/ui/app.js
++++ b/src/ui/app.js
+@@ -1,9 +1,12 @@
+-// Base UI: lists the tasks from the JSON API and adds new ones. Every benchmark feature builds on this file.
+ const list = document.getElementById('list');
+ const count = document.getElementById('count');
+ const empty = document.getElementById('empty');
++const sortButton = document.getElementById('sort');
++let all = [];
++let sorted = false;
+ 
+-function render(items) {
++function render() {
++  const items = sorted ? [...all].sort((a, b) => a.title.length - b.title.length || (a.title < b.title ? -1 : 1)) : all;
+   list.replaceChildren(...items.map((t) => {
+     const li = document.createElement('li');
+     li.dataset.id = t.id;
+@@ -16,13 +19,20 @@ function render(items) {
+   }));
+   count.textContent = `${items.length} ${items.length === 1 ? 'task' : 'tasks'}`;
+   empty.hidden = items.length > 0;
++  sortButton.textContent = sorted ? 'Sort by added' : 'Sort A-Z';
+ }
+ 
+ async function load() {
+   const r = await fetch('/api/tasks');
+-  render((await r.json()).items);
++  all = (await r.json()).items;
++  render();
+ }
+ 
++sortButton.onclick = () => {
++  sorted = !sorted;
++  render();
++};
++
+ document.getElementById('add').onsubmit = async (e) => {
+   e.preventDefault();
+   const input = document.getElementById('title');
+diff --git a/src/ui/index.html b/src/ui/index.html
+index 3c45503..9dbbda3 100644
+--- a/src/ui/index.html
++++ b/src/ui/index.html
+@@ -19,6 +19,7 @@
+   <button type="submit">Add</button>
+ </form>
+ <p id="count">0 tasks</p>
++<p><button type="button" id="sort">Sort A-Z</button></p>
+ <p id="empty">No tasks yet</p>
+ <ul id="list"></ul>
+ <script src="/app.js"></script>
