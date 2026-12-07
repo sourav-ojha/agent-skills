@@ -122,3 +122,23 @@ test('(h) a legacy config parses as before, with the new keys null', () => {
   assert.deepEqual(errors, []);
   assert.deepEqual(config.app, { setup: null, start: ['npm', 'run', 'dev'], stop: null, base_url: 'http://127.0.0.1:3000', ready: null, logs_dir: null, seed: null, env_example: null, cli: null, ui: null, services: null, migrate: null, processes: null });
 });
+
+test('runtime process env rejects {postgres.owner_url}; migrate and seed accept it', () => {
+  const svc = { postgres: { image: PG, version: '17' } };
+  const e = errs({ services: svc, processes: [proc('a', { env: { D: '{postgres.owner_url}' } })] });
+  assert.ok(has(e, /app\.processes\[0\]\.env\.D.*owner_url.*app\.migrate and app\.seed/), e.join('\n'));
+  assert.ok(has(errs({ services: svc, processes: [proc('a', { start: ['x', '{postgres.owner_url}'] })] }), /owner_url/));
+  const own = { DATABASE_URL: '{postgres.owner_url}' };
+  assert.deepEqual(errs({ services: svc, migrate: { argv: ['m'], env: own }, seed: { argv: ['s'], env: own } }), []);
+  assert.deepEqual(errs({ services: svc, processes: [proc('a', { env: { D: '{postgres.app_url}' } })] }), []);
+});
+
+test('the spec example config parses with no errors', async () => {
+  const fs = await import('node:fs');
+  const spec = fs.readFileSync(path.join(REPO, 'docs', 'factory', 'specs', 'phase-1c-infra-sandbox.md'), 'utf8');
+  const m = /### Config[\s\S]*?```json\n([\s\S]*?)\n```/.exec(spec);
+  assert.ok(m, 'example block not found in the spec');
+  const { config, errors } = parseConfig(JSON.parse(`{${m[1]}}`));
+  assert.deepEqual(errors, []);
+  assert.equal(config.app.processes.find((p) => p.entry).name, 'web');
+});

@@ -66,6 +66,7 @@ function checkRefs(str, at, errs, scope) {
   for (const ref of placeholderRefs(str)) {
     if (!isKnownRef(ref)) { errs.push(`${at}: unknown placeholder {${ref}} (allowed: {port} inside a process, {process.NAME.url}, {postgres.owner_url}, {postgres.app_url}, {redis.url}; write {{ and }} for literal braces)`); continue; }
     if (ref === 'port') { if (!scope.port) errs.push(`${at}: {port} is only valid inside a process`); continue; }
+    if (ref === 'postgres.owner_url' && scope.noOwner) { errs.push(`${at}: {postgres.owner_url} is only for app.migrate and app.seed; a runtime process gets {postgres.app_url}`); continue; }
     const [head, a] = ref.split('.');
     if (head === 'process') { if (!scope.processes || !scope.processes.has(a)) errs.push(`${at}: {${ref}} names no process available here`); }
     else if (!scope[head]) errs.push(`${at}: {${ref}} needs app.services.${head}`);
@@ -136,7 +137,7 @@ function parseProcesses(v, services, errs) {
       if (seen.has(p.name)) errs.push(`${at}.name: duplicate process name "${p.name}"`);
       seen.add(p.name); o.name = p.name;
     } else errs.push(`${at}.name: lower-case letters, digits, "-" or "_", starting with a letter, up to 32 characters`);
-    const scope = { port: true, processes: names, postgres: !!services?.postgres, redis: !!services?.redis };
+    const scope = { port: true, noOwner: true, processes: names, postgres: !!services?.postgres, redis: !!services?.redis };
     if (p.start === undefined) errs.push(`${at}.start: required, an argument list such as ["npm","start"]`);
     else { const l = strList(p.start, `${at}.start`, errs, 30); if (l.length) { l.forEach((a, j) => checkRefs(a, `${at}.start[${j}]`, errs, scope)); o.start = l; } else errs.push(`${at}.start: an argument list such as ["npm","start"]`); }
     if (p.ready === undefined) errs.push(`${at}.ready: required, an object with exactly one of "url" or "log_pattern"`);

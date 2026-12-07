@@ -63,7 +63,10 @@ Phase 1c lets the driver provision throwaway infrastructure per verification run
 ```json
 "app": {
   "setup": ["pnpm", "install", "--frozen-lockfile"],
-  "services": { "postgres": { "version": "17", "extensions": ["pgcrypto", "uuid-ossp"] }, "redis": { "version": "7" } },
+  "services": {
+    "postgres": { "image": "postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000", "version": "17", "extensions": ["pgcrypto", "uuid-ossp"] },
+    "redis": { "image": "redis@sha256:0000000000000000000000000000000000000000000000000000000000000000", "version": "7" }
+  },
   "migrate": { "argv": ["pnpm", "--filter", "@offenflow/db", "migrate"], "env": { "DATABASE_URL": "{postgres.owner_url}" } },
   "seed": { "argv": ["pnpm", "--filter", "@offenflow/db", "seed:test"], "env": { "DATABASE_URL": "{postgres.owner_url}" } },
   "processes": [
