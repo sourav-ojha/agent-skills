@@ -21,7 +21,7 @@ import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/cri
 import { loadScenarios, scenariosHash, isCurrentApproved } from './lib/scenarios.mjs';
 import { checkDiff, classify, holdReason } from './lib/antigaming.mjs';
 import { gitSafeOpts, verifyGitConfig, checkRepoMetadata, checkNoReplaceRefs, checkNoHooks, GIT_SAFE_FLAGS } from './lib/gitsafe.mjs';
-import { runChecks, makeCtx, computeLevel, fixItem, needsFix, CHECKS } from './lib/readiness.mjs';
+import { runChecks, makeCtx, computeLevel, fixItem, needsFix, ALL_CHECKS } from './lib/readiness.mjs';
 import { inspect } from './lib/lock.mjs';
 import { runConfigCommand, SUBCOMMANDS } from './lib/configcmd.mjs';
 
@@ -297,7 +297,7 @@ async function readinessGate(config, nameWithOwner, base) {
   const level = Math.min(computeLevel(merged, cliOnlyOf(config)), doc.level); // the re-run can only lower the stored level, never raise it
   if (level < min) {
     const st = new Map(merged.map((r) => [r.id, r]));
-    const fixes = CHECKS.filter((c) => needsFix(c, st)).map((c) => fixItem(c.id, st.get(c.id)));
+    const fixes = ALL_CHECKS.filter((c) => needsFix(c, st)).map((c) => fixItem(c.id, st.get(c.id)));
     return { refuse: `readiness level ${level} is below the required ${min}; fix these and run "deliver readiness" again:${fixList(fixes)}` };
   }
   return { level };
@@ -453,7 +453,7 @@ C.readiness = async () => {
   }
   const level = computeLevel(results, cliOnlyOf(runConfig));
   const status = new Map(results.map((r) => [r.id, r]));
-  const fixes = CHECKS.filter((c) => needsFix(c, status)).map((c) => fixItem(c.id, status.get(c.id)));
+  const fixes = ALL_CHECKS.filter((c) => needsFix(c, status)).map((c) => fixItem(c.id, status.get(c.id)));
   const doc = { helper_version: HELPER_VERSION, base, base_sha: sha.out, config_hash: configHash, level, results, fixes, at: new Date().toISOString() };
   const where = path.join(factoryHome(), 'readiness', `${repoKey(repo.nameWithOwner)}.json`);
   writeJsonAtomic(where, doc);

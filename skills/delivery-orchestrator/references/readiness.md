@@ -13,7 +13,7 @@ Command checks (C3, C6 to C10) run in a temporary worktree of the base tip, remo
 
 ## Checks
 
-Status is `pass`, `fail`, `skip` (the config key is absent) or `unstable`. Every non-`pass` level check (C1 to C10, except a skipped C10) adds a fix item; the advisory A1 gets none. C2 reports a missing `gh` login for `github.account` as a `fail` with the reason; it does not stop the run.
+Status is `pass`, `fail`, `skip` (the config key is absent) or `unstable`. Every non-`pass` level check (C1 to C14, except a skipped C10 and skipped C11 to C14) adds a fix item; the advisory A1 gets none. C2 reports a missing `gh` login for `github.account` as a `fail` with the reason; it does not stop the run.
 
 | ID | Level | Check | Passes when |
 |---|---|---|---|
@@ -27,6 +27,10 @@ Status is `pass`, `fail`, `skip` (the config key is absent) or `unstable`. Every
 | C8 | 4 | Seed | `app.seed` exits 0, or no seed is declared and the app reaches ready with `app.env_example` alone |
 | C9 | 4 | CLI runs | `app.cli` is set: `app.setup`, then `app.cli.command` with no arguments in an empty folder (own `HOME` and `TMPDIR`, no stdin) exits with any exit code within `app.cli.timeout_s`, and no process it started is left running. `skip` when `app.cli` is not set |
 | C10 | 4 | UI page loads | `app.ui` is set: while the app is up (inside the C6 start), `GET app.base_url` + `app.ui.entry`, following at most 3 redirects that stay on the same origin, passes on a 2xx with `content-type: text/html`. `skip` when `app.ui` is not set or the app did not become ready |
+| C11 | 4 | Services ready | `app.services` is set: the Docker daemon answers and every image in `app.services` is present locally by its pinned digest (never pulled here). Fix: start Docker, run `deliver prepare` |
+| C12 | 4 | Migration idempotent | `app.services.postgres` is set: `app.migrate` (given the owner URL only) exits 0 twice in a row against one scratch database. `fail` when postgres is set but `app.migrate` is not. Fix: make the migration idempotent; a migration that runs `CREATE EXTENSION` fails because only the driver may, so list the extension in `app.services.postgres.extensions` instead. `skip` without a postgres service |
+| C13 | 4 | No literal port | no `app.processes[].start` (or legacy `app.start`) argument carries a literal port: an explicit number after `--port`, `-p`, `--listen`, `--bind` and the like (also `--port=3000`, `-p3000`), a `PORT=3000` element, or `localhost:3000`, `127.0.0.1:3000`, `0.0.0.0:3000`, `[::1]:3000`. `{port}` and port 0 are fine. Fix: read the `PORT` environment variable or use `{port}` |
+| C14 | 4 | Ready with providers stubbed | scratch services are started, `app.migrate` and `app.seed` run, then every process starts in dependency order with the service URLs and the allowlisted environment (`app.env_example` only, no credentials) and becomes ready; afterwards nothing listens on the process ports. Fix: stub storage, mail and error reporting through env |
 | A1 | advisory | Branch protection | protection or a ruleset on the base lists required checks (`pass`, `fail` or `unknown` when the plan or token cannot read it). Never part of the level |
 
 ## Levels
@@ -35,6 +39,10 @@ The level is the highest L such that every check at levels 1..L is `pass` (`skip
 - **C9 `skip`** (no `app.cli`) and **C10 `skip`** (no `app.ui`) do not block level 4. A failed C10 gives level 3.
 - **A CLI-only project** (`app.cli` set, `app.start` not set): C6, C7 and C8 may be `skip` when C9 passes, so a command-line tool can reach level 4 with no startable app. `deliver readiness` and the merge gate apply this from the reviewed config.
 - **Both set**: C6 to C9 must all pass.
+
+- **C11 to C14 apply only when `app.services` is configured.** Without it they are not applicable: a full run does not report them (asked for by id they are `skip`), they never block level 4 and the level is exactly what it was. With it, each must be `pass` for level 4. If C11 fails, C12 and C14 are reported `fail` ("not run") rather than attempted. C12 and C14 start their own scratch containers (label `factory.run`, run id `readiness-<random>`), always removed afterwards, and a failure is retried once like the other command checks.
+
+C11 to C14 run unsandboxed like C6 to C9, so C14 shows the app starts with the services and without outside credentials; it cannot prove "no outbound network": a verification run adds the sandbox with only the run's own ports.
 
 C9 runs unsandboxed, like C6 to C8: it runs reviewed base code, but with your user's permissions. It proves the command starts and ends under a clean environment, not that it behaves; a verification run adds the sandbox and no network.
 

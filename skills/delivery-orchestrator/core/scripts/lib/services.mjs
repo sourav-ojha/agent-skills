@@ -290,6 +290,21 @@ export async function prepareImages({ config, docker } = {}) {
   return { pulled, present };
 }
 
+// Read-only counterpart of prepareImages for readiness (C11): which configured images are NOT present locally by digest. Never pulls.
+// Returns [{ service, image }]; throws InfraFault when docker cannot answer for an image other than "no such image".
+export async function missingImages({ config, docker } = {}) {
+  if (typeof docker !== 'function') throw new Error('missingImages: docker seam required');
+  const redact = redactor([]);
+  const out = [];
+  for (const [service, spec] of Object.entries(config?.app?.services || {})) {
+    const image = spec?.image;
+    if (typeof image !== 'string' || !DIGEST_IMAGE.test(image)) throw new Error('missingImages: every image must be pinned by digest (name@sha256:<64 hex>)');
+    const l = await repoDigests(docker, image, redact);
+    if (!(Array.isArray(l) && l.some((d) => d.endsWith(`@${DIGEST_OF(image)}`)))) out.push({ service, image });
+  }
+  return out;
+}
+
 // ---- startup sweep (spec "Per-run lifecycle" step 1) ----------------------------------------------------------------------------
 // Removes what a dead run left behind: containers (and dangling volumes) carrying the factory.run label whose run is not live per
 // isLive(runId). Only labeled objects are ever listed or touched: other people's containers on this machine are never named to docker.
