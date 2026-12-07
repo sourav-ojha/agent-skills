@@ -37,7 +37,8 @@ import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAsse
 import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
 import { browserStatus, checkBrowserTools, probedToolsSha, browserServerArgv, browserProfileText } from './browser.mjs';
 import { runSession, materialiseSettings, MCP_TOOL_PREFIX } from './sessions.mjs';
-import { isLocalUrl, cliCommandProblem } from './config.mjs';
+import { cliCommandProblem } from './config.mjs';
+import { infraPlan, UiConfigError } from './infraplan.mjs';
 import { FEATURE_ID } from './queue.mjs';
 import { factoryHome, repoKey as repoKeyOf } from './factoryhome.mjs';
 
@@ -165,34 +166,9 @@ const DEFAULT_SEAMS = {
 };
 
 const isArgv = (a) => Array.isArray(a) && a.length > 0 && a.every((x) => typeof x === 'string' && x !== '');
-const pin127 = (url) => { const u = new URL(url); if (u.hostname === 'localhost') u.hostname = '127.0.0.1'; return u.toString(); };
 
-// The app plan from the BASE config. Throws on anything the sandbox network rule cannot honour.
-function appPlan(config, { ui = false } = {}) {
-  const a = config?.app;
-  if (!a || typeof a !== 'object') throw new Error('config.app is required for verification');
-  if (!isArgv(a.start)) throw new Error('app.start is required for verification');
-  for (const k of ['setup', 'seed', 'stop']) if (a[k] != null && !isArgv(a[k])) throw new Error(`app.${k} must be an argument list`);
-  if (!isLocalUrl(a.base_url)) throw new Error('app.base_url must be http://localhost:<port> or http://127.0.0.1:<port> for verification');
-  const port = proc.portOf(a.base_url);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('app.base_url has no usable port');
-  const r = a.ready;
-  if (!r || typeof r !== 'object' || (!r.url && !r.log_pattern)) throw new Error('app.ready is required for verification');
-  let ready = { ...r };
-  if (r.url !== undefined) {
-    if (!isLocalUrl(r.url)) throw new Error('app.ready.url must be a local http URL');
-    if (proc.portOf(r.url) !== port) throw new Error('app.ready.url must use the same port as app.base_url (the sandbox opens that port only)');
-    ready = { ...r, url: pin127(r.url) }; // the driver's own readiness probe must not reach an impostor on ::1
-  }
-  let uiPlan = null;
-  if (ui) {
-    if (!a.ui || typeof a.ui !== 'object' || typeof a.ui.entry !== 'string' || !a.ui.entry.startsWith('/')) throw new UiConfigError('app.ui is required to verify ui scenarios');
-    // U53: one origin string for --allowed-origins, the tap's origin check and the start URL: base_url with localhost pinned.
-    uiPlan = { entry: a.ui.entry, origin: new URL(pin127(a.base_url)).origin };
-  }
-  return { kind: 'api', setup: a.setup ?? null, seed: a.seed ?? null, stop: a.stop ?? null, start: a.start, baseUrl: a.base_url, port, ready, envExample: a.env_example ?? null, ui: uiPlan };
-}
-class UiConfigError extends Error {}
+// The app plan from the BASE config (lib/infraplan.mjs): legacy app.start + base_url, or app.processes. Throws on anything the sandbox network rule cannot honour.
+const appPlan = (config, o = {}) => infraPlan(config, o);
 
 // The cli plan from the BASE config: only app.cli (+ optional app.setup and app.env_example) is needed; app.start, base_url, ready,
 // seed and stop are not used for a cli set (a configured app.seed is ignored: there is no app to seed). Throws when unusable.

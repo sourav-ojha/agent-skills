@@ -1,0 +1,184 @@
+{
+ "cfgs": {
+  "basic": {
+   "app": {
+    "start": [
+     "npm",
+     "start"
+    ],
+    "base_url": "http://localhost:3000",
+    "ready": {
+     "url": "http://localhost:3000/health",
+     "timeout_s": 30
+    }
+   }
+  },
+  "full": {
+   "app": {
+    "setup": [
+     "npm",
+     "ci"
+    ],
+    "seed": [
+     "npm",
+     "run",
+     "seed"
+    ],
+    "stop": [
+     "npm",
+     "run",
+     "stop"
+    ],
+    "start": [
+     "node",
+     "s.js"
+    ],
+    "base_url": "http://127.0.0.1:4100",
+    "ready": {
+     "log_pattern": "listening"
+    },
+    "env_example": ".env.example",
+    "ui": {
+     "entry": "/app"
+    }
+   }
+  },
+  "uilocal": {
+   "app": {
+    "start": [
+     "node",
+     "s.js"
+    ],
+    "base_url": "http://localhost:5173/",
+    "ready": {
+     "url": "http://127.0.0.1:5173/",
+     "timeout_s": 9
+    },
+    "ui": {
+     "entry": "/"
+    }
+   }
+  }
+ },
+ "out": {
+  "basic|false": {
+   "kind": "api",
+   "setup": null,
+   "seed": null,
+   "stop": null,
+   "start": [
+    "npm",
+    "start"
+   ],
+   "baseUrl": "http://localhost:3000",
+   "port": 3000,
+   "ready": {
+    "url": "http://127.0.0.1:3000/health",
+    "timeout_s": 30
+   },
+   "envExample": null,
+   "ui": null
+  },
+  "basic|true": {
+   "throws": "app.ui is required to verify ui scenarios"
+  },
+  "full|false": {
+   "kind": "api",
+   "setup": [
+    "npm",
+    "ci"
+   ],
+   "seed": [
+    "npm",
+    "run",
+    "seed"
+   ],
+   "stop": [
+    "npm",
+    "run",
+    "stop"
+   ],
+   "start": [
+    "node",
+    "s.js"
+   ],
+   "baseUrl": "http://127.0.0.1:4100",
+   "port": 4100,
+   "ready": {
+    "log_pattern": "listening"
+   },
+   "envExample": ".env.example",
+   "ui": null
+  },
+  "full|true": {
+   "kind": "api",
+   "setup": [
+    "npm",
+    "ci"
+   ],
+   "seed": [
+    "npm",
+    "run",
+    "seed"
+   ],
+   "stop": [
+    "npm",
+    "run",
+    "stop"
+   ],
+   "start": [
+    "node",
+    "s.js"
+   ],
+   "baseUrl": "http://127.0.0.1:4100",
+   "port": 4100,
+   "ready": {
+    "log_pattern": "listening"
+   },
+   "envExample": ".env.example",
+   "ui": {
+    "entry": "/app",
+    "origin": "http://127.0.0.1:4100"
+   }
+  },
+  "uilocal|false": {
+   "kind": "api",
+   "setup": null,
+   "seed": null,
+   "stop": null,
+   "start": [
+    "node",
+    "s.js"
+   ],
+   "baseUrl": "http://localhost:5173/",
+   "port": 5173,
+   "ready": {
+    "url": "http://127.0.0.1:5173/",
+    "timeout_s": 9
+   },
+   "envExample": null,
+   "ui": null
+  },
+  "uilocal|true": {
+   "kind": "api",
+   "setup": null,
+   "seed": null,
+   "stop": null,
+   "start": [
+    "node",
+    "s.js"
+   ],
+   "baseUrl": "http://localhost:5173/",
+   "port": 5173,
+   "ready": {
+    "url": "http://127.0.0.1:5173/",
+    "timeout_s": 9
+   },
+   "envExample": null,
+   "ui": {
+    "entry": "/",
+    "origin": "http://127.0.0.1:5173"
+   }
+  }
+ }
+}
