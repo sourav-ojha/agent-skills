@@ -54,7 +54,12 @@ export function parseAnswer(e, text, current) {
       const n = /^(\d+(\.\d+)?|\.\d+)$/.test(t) ? Number(t) : NaN;
       return Number.isFinite(n) && n >= e.min && n <= e.max ? set(n) : bad(`must be a number, ${e.min} to ${e.max}`);
     }
+    case 'json': {
+      if (t.startsWith('{') || t.startsWith('[')) { try { return set(JSON.parse(t)); } catch (x) { return bad(`not valid JSON: ${x.message}`); } }
+      return bad('give a JSON value on one line');
+    }
     case 'argv': case 'list': {
+      if (t.startsWith('{') && e.path === 'app.seed') { try { const v = JSON.parse(t); return v && typeof v === 'object' && !Array.isArray(v) ? set(v) : bad('expected a JSON object'); } catch (x) { return bad(`not a JSON object: ${x.message}`); } }
       if (t.startsWith('[')) {
         let v;
         try { v = JSON.parse(t); } catch (x) { return bad(`not a JSON array: ${x.message}`); }
@@ -90,7 +95,7 @@ export function parseAnswer(e, text, current) {
 }
 
 const shown = (v) => (v === undefined ? 'not set' : typeof v === 'string' ? v : JSON.stringify(v));
-const HINT = { cli: () => 'one-line JSON object, e.g. {"command":["node","./src/cli.ts"]}', enum: (e) => `1-${e.values.length} choose`, bool: () => '1 true  2 false  choose', int: (e) => `${e.min}-${e.max}`, number: (e) => `${e.min}-${e.max}, fractions allowed`, url: () => 'port number', ready: () => '1-2 choose', 'object-null': (e) => `Enable ${e.path} checks? y/n`, argv: () => '+ item  - item  or JSON array', list: () => '+ item  - item  or JSON array', local_checks: () => 'JSON array  clear' };
+const HINT = { json: () => 'one-line JSON', cli: () => 'one-line JSON object, e.g. {"command":["node","./src/cli.ts"]}', enum: (e) => `1-${e.values.length} choose`, bool: () => '1 true  2 false  choose', int: (e) => `${e.min}-${e.max}`, number: (e) => `${e.min}-${e.max}, fractions allowed`, url: () => 'port number', ready: () => '1-2 choose', 'object-null': (e) => `Enable ${e.path} checks? y/n`, argv: () => '+ item  - item  or JSON array', list: () => '+ item  - item  or JSON array', local_checks: () => 'JSON array  clear' };
 
 // The prompt text for one key (the typed line is read separately).
 export function renderPrompt(e, current) {

@@ -2,6 +2,7 @@
 // Every key is validated; an unknown key is an error, so a typo can never silently weaken a rule.
 import { FEATURE_ID } from './queue.mjs';
 import { validUiPath } from './criteria.mjs';
+import { placeholderRefs, isKnownRef, resolvePlaceholders } from './placeholders.mjs';
 
 export const CONFIG_PATH = '.product/delivery.json';
 export const DEFAULT_PROTECTED = ['main', 'master', 'prod', 'production', 'release/*', 'release-*'];
@@ -46,11 +47,150 @@ export function defaults() {
     hold_paths: [],
     limits: { max_fix_rounds: 2, max_failures: 2, ci_budget_s: 1800 },
     implementer_notes: '',
-    app: { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null, cli: null, ui: null },
+    app: { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null, cli: null, ui: null, services: null, migrate: null, processes: null },
     tests: { setup: null, all: null, timeout_s: 900 },
     readiness: null, // null = not opted in
     verification: { required: false, scenario_approval: 'auto', session_timeout_s: { builder: 1800, author: 900, evaluator: 900 }, max_turns: { builder: 200, author: 40, evaluator: 60 }, model: { builder: null, author: null, evaluator: null }, test_globs: [] },
   };
+}
+
+
+// ---- Phase 1c: services, migrate/seed phases and processes ----
+const DIGEST_IMAGE = /^[a-z0-9][a-z0-9._/-]{0,199}@sha256:[0-9a-f]{64}$/;
+const SERVICE_KEYS = { postgres: ['image', 'version', 'extensions'], redis: ['image', 'version'] };
+const PROC_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+// Check every placeholder in one string. scope: { port, processes: Set|null, postgres, redis } says what may be referenced here.
+function checkRefs(str, at, errs, scope) {
+  for (const ref of placeholderRefs(str)) {
+    if (!isKnownRef(ref)) { errs.push(`${at}: unknown placeholder {${ref}} (allowed: {port} inside a process, {process.NAME.url}, {postgres.owner_url}, {postgres.app_url}, {redis.url}; write {{ and }} for literal braces)`); continue; }
+    if (ref === 'port') { if (!scope.port) errs.push(`${at}: {port} is only valid inside a process`); continue; }
+    const [head, a] = ref.split('.');
+    if (head === 'process') { if (!scope.processes || !scope.processes.has(a)) errs.push(`${at}: {${ref}} names no process available here`); }
+    else if (!scope[head]) errs.push(`${at}: {${ref}} needs app.services.${head}`);
+  }
+}
+
+function envMap(v, at, errs, scope) {
+  if (!isObj(v) || Object.keys(v).length > 50) { errs.push(`${at}: expected an object of up to 50 NAME: "value" strings`); return null; }
+  const out = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (!ENV_NAME.test(k)) { errs.push(`${at}: "${k}" is not a valid environment variable name`); continue; }
+    if (typeof x !== 'string' || x.length > 1000 || /[\u0000-\u001f]/.test(x)) { errs.push(`${at}.${k}: expected a short string`); continue; }
+    checkRefs(x, `${at}.${k}`, errs, scope);
+    out[k] = x;
+  }
+  return out;
+}
+
+// app.migrate, and app.seed in its object form: { argv, env? }. Both run before any process starts, so only service URLs are valid.
+function phaseCmd(v, at, errs, scope) {
+  if (!isObj(v)) { errs.push(`${at}: expected an object such as {"argv":["npm","run","migrate"],"env":{}}`); return null; }
+  keys(v, ['argv', 'env'], at, errs);
+  const argv = strList(v.argv, `${at}.argv`, errs, 30);
+  if (!argv.length) { errs.push(`${at}.argv: an argument list such as ["npm","run","migrate"]`); return null; }
+  argv.forEach((a, i) => checkRefs(a, `${at}.argv[${i}]`, errs, scope));
+  const out = { argv };
+  if (v.env !== undefined) { const env = envMap(v.env, `${at}.env`, errs, scope); if (env) out.env = env; }
+  return out;
+}
+
+function parseServices(v, errs) {
+  if (!isObj(v)) { errs.push('app.services: expected an object such as {"postgres":{"image":"postgres@sha256:...","version":"17"}}'); return null; }
+  keys(v, Object.keys(SERVICE_KEYS), 'app.services', errs);
+  const out = {};
+  for (const name of Object.keys(SERVICE_KEYS)) {
+    if (v[name] === undefined) continue;
+    const at = `app.services.${name}`;
+    const s = v[name];
+    if (!isObj(s)) { errs.push(`${at}: expected an object`); continue; }
+    keys(s, SERVICE_KEYS[name], at, errs);
+    const o = {};
+    if (typeof s.image === 'string' && DIGEST_IMAGE.test(s.image)) o.image = s.image;
+    else errs.push(`${at}.image: an image pinned by digest, name@sha256:<64 hex digits> (a tag such as postgres:17 can be re-pointed, so it is not accepted)`);
+    if (typeof s.version === 'string' && /^[0-9][0-9A-Za-z.-]{0,19}$/.test(s.version)) o.version = s.version;
+    else errs.push(`${at}.version: the major version as a string, such as "17"`);
+    if (s.extensions !== undefined) {
+      if (name !== 'postgres') errs.push(`${at}.extensions: only postgres has extensions`);
+      else if (!Array.isArray(s.extensions) || s.extensions.length > 20 || s.extensions.some((x) => typeof x !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(x))) errs.push(`${at}.extensions: a list of up to 20 extension names`);
+      else o.extensions = [...s.extensions];
+    }
+    out[name] = o;
+  }
+  return out;
+}
+
+function parseProcesses(v, services, errs) {
+  if (!Array.isArray(v) || !v.length || v.length > 10) { errs.push('app.processes: a list of 1-10 process objects'); return null; }
+  const names = new Set();
+  v.forEach((p) => { if (isObj(p) && typeof p.name === 'string' && PROC_NAME.test(p.name)) names.add(p.name); });
+  const seen = new Set();
+  const out = [];
+  v.forEach((p, i) => {
+    const at = `app.processes[${i}]`;
+    if (!isObj(p)) { errs.push(`${at}: expected an object`); return; }
+    keys(p, ['name', 'start', 'ready', 'env', 'depends_on', 'connects', 'entry'], at, errs);
+    const o = {};
+    if (typeof p.name === 'string' && PROC_NAME.test(p.name)) {
+      if (seen.has(p.name)) errs.push(`${at}.name: duplicate process name "${p.name}"`);
+      seen.add(p.name); o.name = p.name;
+    } else errs.push(`${at}.name: lower-case letters, digits, "-" or "_", starting with a letter, up to 32 characters`);
+    const scope = { port: true, processes: names, postgres: !!services?.postgres, redis: !!services?.redis };
+    if (p.start === undefined) errs.push(`${at}.start: required, an argument list such as ["npm","start"]`);
+    else { const l = strList(p.start, `${at}.start`, errs, 30); if (l.length) { l.forEach((a, j) => checkRefs(a, `${at}.start[${j}]`, errs, scope)); o.start = l; } else errs.push(`${at}.start: an argument list such as ["npm","start"]`); }
+    if (p.ready === undefined) errs.push(`${at}.ready: required, an object with exactly one of "url" or "log_pattern"`);
+    else if (!isObj(p.ready)) errs.push(`${at}.ready: expected an object`);
+    else {
+      const r = p.ready;
+      keys(r, ['url', 'log_pattern', 'timeout_s'], `${at}.ready`, errs);
+      const t = r.timeout_s === undefined ? 120 : r.timeout_s;
+      const tOk = Number.isInteger(t) && t >= 1 && t <= 600;
+      if (!tOk) errs.push(`${at}.ready.timeout_s: an integer 1-600`);
+      if ((r.url === undefined) === (r.log_pattern === undefined)) errs.push(`${at}.ready: exactly one of "url" or "log_pattern"`);
+      else if (r.url !== undefined) {
+        let ok = false;
+        if (typeof r.url === 'string') { try { ok = isLocalUrl(resolvePlaceholders(r.url, { port: 1 })); } catch { ok = false; } }
+        if (ok && tOk) o.ready = { url: r.url, timeout_s: t };
+        else if (!ok) errs.push(`${at}.ready.url: http://127.0.0.1:{port}/path (a local http URL; {port} is the process's own port)`);
+      } else {
+        let ok = typeof r.log_pattern === 'string' && r.log_pattern.length > 0 && r.log_pattern.length <= 200;
+        if (ok) { try { new RegExp(r.log_pattern); } catch { ok = false; } }
+        if (ok && tOk) o.ready = { log_pattern: r.log_pattern, timeout_s: t };
+        else if (!ok) errs.push(`${at}.ready.log_pattern: a valid regular expression up to 200 characters`);
+      }
+    }
+    if (p.env !== undefined) { const env = envMap(p.env, `${at}.env`, errs, scope); if (env) o.env = env; }
+    if (p.depends_on !== undefined) {
+      const l = strList(p.depends_on, `${at}.depends_on`, errs, 10);
+      for (const d of l) if (!names.has(d)) errs.push(`${at}.depends_on: "${d}" is not a process name`);
+      o.depends_on = l;
+    }
+    if (p.connects !== undefined) {
+      const l = strList(p.connects, `${at}.connects`, errs, 10);
+      for (const c of l) if (!names.has(c) && !(c === 'postgres' && services?.postgres) && !(c === 'redis' && services?.redis)) errs.push(`${at}.connects: "${c}" is neither a process name nor a configured service`);
+      o.connects = l;
+    }
+    if (p.entry !== undefined) { if (typeof p.entry === 'boolean') o.entry = p.entry; else errs.push(`${at}.entry: true or false`); }
+    out.push(o);
+  });
+  // depends_on must be acyclic (and not self-referencing)
+  const deps = new Map(out.filter((p) => p.name).map((p) => [p.name, p.depends_on || []]));
+  const state = new Map();
+  const visit = (n, trail) => {
+    if (state.get(n) === 2) return;
+    if (state.get(n) === 1) { errs.push(`app.processes: depends_on forms a cycle (${[...trail.slice(trail.indexOf(n)), n].join(' -> ')})`); return; }
+    state.set(n, 1);
+    for (const d of deps.get(n) || []) if (deps.has(d)) visit(d, [...trail, n]);
+    state.set(n, 2);
+  };
+  for (const n of deps.keys()) visit(n, []);
+  // Entry: a single process is implicitly the entry; several need exactly one marked.
+  const marked = out.filter((p) => p.entry === true).length;
+  if (out.length === 1) { if (out[0].entry === false) errs.push('app.processes: a single process is the entry; it cannot be entry:false'); out[0].entry = true; }
+  else if (marked !== 1) errs.push(`app.processes: exactly one process must have "entry": true (found ${marked})`);
+  else out.forEach((p) => { p.entry = p.entry === true; });
+  return out;
 }
 
 // Returns { config, errors }. `raw` is the parsed JSON (or undefined when there is no file).
@@ -151,7 +291,19 @@ export function parseConfig(raw) {
     if (!isObj(raw.app)) errs.push('app: expected an object');
     else {
       keys(raw.app, Object.keys(cfg.app), 'app', errs);
-      for (const k of ['setup', 'start', 'stop', 'seed']) if (raw.app[k] !== undefined && raw.app[k] !== null) { const l = strList(raw.app[k], `app.${k}`, errs, 30); if (!l.length) errs.push(`app.${k}: an argument list such as ["npm","run","dev"]`); else cfg.app[k] = l; }
+      for (const k of ['setup', 'start', 'stop']) if (raw.app[k] !== undefined && raw.app[k] !== null) { const l = strList(raw.app[k], `app.${k}`, errs, 30); if (!l.length) errs.push(`app.${k}: an argument list such as ["npm","run","dev"]`); else cfg.app[k] = l; }
+      if (raw.app.services !== undefined && raw.app.services !== null) { const sv = parseServices(raw.app.services, errs); if (sv) cfg.app.services = sv; }
+      const services = isObj(raw.app.services) ? raw.app.services : null;
+      const phaseScope = { port: false, processes: null, postgres: !!services?.postgres, redis: !!services?.redis };
+      if (raw.app.migrate !== undefined && raw.app.migrate !== null) { const m = phaseCmd(raw.app.migrate, 'app.migrate', errs, { ...phaseScope, redis: false }); if (m) cfg.app.migrate = m; }
+      if (raw.app.seed !== undefined && raw.app.seed !== null) {
+        if (Array.isArray(raw.app.seed)) { const l = strList(raw.app.seed, 'app.seed', errs, 30); if (!l.length) errs.push('app.seed: an argument list such as ["npm","run","seed"], or {"argv":[...],"env":{...}}'); else cfg.app.seed = l; }
+        else { const sd = phaseCmd(raw.app.seed, 'app.seed', errs, phaseScope); if (sd) cfg.app.seed = sd; }
+      }
+      if (raw.app.processes !== undefined && raw.app.processes !== null) {
+        if (raw.app.start !== undefined && raw.app.start !== null) errs.push('app.start and app.processes cannot both be set; use processes for a multi-process app');
+        const ps = parseProcesses(raw.app.processes, services, errs); if (ps) cfg.app.processes = ps;
+      }
       if (raw.app.cli !== undefined && raw.app.cli !== null) {
         const c = raw.app.cli;
         if (!isObj(c)) errs.push('app.cli: expected an object such as {"command":["node","./src/cli.ts"]}');
