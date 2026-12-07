@@ -214,15 +214,50 @@ function networkRules(network, tmp) {
     // Connect to localhost:<port> only; bind/listen (network-inbound) on that port only. No DNS, no other port, no other host.
     return ['(deny network*)', `(allow network-outbound (remote ip "localhost:${port}"))`, `(allow network-bind network-inbound (local ip "localhost:${port}"))`];
   }
-  if (network && typeof network === 'object' && Object.keys(network).length === 1 && 'connectPort' in network) {
-    const port = network.connectPort;
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`connectPort must be an integer 1-65535: ${port}`);
-    // The browser role: outbound to localhost:<port> only (no bind, no inbound on IP, no DNS), and unix sockets inside the run temp only.
-    return ['(deny network*)', `(allow network-outbound (remote ip "localhost:${port}"))`,
+  if (isObj(network) && 'localhostPorts' in network) {
+    if ('localhostPort' in network) throw new Error('network: localhostPorts and localhostPort cannot be combined; use { localhostPorts: { bind, connect } } alone');
+    if (Object.keys(network).length !== 1) throw new Error(`network { localhostPorts } takes no other key: ${JSON.stringify(network)}`);
+    const lp = network.localhostPorts;
+    if (!isObj(lp) || Object.keys(lp).sort().join(',') !== 'bind,connect') throw new Error(`localhostPorts must be { bind: number[], connect: number[] }: ${JSON.stringify(lp)}`);
+    const bind = portList(lp.bind, 'localhostPorts.bind'), connect = portList(lp.connect, 'localhostPorts.connect');
+    if (!bind.length && !connect.length) throw new Error('localhostPorts needs at least one port in bind or connect');
+    // An app process: connect to each listed localhost port, bind/listen on each of its own ports. No DNS, no other port, no other host,
+    // no unix socket. Measured: `localhost:P` matches 127.0.0.1:P AND [::1]:P (and a bind rule also allows 0.0.0.0:P / [::]:P).
+    return ['(deny network*)', ...connect.map((p) => `(allow network-outbound (remote ip "localhost:${p}"))`),
+      ...bind.map((p) => `(allow network-bind network-inbound (local ip "localhost:${p}"))`)];
+  }
+  if (isObj(network) && Object.keys(network).length === 1 && ('connectPort' in network || 'connectPorts' in network)) {
+    // { connectPort: p } is exactly { connectPorts: [p] }.
+    const ports = 'connectPort' in network ? [checkPort(network.connectPort, 'connectPort')] : portList(network.connectPorts, 'connectPorts');
+    if (!ports.length) throw new Error('connectPorts needs at least one port');
+    // The browser role: outbound to the listed localhost ports only (no bind, no inbound on IP, no DNS), and unix sockets inside the run temp only.
+    return ['(deny network*)', ...ports.map((p) => `(allow network-outbound (remote ip "localhost:${p}"))`),
       ...(tmp ? [`(allow network-bind (local unix-socket ${subpath(tmp)}))`, `(allow network-outbound (remote unix-socket ${subpath(tmp)}))`] : [])];
   }
-  throw new Error(`network must be 'registries', 'none' or { localhostPort }: ${JSON.stringify(network)}`);
+  throw new Error(`network must be 'registries', 'none', { localhostPort } or { localhostPorts: { bind, connect } }: ${JSON.stringify(network)}`);
 }
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+function checkPort(port, what) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${what} must be an integer 1-65535: ${port}`);
+  return port;
+}
+function portList(list, what) {
+  if (!Array.isArray(list)) throw new Error(`${what} must be an array of integers 1-65535: ${JSON.stringify(list)}`);
+  for (const p of list) if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`${what} must hold integers 1-65535: ${JSON.stringify(p)}`);
+  if (new Set(list).size !== list.length) throw new Error(`${what} has a duplicate port: ${JSON.stringify(list)}`);
+  return list;
+}
+
+// Docker daemon sockets. Builder code must never reach the daemon (it runs containers as the driver's user, outside the sandbox): only the
+// driver issues docker commands. Every network form already denies unix-socket connects outside the run temp; these explicit denies are
+// the LAST rules so no future allow re-opens them. /var/run/docker.sock is usually a symlink into ~/.docker/run; SBPL matches the resolved
+// path, so the per-home rules cover it (measured: a symlink to the socket is EPERM too). Fixed literals (not realpath'd) keep the profile
+// text machine independent.
+export const DOCKER_SOCKETS = Object.freeze(['/private/var/run/docker.sock', '/var/run/docker.sock']);
+const DOCKER_HOME_SOCKET = '.docker/run/docker.sock';
+const dockerReadDeny = (homes) => [...DOCKER_SOCKETS.map(literal), ...homes.map((h) => literal(path.join(h, DOCKER_HOME_SOCKET)))];
+const dockerNetDeny = (homes) => `(deny network-outbound ${[...DOCKER_SOCKETS.map((s) => `(remote unix-socket (path-literal ${sbplString(s)}))`),
+  ...homes.flatMap((h) => [`(remote unix-socket (path-literal ${sbplString(path.join(h, DOCKER_HOME_SOCKET))}))`, `(remote unix-socket ${subpath(path.join(h, '.docker'))})`])].join(' ')})`;
 
 // Read access for node itself. For each node binary (process.execPath and `node` on PATH by default) with prefix P = dirname(dirname(realpath)):
 //  - P outside every deny root (e.g. /opt/homebrew/Cellar/node/X, /usr/local)      -> allow P
@@ -269,8 +304,10 @@ export function sandboxProfile({
   role = 'app', userTemps,
 } = {}) {
   if (role !== 'app' && role !== 'browser') throw new Error(`unknown sandbox role: ${JSON.stringify(role)}`);
-  if (role === 'browser' && !(network && typeof network === 'object' && Object.keys(network).length === 1 && 'connectPort' in network)) throw new Error('the browser role needs network: { connectPort }');
-  if (role === 'app' && network && typeof network === 'object' && 'connectPort' in network) throw new Error('network { connectPort } is for the browser role only');
+  if (role === 'browser' && !(isObj(network) && Object.keys(network).length === 1 && ('connectPort' in network || 'connectPorts' in network))) {
+    throw new Error('the browser role needs network: { connectPort } or { connectPorts: number[] }');
+  }
+  if (role !== 'browser' && isObj(network) && ('connectPort' in network || 'connectPorts' in network)) throw new Error('network { connectPort } / { connectPorts } is for the browser role only');
   if (!Array.isArray(writable) || !Array.isArray(readOnly) || !Array.isArray(readDeny)) throw new Error('writable, readOnly and readDeny must be arrays');
   const homes = home === undefined ? homeDirs() : (Array.isArray(home) ? home : [home]).map(canonical);
   const fh = canonical(fhIn);
@@ -323,7 +360,7 @@ export function sandboxProfile({
     const repoDirs = wr.filter((w) => w !== tmp);
     if (repoDirs.length) lines.push(`(deny file-write* ${repoDirs.map((w) => regexLit(`^${regexEscape(w)}/(.*/)?${caseFold(String.raw`\.git`)}(/.*)?$`)).join(' ')})`);
   }
-  lines.push(`(deny file-read* ${[...credentials.map(subpath), ...historyRegex, ...toolchainCreds].join(' ')})`);
+  lines.push(`(deny file-read* ${[...credentials.map(subpath), ...dockerReadDeny(homes), ...historyRegex, ...toolchainCreds].join(' ')})`);
   lines.push('(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/[0-9]+$"))');
   // Same-user processes outside the sandbox (the driver, the evaluator) cannot be signalled (kill -9, SIGSTOP, SIGUSR1 = node inspector)
   // or inspected (ps eww env, KERN_PROCARGS2, lsof -p). Its own children are in the same sandbox and stay reachable.
@@ -350,6 +387,7 @@ export function sandboxProfile({
     if (BROWSER_IPC.sem !== 'deny') lines.push(`(allow ipc-posix-sem* (ipc-posix-name-prefix ${sbplString(BROWSER_IPC.sem)}))`);
   }
   lines.push(...networkRules(network, tmp));
+  lines.push(dockerNetDeny(homes)); // LAST: no network allow above can re-open a Docker daemon socket
   return `${lines.join('\n')}\n`;
 }
 

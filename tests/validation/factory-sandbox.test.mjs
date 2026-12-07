@@ -232,7 +232,8 @@ test('sandboxProfile: escaping, control characters, relative/missing/protected p
 test('sandboxProfile: network rules per mode', (t) => {
   const root = tmp(t); const base = { writable: [root], factoryHome: '/nonexistent/fh', unsafeAllowOutsideFactoryHome: true };
   const none = S.sandboxProfile({ ...base, network: 'none' });
-  assert.match(none, /\(deny network\*\)\n?$/); assert.ok(!/allow network/.test(none));
+  // Phase 1c: the Docker-socket connect deny is the last line of every profile; the network mode's rules come just before it.
+  assert.match(none, /\(deny network\*\)\n\(deny network-outbound \(remote unix-socket \(path-literal "\/private\/var\/run\/docker\.sock"\)\)[^\n]*\)\n?$/); assert.ok(!/allow network/.test(none));
   const reg = S.sandboxProfile({ ...base, network: 'registries' });
   assert.ok(reg.indexOf('(deny network*)') < reg.indexOf('(allow network-outbound (remote tcp "*:443") (remote tcp "*:80") (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))'));
   assert.ok(reg.indexOf('(allow network-outbound (remote tcp') < reg.indexOf('(deny network-outbound (remote ip "localhost:*"))'), 'loopback denied after the 80/443 allow');
@@ -244,7 +245,8 @@ test('sandboxProfile: network rules per mode', (t) => {
 test('sandboxProfile: none + tmpDir allows unix sockets in the run temp only; registries and localhostPort are unchanged by a tmpDir', (t) => {
   const root = tmp(t); const tmpDir = path.join(root, 'rt'); fs.mkdirSync(tmpDir);
   const base = { writable: [path.join(root)], factoryHome: '/nonexistent/fh', unsafeAllowOutsideFactoryHome: true };
-  const net = (p) => p.slice(p.indexOf('(deny network*)')).trim().split('\n');
+  // The network mode's rules: from (deny network*) up to the Docker-socket deny that ends every profile (sandbox-ports.test.mjs covers it).
+  const net = (p) => { const l = p.slice(p.indexOf('(deny network*)')).trim().split('\n'); assert.match(l.at(-1), /^\(deny network-outbound \(remote unix-socket \(path-literal "\/private\/var\/run\/docker\.sock"/); return l.slice(0, -1); };
   const T = JSON.stringify(tmpDir);
   assert.deepEqual(net(S.sandboxProfile({ ...base, tmpDir, network: 'none' })), ['(deny network*)',
     `(allow network-bind (local unix-socket (subpath ${T})))`, `(allow network-outbound (remote unix-socket (subpath ${T})))`]);
