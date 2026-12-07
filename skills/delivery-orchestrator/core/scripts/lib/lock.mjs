@@ -21,8 +21,13 @@ const TOKEN = /^[0-9a-f]{32}$/;
 const DOC_KEYS = ['v', 'pid', 'start', 'token', 'groups', 'orphans'];
 // Optional (Phase 1b, U55): `markers`, the browser run temps this holder created (absolute paths); `orphan_markers`, those of a dead
 // holder taken over, which the next start sweeps (kills what still carries one in TMPDIR/HOME, then removes the dir).
-const OPT_KEYS = ['markers', 'orphan_markers'];
+// Optional (Phase 1c, ruling R14): `run_ids`, the factory.run label values of the verifications this holder started (Docker
+// service containers). Another driver's startup sweep spares a labeled container only while a live lock records its exact run id.
+// A taken-over (dead) holder's run ids are dropped: its containers are leftovers.
+const OPT_KEYS = ['markers', 'orphan_markers', 'run_ids'];
 const MAX_MARKERS = 300;
+const MAX_RUN_IDS = 300;
+export const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/; // services.mjs's run id shape
 const GROUP_KEYS = ['pgid', 'start'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const LSTART = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (0?[1-9]|[12]\d|3[01]) ([01]\d|2[0-3]):([0-5]\d):([0-5]\d) (\d{4})$/;
@@ -151,13 +156,14 @@ const validGroup = (g) => plain(g, GROUP_KEYS) && isPid(g.pgid) && (g.start === 
 const validGroups = (a) => Array.isArray(a) && a.length <= MAX_GROUPS && a.every(validGroup);
 const validMarker = (m) => typeof m === 'string' && m.length <= 256 && path.isAbsolute(m) && !/[\u0000-\u001f]/.test(m);
 const validMarkers = (a) => a === undefined || (Array.isArray(a) && a.length <= MAX_MARKERS && a.every(validMarker));
+const validRunIds = (a) => a === undefined || (Array.isArray(a) && a.length <= MAX_RUN_IDS && a.every((x) => typeof x === 'string' && RUN_ID.test(x)));
 // The required keys, plus only the optional marker keys.
 const lockShape = (o) => o !== null && typeof o === 'object' && !Array.isArray(o) && Object.getPrototypeOf(o) === Object.prototype
   && DOC_KEYS.every((k) => Object.hasOwn(o, k)) && Object.keys(o).every((k) => DOC_KEYS.includes(k) || OPT_KEYS.includes(k));
 export function validLock(doc) {
   return lockShape(doc) && doc.v === 1 && isPid(doc.pid) && validStart(doc.start)
     && typeof doc.token === 'string' && TOKEN.test(doc.token) && validGroups(doc.groups) && validGroups(doc.orphans)
-    && validMarkers(doc.markers) && validMarkers(doc.orphan_markers);
+    && validMarkers(doc.markers) && validMarkers(doc.orphan_markers) && validRunIds(doc.run_ids);
 }
 
 const lockDir = (home) => path.join(home, 'locks');
@@ -244,7 +250,7 @@ export function holderState(holder, sys) {
   if (tagOf(now) !== tagOf(holder.start)) return 'unverifiable';
   return now === holder.start ? 'live' : 'gone';
 }
-// inspect(repoKey, { home?, sys? }) -> { state: 'absent' | 'live' | 'stale' | 'unreadable', pid }: who holds the lock, read-only (it
+// inspect(repoKey, { home?, sys? }) -> { state: 'absent' | 'live' | 'stale' | 'unreadable', pid[, runIds] }: who holds the lock, read-only (it
 // never creates, takes over or removes anything). live: the recorded pid+start is alive, or cannot be verified (another start source,
 // or the process table cannot be read): held, as acquire() would treat it. stale: that exact pid+start is provably gone. unreadable:
 // not a valid lock (or not a regular file). For `factory status` and the interactive deliver guard.
@@ -257,7 +263,7 @@ export function inspect(repoKey, { home = factoryHome(), sys = SYSTEM } = {}) {
   if (r.state !== 'ok') return { state: 'unreadable', pid: null };
   let h;
   try { h = holderState(r.doc, sys); } catch { h = 'unverifiable'; }
-  return { state: h === 'gone' ? 'stale' : 'live', pid: r.doc.pid };
+  return { state: h === 'gone' ? 'stale' : 'live', pid: r.doc.pid, ...(r.doc.run_ids?.length ? { runIds: [...r.doc.run_ids] } : {}) };
 }
 
 export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register = registerCleanup } = {}) {
@@ -366,6 +372,11 @@ export function acquire(repoKey, { home = factoryHome(), sys = SYSTEM, register 
       update((d) => ({ ...d, markers: dedupeMarkers([...(d.markers || []), dir]) }));
     },
     orphanMarkers() { return [...(current().orphan_markers || [])]; },
+    // R14: a verification's Docker run id, recorded BEFORE any container carrying it is started (the oldest are dropped past 300).
+    recordRunId(id) {
+      if (typeof id !== 'string' || !RUN_ID.test(id)) throw new TypeError('invalid run id');
+      update((d) => ({ ...d, run_ids: [...new Set([...(d.run_ids || []), id])].slice(-MAX_RUN_IDS) }));
+    },
     // The swept ones leave the lock; the rest stay recorded (a later start retries them).
     forgetOrphanMarkers(done) {
       const gone = new Set(done);

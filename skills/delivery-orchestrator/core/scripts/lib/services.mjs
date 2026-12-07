@@ -240,9 +240,9 @@ async function labeled(docker, runId) {
   return ids;
 }
 
-// Ids of every container labeled factory.run, running or not.
-export async function listLabeled({ docker }) {
-  return labeled(docker);
+// Ids (12 hex) of every container labeled factory.run, running or not; with runId, only those of that run.
+export async function listLabeled({ docker, runId }) {
+  return labeled(docker, runId);
 }
 
 // Remove every container labeled factory.run (or only those of runId) with `docker rm -f -v`.

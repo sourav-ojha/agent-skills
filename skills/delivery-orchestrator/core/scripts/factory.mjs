@@ -27,7 +27,7 @@ import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
-import { startupSweep, dockerCli } from './lib/services.mjs';
+import { startupSweep, dockerCli, InfraFault } from './lib/services.mjs';
 import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable } from './lib/verify.mjs';
 import { portOf, portInUse } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
@@ -492,7 +492,9 @@ export function verifySeamsFor(ctx, f = null) {
     runSession: (o) => (ctx.deps.runSession || runSession)({ ...o, home: ctx.deps.home || defaultHome(ctx.env), baseEnv: ctx.env, now: ctx.deps.clock.now() }),
     browserStatus: () => browserNow(ctx),
   } : {};
-  return { ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
+  // Phase 1c: the docker client, and the lock that records each verification's run id before any container starts (R14).
+  const infra = { docker: ctx.deps.docker || dockerCli, ...(ctx.lock ? { recordRunId: (runId) => ctx.lock.recordRunId(runId) } : {}) };
+  return { ...infra, ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
 }
 // How long this feature (or author spec) already waited for a usage limit, and how many rate retries it used. Per feature: a new
 // feature starts at zero, and a session that ends normally resets it.
@@ -1362,6 +1364,7 @@ async function stepVerify(ctx, f) {
   });
   if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
   if (err instanceof EvaluatorFault) return { step: 'verify', kind: 'evaluator_fault' };
+  if (err instanceof InfraFault) return { step: 'verify', kind: 'infra_fault' };
   if (!ok) return { step: 'verify', kind: 'threw' };
   return { step: 'verify', kind: r.verdict };
 }
@@ -1507,13 +1510,13 @@ function reportHardStops(ctx) {
 
 // Startup sweep of Docker leftovers (phase 1c): after the single-driver lock is held and before any run starts, remove the
 // factory.run-labeled containers and volumes that dead runs left. This driver holds this repository's lock, so no run of THIS
-// repository is live. Another repository's driver may be mid-verification, and its run ids are NOT yet recorded in its lock file
-// (Task 8 stores the run id there); until then any other live or unreadable lock makes every labeled container count as live, so
-// the sweep never kills a running verification. The locks are RE-SCANNED for every object right before its removal (isLive is
-// called per object by startupSweep), so a driver that locks and starts a run after the sweep began is seen. Fail closed: an
-// unreadable lock, an odd file name in locks/, or a scan error counts as live. Only locks under this FACTORY_HOME are visible.
+// repository is live. Another repository's driver may be mid-verification: it records each verification's run id in its lock
+// BEFORE starting a container (verifyFeature's recordRunId seam, ruling R14), so an object is live exactly when a live lock records
+// its run id. The locks are RE-SCANNED for every object right before its removal (isLive is called per object by startupSweep), so
+// a driver that locks and starts a run after the sweep began is seen. Fail closed: an unreadable lock, an odd file name in locks/,
+// or a scan error counts as live for every object. Only locks under this FACTORY_HOME are visible.
 // Only labeled objects are ever touched. Skipped entirely without app.services (no docker call). An unreachable daemon is one
-// warning here: refusing to verify without Docker is Task 8's job, not the sweep's.
+// warning here: refusing to verify without Docker is verifyFeature's job (R14), not the sweep's.
 function otherLocks(ctx) {
   const sys = ctx.deps.lockSys ? { sys: ctx.deps.lockSys } : {};
   let names;
@@ -1524,8 +1527,8 @@ function otherLocks(ctx) {
     const m = /^(.+)\.lock$/.exec(n);
     if (!m) { found.push({ key: n.slice(0, 60), why: 'unexpected file name' }); continue; }
     try {
-      const st = inspect(m[1], { home: ctx.fh, ...sys }).state;
-      if (st === 'live') found.push({ key: m[1], why: 'live' }); else if (st === 'unreadable') found.push({ key: m[1], why: 'unreadable' });
+      const r = inspect(m[1], { home: ctx.fh, ...sys });
+      if (r.state === 'live') found.push({ key: m[1], why: 'live', runIds: r.runIds || [] }); else if (r.state === 'unreadable') found.push({ key: m[1], why: 'unreadable' });
     } catch { found.push({ key: m[1], why: 'unreadable' }); }
   }
   return found;
@@ -1533,11 +1536,16 @@ function otherLocks(ctx) {
 export async function dockerSweep(ctx) {
   if (!ctx.policy?.app?.services) return;
   const blockers = new Map();
-  const isLive = () => { const f = otherLocks(ctx); for (const x of f) blockers.set(`${x.key} (${x.why})`, true); return f.length > 0; };
+  // A live lock blocks only the objects of the run ids it records; an unreadable one (or a scan error) blocks every object.
+  const isLive = (runId) => {
+    const hits = otherLocks(ctx).filter((x) => x.why !== 'live' || x.runIds.includes(runId));
+    for (const x of hits) blockers.set(`${x.key} (${x.why})`, true);
+    return hits.length > 0;
+  };
   try {
     const r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive });
     if (r.removed.length) ctx.out(`docker sweep: removed ${r.removed.length} leftover object(s) from earlier runs`);
-    if (blockers.size) ctx.out(`warning: the Docker leftover sweep left ${r.skipped.length} labeled object(s) alone because another factory lock is held: ${[...blockers.keys()].join(', ')}`);
+    if (blockers.size) ctx.out(`warning: the Docker leftover sweep left ${r.skipped.length} labeled object(s) alone because another factory lock records their run or cannot be read: ${[...blockers.keys()].join(', ')}`);
   } catch (e) {
     ctx.out(`warning: the Docker leftover sweep failed (some leftovers may remain): ${redactLine(e)}; start Docker before a verification that needs services`);
   }
@@ -1778,6 +1786,8 @@ async function execute(ctx, q, f, act, last = null) {
       attention(ctx, f.id, 'awaiting_human', act.kind);
       // U52: the evaluator holds of this feature, across shas (the driver blocks at the second one).
       if (act.kind === 'evaluator') update(ctx, f.id, (x) => { x.evaluator_holds = nOk(x.evaluator_holds) + 1; });
+      // Phase 1c: the infra holds of this feature (an infra fault's hold counts; a refusal at the cap does not).
+      if (act.kind === 'infra' && act.count === true) update(ctx, f.id, (x) => { x.infra_holds = nOk(x.infra_holds) + 1; });
       return { cur: null };
     }
     case 'stop':

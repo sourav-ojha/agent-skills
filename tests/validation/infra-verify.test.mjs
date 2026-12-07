@@ -1,0 +1,382 @@
+// Phase 1c Task 8: verifyFeature with services (fake docker) and several processes (fake sandbox seams).
+// (a) phase order, (b) migrate failure is blocked, (c) a readiness timeout is blocked, (d) InfraFault retry and the driver's hold
+// rule, (e) after-phase checks fail closed (process ports, service ports on ::1, labeled containers), (f) per-process profiles and
+// env (R12: refreshed after every redis restart), R8 (both loopbacks before each start), R14 (Docker unreachable refuses; the run id
+// is recorded before any container starts). The legacy single-process path is covered by the existing verify suites (g).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { REPO, tmpDir } from './helpers.mjs';
+import { createFakeDocker } from '../fixtures/fake-docker.mjs';
+
+const lib = (f) => import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib', f));
+const VF = await lib('verify.mjs');
+const GS = await lib('gitsafe.mjs');
+const CFG = await lib('config.mjs');
+const SVC = await lib('services.mjs');
+const DRV = await lib('driver.mjs');
+
+const VCH = `sha256:${'4'.repeat(64)}`;
+const D = `sha256:${'a'.repeat(64)}`;
+const rawGit = (cwd, ...a) => spawnSync('git', a, { cwd, encoding: 'utf8', env: GS.gitEnv() });
+
+const scenarios = (n = 1) => ({
+  feature: 'FEATURE-001', criteria_hash: VCH, canary: 'fx-c1c1c1',
+  scenarios: Array.from({ length: n }, (_, i) => ({ id: `S-${i + 1}`, covers: [`AC-${i + 1}`], kind: 'api', request: { method: 'GET', path: '/api/items' }, assert: [{ status: 200 }] })),
+});
+
+const multiApp = (over = {}) => ({
+  setup: ['npm', 'ci'],
+  services: { postgres: { image: `postgres@${D}`, version: '17' }, redis: { image: `redis@${D}`, version: '7' } },
+  migrate: { argv: ['node', 'migrate.js'], env: { DATABASE_URL: '{postgres.owner_url}' } },
+  seed: { argv: ['node', 'seed.js'], env: { DATABASE_URL: '{postgres.owner_url}', REDIS_URL: '{redis.url}' } },
+  processes: [
+    { name: 'api', start: ['node', 'api.js'], ready: { url: 'http://127.0.0.1:{port}/health' }, env: { DATABASE_URL: '{postgres.app_url}', REDIS_URL: '{redis.url}', PORT: '{port}' }, connects: ['postgres', 'redis'] },
+    { name: 'web', start: ['node', 'web.js'], depends_on: ['api'], entry: true, ready: { url: 'http://127.0.0.1:{port}/' }, env: { API_URL: '{process.api.url}', PORT: '{port}' } },
+  ],
+  env_example: '.env.example',
+  ...over,
+});
+
+function world(t, { app = multiApp(), docs = scenarios() } = {}) {
+  const root = fs.realpathSync(tmpDir('infra-verify-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fh = path.join(root, 'fh'); fs.mkdirSync(fh);
+  const prev = process.env.FACTORY_HOME; process.env.FACTORY_HOME = fh;
+  t.after(() => { if (prev === undefined) delete process.env.FACTORY_HOME; else process.env.FACTORY_HOME = prev; });
+  const clone = path.join(root, 'clone'); fs.mkdirSync(clone);
+  const g = (...a) => { const r = rawGit(clone, ...a); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  g('init', '-q', '-b', 'main'); g('config', 'user.email', 't@x'); g('config', 'user.name', 't');
+  fs.writeFileSync(path.join(clone, '.env.example'), 'FOO=base\n');
+  g('add', '-A'); g('commit', '-q', '-m', 'base'); g('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  fs.writeFileSync(path.join(clone, 'api.js'), '// feature\n');
+  g('add', '-A'); g('commit', '-q', '-m', 'feature'); const sha = g('rev-parse', 'HEAD');
+  const { config, errors } = CFG.parseConfig({ base: 'main', app });
+  assert.deepEqual(errors, []);
+  const git = (...a) => GS.gitSafeOpts(clone, a);
+  const wt = path.join(fs.realpathSync(fh), 'work', 'o__r', `FEATURE-001-${sha}`);
+  const args = (over = {}) => ({ repoKey: 'o__r', id: 'FEATURE-001', sha, baseRef: 'refs/remotes/origin/main', config, scenarios: docs, criteriaHash: VCH, git, ...over });
+  return { root, fh, clone, sha, config, wt, args };
+}
+
+// Fake sandbox + fake docker. The log is the phase order; `busy` is a set of "port@host" listeners.
+function seams({ docker = createFakeDocker(), log = [], ready = () => true, phase = () => ({ code: 0, timedOut: false }), busy = new Set(), onScenario = () => {}, over = {} } = {}) {
+  const procs = [];
+  let nextPort = 41000;
+  const kindOf = (argv) => (argv.includes('migrate.js') ? 'migrate' : argv.includes('seed.js') ? 'seed' : argv[0] === 'npm' ? 'setup' : 'stop-cmd');
+  const wrapped = async (argv, o) => {
+    const input = String(o?.input ?? '');
+    if (argv[0] === 'run') log.push(['provision', argv.find((a) => a.includes('@sha256:')).split('@')[0]]);
+    else if (argv[0] === 'restart') log.push(['restart']);
+    else if (/CREATE DATABASE "app_template" TEMPLATE/.test(input)) log.push(['snapshot']);
+    else if (/CREATE DATABASE "app" TEMPLATE/.test(input)) log.push(['clone']);
+    else if (/SELECT count\(\*\) FROM pg_db_role_setting/.test(input)) log.push(['assertClean']);
+    else if (argv[0] === 'rm') log.push(['rm']);
+    return docker.docker(argv, o);
+  };
+  const s = {
+    docker: wrapped,
+    provision: (specs, o) => SVC.provisionServices(specs, { ...o, sleep: async () => {}, pollMs: 0 }),
+    recordRunId: (id) => log.push(['runId', id]),
+    allocatePort: async () => ++nextPort,
+    sandboxAvailable: () => ({ ok: true }),
+    sandboxProfile: (o) => { log.push(['profile', o.network]); return `(version 1)\n; ${JSON.stringify(o.network)}\n`; },
+    runSandboxed: async (argv, o) => { const k = kindOf(argv); log.push([k, argv, o]); return phase(k, argv, o); },
+    startSandboxed: (argv, o) => { const name = argv[1].replace('.js', ''); const h = { pid: 0, pgid: 0, name, up: true, argv, o }; procs.push(h); log.push(['start', name, o]); return h; },
+    waitReady: async (r, h) => { log.push(['ready', h.name, r]); return ready(h.name, r); },
+    alive: (h) => !!h?.up,
+    stopApp: async (h) => { log.push(['stop', h.name]); h.up = false; },
+    portInUse: async (port, host) => busy.has(`${port}@${host}`),
+    survivors: async () => { log.push(['scan']); return 0; },
+    runApiScenario: async (sc, baseUrl) => { log.push(['scenario', sc.id, baseUrl]); await onScenario(sc); return { status: 'pass' }; },
+    ...over,
+  };
+  return { s, log, docker, procs };
+}
+const of = (log, k) => log.filter((e) => e[0] === k);
+const names = (log, keep) => log.filter((e) => keep.includes(e[0])).map((e) => (e[0] === 'start' || e[0] === 'stop' || e[0] === 'ready' ? `${e[0]} ${e[1]}` : e[0] === 'provision' ? `provision ${e[1]}` : e[0]));
+const labeled = (docker) => [...docker.containers.values()].filter((c) => c.labels['factory.run']);
+
+// ---- (a) phase order ----------------------------------------------------------------------------------------------------------
+test('(a) phase order: provision, setup, migrate, snapshot; per run reset, seed, start in order, ready each, scenario, stop in reverse, after-phase', async (t) => {
+  const w = world(t);
+  const { s, log, docker } = seams();
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'pass');
+  const keep = ['runId', 'provision', 'setup', 'migrate', 'snapshot', 'clone', 'assertClean', 'restart', 'seed', 'start', 'ready', 'scenario', 'stop', 'scan', 'rm'];
+  const run = ['clone', 'assertClean', 'restart', 'seed', 'scan', 'start api', 'ready api', 'start web', 'ready web', 'scenario', 'stop web', 'stop api', 'scan'];
+  assert.deepEqual(names(log, keep), [
+    'runId', 'provision postgres', 'provision redis', 'setup', 'scan', 'migrate', 'scan', 'snapshot',
+    ...run, ...run,
+    'rm', 'rm', 'scan', 'scan', // services removed (reverse order), then the final checks
+  ]);
+  assert.equal(of(log, 'snapshot').length, 1, 'the template is taken once, after migrate');
+  assert.equal(labeled(docker).length, 0, 'no labeled container is left');
+  assert.equal(fs.existsSync(w.wt), false, 'worktree removed');
+  // the run id is recorded before the first docker run, and every container carries exactly it
+  const runId = of(log, 'runId')[0][1];
+  assert.ok(docker.calls.filter((c) => c.argv[0] === 'run').every((c) => c.argv.includes(`factory.run=${runId}`)));
+  assert.match(of(log, 'scenario')[0][2], /^http:\/\/127\.0\.0\.1:\d+$/);
+});
+
+// ---- (b) migrate failure ---------------------------------------------------------------------------------------------------------
+test('(b) a failing migrate yields blocked (family setup), not a hold, not a pass; no process starts and nothing is cloned', async (t) => {
+  const w = world(t);
+  const { s, log, docker } = seams({ phase: (k) => (k === 'migrate' ? { code: 1, timedOut: false } : { code: 0, timedOut: false }) });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'fail');
+  assert.deepEqual(r.doc.results.map((x) => x.status), ['blocked']);
+  assert.equal(of(log, 'start').length, 0);
+  assert.equal(of(log, 'clone').length, 0);
+  assert.equal(of(log, 'snapshot').length, 0);
+  assert.equal(labeled(docker).length, 0);
+  // the brief is the api sentence only: no infra detail
+  assert.deepEqual(r.brief, [`AC-1: ${VF.API_SYMPTOM}`]);
+  // a migrate timeout is the same
+  const w2 = world(t);
+  const b = seams({ phase: (k) => (k === 'migrate' ? { code: null, timedOut: true } : { code: 0, timedOut: false }) });
+  const r2 = await VF.verifyFeature(w2.args(), b.s);
+  assert.deepEqual(r2.doc.results.map((x) => x.status), ['blocked']);
+});
+
+// ---- (c) readiness timeout -------------------------------------------------------------------------------------------------------
+test('(c) a process readiness timeout is blocked, not an InfraFault; later processes are not started; started ones are stopped', async (t) => {
+  const w = world(t);
+  const { s, log, docker } = seams({ ready: (name) => name !== 'api' });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'fail');
+  assert.deepEqual(r.doc.results.map((x) => x.status), ['blocked']);
+  assert.equal(of(log, 'start').filter((e) => e[1] === 'web').length, 0, 'web never starts when api is not ready');
+  assert.equal(of(log, 'stop').length, of(log, 'start').length);
+  assert.equal(of(log, 'scenario').length, 0);
+  assert.equal(labeled(docker).length, 0);
+  // a process that dies during the scenario: blocked too
+  const w2 = world(t);
+  const b = seams({ onScenario: () => { b.procs.filter((p) => p.name === 'api').at(-1).up = false; } });
+  const r2 = await VF.verifyFeature(w2.args(), b.s);
+  assert.deepEqual(r2.doc.results.map((x) => x.status), ['blocked']);
+  // a failing seed: blocked
+  const w3 = world(t);
+  const c = seams({ phase: (k) => (k === 'seed' ? { code: 2, timedOut: false } : { code: 0, timedOut: false }) });
+  const r3 = await VF.verifyFeature(w3.args(), c.s);
+  assert.deepEqual(r3.doc.results.map((x) => x.status), ['blocked']);
+  assert.equal(of(c.log, 'start').length, 0);
+});
+
+// ---- (d) InfraFault --------------------------------------------------------------------------------------------------------------
+test('(d) a provisioning failure is an InfraFault, retried once from fresh state (a new run id), then thrown; nothing is left', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker({ failRun: ['redis'] });
+  const { s, log } = seams({ docker });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof SVC.InfraFault, String(e?.stack ?? e));
+  const ids = of(log, 'runId').map((x) => x[1]);
+  assert.equal(ids.length, 2, 'two attempts');
+  assert.notEqual(ids[0], ids[1], 'each attempt has its own run id');
+  assert.equal(of(log, 'setup').length, 0, 'no builder phase ran against a service that never came up');
+  assert.equal(labeled(docker).length, 0);
+  assert.equal(fs.existsSync(w.wt), false, 'worktree removed');
+  // a fault the retry recovers from: the verdict is the second attempt's
+  const w2 = world(t);
+  const d2 = createFakeDocker({ failRun: ['redis'] });
+  let n = 0;
+  const b = seams({ docker: d2, over: { provision: async (specs, o) => { if (++n === 2) d2.cfg.failRun.clear(); return SVC.provisionServices(specs, { ...o, sleep: async () => {}, pollMs: 0 }); } } });
+  const r = await VF.verifyFeature(w2.args(), b.s);
+  assert.equal(r.verdict, 'pass');
+  assert.equal(labeled(d2).length, 0);
+});
+
+test('(d) a reset fault mid-run (driver admin connection) is an InfraFault too; a builder-phase failure never is', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker();
+  const { s, log } = seams({ docker, over: { runApiScenario: async () => { docker.cfg.restartFails = true; return { status: 'pass' }; } } });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof SVC.InfraFault, String(e?.stack ?? e));
+  assert.equal(of(log, 'runId').length, 2, 'retried once');
+  assert.equal(labeled(docker).length, 0);
+});
+
+test('(d) driver: an infra fault holds (kind infra) at most twice; the third verification is refused and the feature waits for a person', () => {
+  const f = (n) => ({ id: 'FEATURE-001', state: 'ci_passed', ci_sha: 'a'.repeat(40), infra_holds: n });
+  const last = { step: 'verify', kind: 'infra_fault' };
+  assert.ok(DRV.RESULTS.verify.includes('infra_fault'));
+  for (const n of [0, 1]) {
+    const a = DRV.nextAction(f(n), last);
+    assert.equal(a.do, 'hold'); assert.equal(a.kind, 'infra');
+  }
+  assert.equal(DRV.nextAction(f(1), null).do, 'verify', 'after one hold a person released, verification runs again');
+  const third = DRV.nextAction(f(2), null);
+  assert.equal(third.do, 'hold', 'the third attempt is refused');
+  assert.equal(third.kind, 'infra');
+  assert.equal(DRV.nextAction(f(2), last).do, 'hold');
+  assert.equal(DRV.nextAction({ ...f(0), infra_holds: -1 }, last).kind, 'limits', 'an unknown counter holds (limits)');
+  // a restart of a ci_passed feature with two holds is refused the same way
+  const facts = { orphans_alive: 0, leftover_worktrees: 0, resumes: 0, pr_exists: true, pr_head: 'a'.repeat(40), verdict: 'absent' };
+  assert.equal(DRV.resumeAction(f(2), facts).do, 'hold');
+  assert.equal(DRV.resumeAction(f(0), facts).do, 'verify');
+});
+
+// ---- R14: docker unreachable, run id recorded ------------------------------------------------------------------------------------
+test('R14: services configured and Docker unreachable: refuse to verify before any worktree or container; recordRunId is required', async (t) => {
+  const w = world(t);
+  const { s, log } = seams({ docker: createFakeDocker({ daemonDown: true }) });
+  await assert.rejects(VF.verifyFeature(w.args(), s), /Docker is not reachable/);
+  assert.equal(of(log, 'setup').length, 0);
+  assert.equal(fs.existsSync(w.wt), false);
+  const w2 = world(t);
+  const b = seams();
+  delete b.s.recordRunId;
+  await assert.rejects(VF.verifyFeature(w2.args(), b.s), /recordRunId/);
+  assert.equal(b.docker.calls.filter((c) => c.argv[0] === 'run').length, 0);
+});
+
+// ---- (e) after-phase checks ------------------------------------------------------------------------------------------------------
+test('(e) a process port still listening after the stop fails closed (escape): worktree kept, services removed', async (t) => {
+  const w = world(t);
+  const busy = new Set();
+  let apiPort = null;
+  const { s, docker } = seams({ busy, over: {} });
+  const start = s.startSandboxed;
+  s.startSandboxed = (argv, o) => { const h = start(argv, o); if (h.name === 'api') apiPort = Number(o.env.PORT); return h; };
+  const stop = s.stopApp;
+  s.stopApp = async (h) => { await stop(h); if (h.name === 'api') busy.add(`${apiPort}@::1`); };
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof Error && !(e instanceof SVC.InfraFault), String(e));
+  assert.match(e.message, /still running or listening/);
+  assert.ok(fs.existsSync(w.wt), 'worktree kept on an escape');
+  assert.equal(labeled(docker).length, 0, 'service containers are still removed');
+});
+
+test('(e) a listener on ::1 at a service port fails closed; the 127.0.0.1 one is exempt only as the recorded container', async (t) => {
+  const w = world(t);
+  const busy = new Set();
+  const docker = createFakeDocker();
+  const { s } = seams({ docker, busy, over: { runApiScenario: async () => { const pg = labeled(docker).find((c) => c.service === 'postgres'); busy.add(`${pg.ports['5432']}@::1`); return { status: 'pass' }; } } });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof Error);
+  assert.match(e.message, /still running or listening/);
+  assert.equal(labeled(docker).length, 0);
+});
+
+test('(e) an extra container labeled with this run id fails closed (only recorded container ids are exempt)', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker();
+  const { s, log } = seams({ docker, over: { runApiScenario: async () => { docker.add({ labels: { 'factory.run': of(log, 'runId')[0][1] } }); return { status: 'pass' }; } } });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof Error);
+  assert.match(e.message, /container/);
+  assert.ok(fs.existsSync(w.wt), 'worktree kept');
+});
+
+test('(e) a service container that cannot be removed at the end fails closed: no verdict is returned', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker();
+  const { s } = seams({ docker, over: { runApiScenario: async () => { for (const c of labeled(docker)) docker.cfg.rmFails.add(c.id); return { status: 'pass' }; } } });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof Error, 'throws');
+  assert.ok(labeled(docker).length > 0);
+});
+
+test('R8: a foreign listener on ::1 or 127.0.0.1 at a process port, or on ::1 at a service port, refuses the next start', async (t) => {
+  for (const host of ['::1', '127.0.0.1']) {
+    const w = world(t);
+    const busy = new Set();
+    // the listener appears after allocation (during app.setup) on the first allocated process port
+    const { s, log } = seams({ busy, phase: (k) => { if (k === 'setup') busy.add(`41001@${host}`); return { code: 0, timedOut: false }; } });
+    const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+    assert.ok(e instanceof Error, host);
+    assert.match(e.message, /still running or listening|in use/, host);
+    assert.equal(of(log, 'start').length, 0, host);
+  }
+  // a service port on ::1, taken during migrate: refused before the seed (the 127.0.0.1 side is the container's own)
+  const w = world(t);
+  const busy = new Set();
+  const docker = createFakeDocker();
+  const { s, log } = seams({ docker, busy, phase: (k) => { if (k === 'migrate') { for (const c of labeled(docker)) busy.add(`${Object.values(c.ports)[0]}@::1`); } return { code: 0, timedOut: false }; } });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof Error);
+  assert.equal(of(log, 'seed').length, 0);
+  assert.equal(of(log, 'start').length, 0);
+});
+
+// allocation skips a port that is busy on either loopback when it is picked
+test('R8: allocation skips ports already in use on either loopback', async (t) => {
+  const w = world(t);
+  const busy = new Set(['41001@::1', '41002@127.0.0.1']);
+  const { s, log } = seams({ busy });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'pass');
+  const ports = of(log, 'start').map((x) => Number(x[2].env.PORT));
+  assert.ok(!ports.includes(41001) && !ports.includes(41002), String(ports));
+});
+
+test('R8: a process port that a service was published on (Docker picks from the same range) is moved, never shared', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker(); // the fake publishes postgres on 49153 first
+  let n = 0;
+  const { s, log } = seams({ docker, over: { allocatePort: async () => (++n === 1 ? 49153 : 42000 + n) } });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'pass');
+  for (const st of of(log, 'start')) assert.notEqual(Number(st[2].env.PORT), 49153, st[1]);
+});
+
+// ---- (f) profiles and env ----------------------------------------------------------------------------------------------------------
+test('(f) each process gets its own profile (bind its port, connect its list); web has no connect right to postgres; R12 refreshes after restart', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker();
+  const { s, log } = seams({ docker });
+  await VF.verifyFeature(w.args(), s);
+  const starts = of(log, 'start');
+  assert.equal(starts.length, 4);
+  const profiles = of(log, 'profile').map((x) => x[1]);
+  const runs = [starts.slice(0, 2), starts.slice(2, 4)];
+  const redisPorts = [];
+  for (const [api, web] of runs) {
+    const apiPort = Number(api[2].env.PORT); const webPort = Number(web[2].env.PORT);
+    assert.notEqual(apiPort, webPort);
+    const pgPort = Number(/127\.0\.0\.1:(\d+)\/app$/.exec(api[2].env.DATABASE_URL)[1]);
+    const redisPort = Number(/127\.0\.0\.1:(\d+)$/.exec(api[2].env.REDIS_URL)[1]);
+    redisPorts.push(redisPort);
+    assert.ok(profiles.some((n) => JSON.stringify(n) === JSON.stringify({ localhostPorts: { bind: [apiPort], connect: [pgPort, redisPort] } })), JSON.stringify(profiles));
+    assert.ok(profiles.some((n) => JSON.stringify(n) === JSON.stringify({ localhostPorts: { bind: [webPort], connect: [apiPort] } })));
+    assert.ok(!profiles.some((n) => n?.localhostPorts?.bind?.[0] === webPort && n.localhostPorts.connect.includes(pgPort)), 'web cannot reach postgres');
+    // env: runtime processes get the app_user URL only; web gets api's URL
+    assert.match(api[2].env.DATABASE_URL, /^postgres:\/\/app_user:/);
+    assert.equal(web[2].env.API_URL, `http://127.0.0.1:${apiPort}`);
+    assert.equal(web[2].env.DATABASE_URL, undefined);
+    for (const st of [api, web]) assert.ok(!Object.values(st[2].env).some((v) => /app_owner|postgres:\/\/postgres:/.test(String(v))), 'no owner or superuser URL in a runtime env');
+    assert.equal(api[2].env.HOST, '127.0.0.1');
+    assert.equal(api[2].env.FOO, 'base', 'env example from the base ref');
+  }
+  assert.notEqual(redisPorts[0], redisPorts[1], 'R12: the redis restart moved the port and the env and profile followed it');
+  // migrate and seed get the owner URL; migrate may reach postgres only
+  const mig = of(log, 'migrate')[0][2];
+  assert.match(mig.env.DATABASE_URL, /^postgres:\/\/app_owner:/);
+  const seed = of(log, 'seed');
+  assert.match(seed[0][2].env.DATABASE_URL, /^postgres:\/\/app_owner:/);
+  assert.match(seed[1][2].env.REDIS_URL, new RegExp(`:${redisPorts[1]}$`));
+  const pg = /127\.0\.0\.1:(\d+)\/app$/.exec(mig.env.DATABASE_URL)[1];
+  assert.ok(profiles.some((n) => JSON.stringify(n) === JSON.stringify({ localhostPorts: { bind: [], connect: [Number(pg)] } })), 'migrate: postgres only');
+  // a process that names postgres explicitly gets it
+  const w2 = world(t, { app: multiApp({ processes: [multiApp().processes[0], { ...multiApp().processes[1], connects: ['api', 'postgres'] }] }) });
+  const b = seams();
+  await VF.verifyFeature(w2.args(), b.s);
+  const web2 = of(b.log, 'start').find((x) => x[1] === 'web');
+  const wp = Number(web2[2].env.PORT);
+  const pr = of(b.log, 'profile').map((x) => x[1]).find((n) => n?.localhostPorts?.bind?.[0] === wp);
+  assert.equal(pr.localhostPorts.connect.length, 2);
+});
+
+test('(f) no service handle is spread into a process env or the result (adminUrl and adminPassword never leak)', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker();
+  const { s, log } = seams({ docker });
+  const r = await VF.verifyFeature(w.args(), s);
+  const secrets = labeled(docker).length ? [] : [...docker.calls.filter((c) => c.argv[0] === 'run' && c.opts?.env?.POSTGRES_PASSWORD).map((c) => c.opts.env.POSTGRES_PASSWORD),
+    ...docker.calls.filter((c) => c.argv[0] === 'run').map((c) => c.argv[c.argv.indexOf('--requirepass') + 1]).filter((x) => x && x.length >= 32)];
+  assert.ok(secrets.length >= 2);
+  const text = JSON.stringify([of(log, 'start').map((x) => x[2].env), of(log, 'seed').map((x) => x[2].env), r]);
+  for (const sec of secrets) assert.ok(!text.includes(sec), 'a superuser secret leaked');
+});

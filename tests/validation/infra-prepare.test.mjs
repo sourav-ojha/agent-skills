@@ -101,17 +101,36 @@ test('driver sweep: removes leftovers and keeps unlabeled containers when no oth
   await fac.dockerSweep(ctx);
   assert.ok(!f.containers.has(dead)); assert.ok(f.containers.has(mine));
 });
-test('driver sweep: another repo\'s live driver lock makes every labeled container live (run ids are not in the lock yet)', async () => {
+test('driver sweep (R14): another repo\'s live lock spares exactly the run ids it records; other labeled containers go', async () => {
   const f = createFakeDocker(); const home = tmpDir('sweep-home-');
   fs.mkdirSync(path.join(home, 'locks'), { recursive: true, mode: 0o700 });
   const lock = await import(path.join(SK, 'core', 'scripts', 'lib', 'lock.mjs'));
   const h = lock.acquire('p__q', { home }); // this process is the live holder
   try {
+    h.recordRunId('theirs');
+    assert.deepEqual(lock.inspect('p__q', { home }).runIds, ['theirs']);
     const ctx = ctxFor(config.app.services, f.docker, home);
     const other = f.add({ labels: { 'factory.run': 'theirs' } });
+    const prefix = f.add({ labels: { 'factory.run': 'theirs2' } }); // not an exact match
+    const dead = f.add({ labels: { 'factory.run': 'old' } });
     await fac.dockerSweep(ctx);
-    assert.ok(f.containers.has(other));
+    assert.ok(f.containers.has(other), 'recorded run id: live');
+    assert.ok(!f.containers.has(prefix), 'a prefix is not a match');
+    assert.ok(!f.containers.has(dead), 'unrecorded run id: removed');
   } finally { h.release(); }
+});
+test('lock (R14): recordRunId validates its argument and a takeover drops the dead holder\'s run ids', async () => {
+  const lock = await import(path.join(SK, 'core', 'scripts', 'lib', 'lock.mjs'));
+  const home = tmpDir('sweep-home-');
+  const h = lock.acquire('p__q', { home });
+  assert.throws(() => h.recordRunId('../x'), /invalid run id/);
+  assert.throws(() => h.recordRunId(''), /invalid run id/);
+  h.recordRunId('r1'); h.recordRunId('r1'); h.recordRunId('r2');
+  assert.deepEqual(lock.inspect('p__q', { home }).runIds, ['r1', 'r2']);
+  const doc = JSON.parse(fs.readFileSync(h.file, 'utf8'));
+  assert.ok(lock.validLock(doc));
+  assert.equal(lock.validLock({ ...doc, run_ids: ['bad id'] }), false);
+  h.release();
 });
 test('driver sweep: an unreachable docker warns once and does not throw', async () => {
   const f = createFakeDocker({ daemonDown: true }); const ctx = ctxFor(config.app.services, f.docker);
@@ -219,7 +238,8 @@ test('driver sweep: a lock appearing between the ps listing and the rm stops the
   const f = createFakeDocker(); const home = lockHome();
   const leftover = f.add({ labels: { 'factory.run': 'old' } });
   let h = null;
-  const docker = async (argv, o) => { const r = await f.docker(argv, o); if (argv[0] === 'ps') h = lockLib.acquire('p__q', { home }); return r; }; // another driver locks right after the listing
+  // another driver locks right after the listing and records the run id (R14: before its container starts)
+  const docker = async (argv, o) => { const r = await f.docker(argv, o); if (argv[0] === 'ps') { h = lockLib.acquire('p__q', { home }); h.recordRunId('old'); } return r; };
   try {
     const ctx = ctxFor(config.app.services, docker, home);
     await fac.dockerSweep(ctx);
