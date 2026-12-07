@@ -188,6 +188,8 @@ Author: every built-in tool denied (`Bash`, `Read`, `Edit`, `Write`, `NotebookEd
 | ci_passed, verify_failed | verify fail | → `verify_failed`, `deliver fix`, builder session (`symptom_fix`); no rounds left → block |
 | ci_passed | verify threw | hold `verification` (no fix round) |
 | ci_passed | `evaluator_fault` (a ui run faulted twice) | hold `evaluator` (no fix round); `f.evaluator_holds` counts it. When it is already 1 the feature is blocked instead ("the UI evaluator could not verify this feature twice") |
+| ci_passed | `infra_fault` (phase 1c: a driver-side service fault, Docker, on both attempts of one verification, before any builder phase touched the services) | hold `infra` (no fix round, no verdict); `f.infra_holds` counts it. With 2 infra holds the next verification is refused: hold `infra_limit` without running. `deliver retry` of an `infra_limit` hold resets `f.infra_holds` to 0 |
+| ci_passed | `docker_unreachable` (app.services is configured and Docker cannot be reached) | hold `docker` (no fix round): start Docker, then `deliver retry` |
 | ci_passed | verification interrupted (usage limit, stop, budget) | session-result rows below; a verification-cap budget hold parks the feature at `ci_passed` and `--raise-budget` returns it there |
 | verified | verified ok | `deliver merge` |
 | awaiting_human | ci unconfirmed | stop `ci_unconfirmed`; attention |

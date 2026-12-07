@@ -5,6 +5,9 @@
 //                                       throws, anything else fails. It writes a real verdict file (verdict.mjs) and returns the real
 //                                       symptom brief (verify.mjs symptomBrief), so the gate, postVerified and the brief are real.
 //                                       delayMs: the stub first waits that long (a verification in progress, for kill tests).
+//                                       Phase 1c: "infra" records a run id through the recordRunId seam, logs the lock's run_ids and
+//                                       the seams it got to FACTORY_HOME/verify-seams.log, then throws an InfraFault; "nodocker" throws
+//                                       the Docker-unreachable refusal (code DOCKER_UNREACHABLE).
 //   killAfter: "<action>"              SIGKILLs this process right after that driver action finished (crash tests).
 //   ciArgs: [...]                      extra deliver ci arguments (fast polling).
 //   now: <ms>                          a fake clock (deps.clock) starting at that time; sleep(ms) advances it without waiting.
@@ -38,16 +41,27 @@ const F = await imp('factory.mjs');
 const V = await imp('lib/verdict.mjs');
 const VF = await imp('lib/verify.mjs');
 const { scenariosHash } = await imp('lib/scenarios.mjs');
+const SV = await imp('lib/services.mjs');
 
 const cfg = JSON.parse(process.env.FACTORY_TEST || '{}');
 const extraEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/.test(k)));
 
-async function verifyStub({ repoKey, id, sha, scenarios, criteriaHash, git }) {
+async function verifyStub({ repoKey, id, sha, scenarios, criteriaHash, git }, seams = {}) {
   if (Number.isFinite(cfg.verify?.delayMs)) await new Promise((r) => { setTimeout(r, cfg.verify.delayMs); });
   const rel = String(cfg.verify?.file || 'src/{ID}.txt').replace('{ID}', id);
   const r = git('cat-file', '-p', `${sha}:${rel}`);
   const text = r.code === 0 ? r.out.trim() : '';
   if (text === 'throw') throw new Error('verification could not run (stub)');
+  if (text === 'infra') {
+    const runId = `v-stub-${Date.now().toString(16)}`;
+    seams.recordRunId(runId);
+    const lockFile = path.join(process.env.FACTORY_HOME, 'locks', `${repoKey}.lock`);
+    const runIds = JSON.parse(fs.readFileSync(lockFile, 'utf8')).run_ids || [];
+    fs.appendFileSync(path.join(process.env.FACTORY_HOME, 'verify-seams.log'), `${JSON.stringify({ runId, lockHas: runIds.includes(runId), docker: typeof seams.docker })}\n`);
+    fs.appendFileSync(path.join(process.env.FACTORY_HOME, 'verify-calls.log'), `${id} ${sha} infra\n`);
+    throw new SV.InfraFault('postgres: docker run failed (stub)', { service: 'postgres' });
+  }
+  if (text === 'nodocker') throw Object.assign(new Error('Docker is not reachable (stub)'), { code: VF.DOCKER_UNREACHABLE });
   const status = text === 'good' ? 'pass' : 'fail';
   const results = scenarios.scenarios.map((s) => ({ id: s.id, covers: [...s.covers], status, flaky: false }));
   const doc = { feature: id, sha, scenarios_hash: scenariosHash(scenarios), criteria_hash: criteriaHash, results, verdict: status, at: new Date().toISOString() };
@@ -60,7 +74,7 @@ async function verifyStub({ repoKey, id, sha, scenarios, criteriaHash, git }) {
 
 // The real verifier for a set with ui scenarios (cfg.ui); the stub for the rest.
 async function uiOrStub(args, seams) {
-  if (!args.scenarios.scenarios.some((s) => s.kind === 'ui')) return verifyStub(args);
+  if (!args.scenarios.scenarios.some((s) => s.kind === 'ui')) return verifyStub(args, seams);
   return VF.verifyFeature(args, seams);
 }
 const FAKE_SERVER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'fake-browser-mcp', 'server.mjs');

@@ -17,6 +17,8 @@ const GS = await lib('gitsafe.mjs');
 const CFG = await lib('config.mjs');
 const SVC = await lib('services.mjs');
 const DRV = await lib('driver.mjs');
+const VD = await lib('verdict.mjs');
+const PLAN = await lib('infraplan.mjs');
 
 const VCH = `sha256:${'4'.repeat(64)}`;
 const D = `sha256:${'a'.repeat(64)}`;
@@ -188,14 +190,85 @@ test('(d) a provisioning failure is an InfraFault, retried once from fresh state
   assert.equal(labeled(d2).length, 0);
 });
 
-test('(d) a reset fault mid-run (driver admin connection) is an InfraFault too; a builder-phase failure never is', async (t) => {
+// I1: once a builder phase ran against the services, a service fault is the builder's outcome (blocked), not an InfraFault hold.
+test('(d) a service that dies or cannot be reset mid-run (after builder phases) makes that run blocked, not an InfraFault', async (t) => {
+  // postgres killed during run 1's scenario: run 2's clone fails -> run 2 blocked; the set fails (a fix round, never a hold)
   const w = world(t);
   const docker = createFakeDocker();
-  const { s, log } = seams({ docker, over: { runApiScenario: async () => { docker.cfg.restartFails = true; return { status: 'pass' }; } } });
+  let n = 0;
+  const { s, log } = seams({ docker, over: { runApiScenario: async () => { if (++n === 1) labeled(docker).find((c) => c.service === 'postgres').status = 'exited'; return { status: 'pass' }; } } });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'fail');
+  assert.equal(r.doc.results[0].status, 'fail'); assert.equal(r.doc.results[0].flaky, true, 'pass then blocked');
+  assert.equal(of(log, 'runId').length, 1, 'not retried as infra');
+  assert.equal(of(log, 'start').length, 2, 'run 2 started nothing');
+  assert.equal(r.service_faults.length, 1); assert.match(r.service_faults[0], /cloneFromTemplate/);
+  assert.deepEqual(r.brief, [`AC-1: ${VF.API_SYMPTOM}`], 'the cause never reaches the brief');
+  assert.equal(labeled(docker).length, 0);
+  // a redis restart that fails after run 1: the same
+  const w2 = world(t);
+  const d2 = createFakeDocker();
+  const b = seams({ docker: d2, over: { runApiScenario: async () => { d2.cfg.restartFails = true; return { status: 'pass' }; } } });
+  const r2 = await VF.verifyFeature(w2.args(), b.s);
+  assert.equal(r2.verdict, 'fail');
+  assert.equal(of(b.log, 'runId').length, 1);
+  assert.match(r2.service_faults[0], /redis restart/);
+});
+
+test('(d) a reset fault stays an InfraFault before any builder phase, or when a re-probe shows Docker unreachable', async (t) => {
+  // no migrate: run 1's clone is the first touch of the services; it faults -> InfraFault, retried once, thrown
+  const app = multiApp(); delete app.migrate;
+  const w = world(t, { app });
+  const docker = createFakeDocker(); docker.cfg.pgFail = /CREATE DATABASE "app" TEMPLATE/;
+  const { s, log } = seams({ docker });
   const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
   assert.ok(e instanceof SVC.InfraFault, String(e?.stack ?? e));
-  assert.equal(of(log, 'runId').length, 2, 'retried once');
+  assert.equal(of(log, 'runId').length, 2);
+  assert.equal(of(log, 'seed').length, 0);
   assert.equal(labeled(docker).length, 0);
+  // after builder phases, but `docker version` now fails: a driver-side fault (the retry then refuses: Docker unreachable)
+  const w2 = world(t);
+  const d2 = createFakeDocker();
+  let down = false;
+  const wrap = { docker: async (argv, o) => (down && argv[0] === 'version' ? { code: 1, stdout: '', stderr: 'Cannot connect' } : d2.docker(argv, o)), calls: d2.calls, containers: d2.containers, add: d2.add, cfg: d2.cfg };
+  const b = seams({ docker: wrap, over: { runApiScenario: async () => { d2.cfg.restartFails = true; down = true; return { status: 'pass' }; } } });
+  const e2 = await VF.verifyFeature(w2.args(), b.s).catch((x) => x);
+  assert.ok(e2 instanceof Error);
+  assert.equal(e2.code, VF.DOCKER_UNREACHABLE, String(e2?.message));
+  assert.equal(of(b.log, 'runId').length, 1, 'the first attempt threw an InfraFault; the retry refused before a run id');
+});
+
+test('(b) a template snapshot fault after migrate blocks the set like a failed setup; without a migrate it is an InfraFault', async (t) => {
+  const w = world(t);
+  const docker = createFakeDocker(); docker.cfg.pgFail = /CREATE DATABASE "app_template"/;
+  const { s, log } = seams({ docker });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.deepEqual(r.doc.results.map((x) => x.status), ['blocked']);
+  assert.equal(of(log, 'start').length, 0);
+  assert.equal(of(log, 'runId').length, 1);
+  assert.match(r.service_faults[0], /snapshotTemplate/);
+  const app = multiApp(); delete app.migrate;
+  const w2 = world(t, { app });
+  const d2 = createFakeDocker(); d2.cfg.pgFail = /CREATE DATABASE "app_template"/;
+  const b = seams({ docker: d2 });
+  const e = await VF.verifyFeature(w2.args(), b.s).catch((x) => x);
+  assert.ok(e instanceof SVC.InfraFault);
+  assert.equal(of(b.log, 'runId').length, 2);
+});
+
+test('I2: an InfraFault with something left behind is a plain escape error (cause: the fault), never retried or held as infra', async (t) => {
+  const app = multiApp(); delete app.migrate;
+  const w = world(t, { app });
+  const docker = createFakeDocker();
+  docker.cfg.pgFail = /CREATE DATABASE "app_template"/;
+  const provision = async (specs, o) => { const h = await SVC.provisionServices(specs, { ...o, sleep: async () => {}, pollMs: 0 }); for (const c of labeled(docker)) docker.cfg.rmFails.add(c.id); return h; };
+  const { s, log } = seams({ docker, over: { provision } });
+  const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
+  assert.ok(e instanceof Error);
+  assert.ok(!(e instanceof SVC.InfraFault), 'not an InfraFault');
+  assert.ok(e.cause instanceof SVC.InfraFault, 'the fault is the cause');
+  assert.match(e.message, /could not be removed/);
+  assert.equal(of(log, 'runId').length, 1, 'not retried');
 });
 
 test('(d) driver: an infra fault holds (kind infra) at most twice; the third verification is refused and the feature waits for a person', () => {
@@ -209,20 +282,23 @@ test('(d) driver: an infra fault holds (kind infra) at most twice; the third ver
   assert.equal(DRV.nextAction(f(1), null).do, 'verify', 'after one hold a person released, verification runs again');
   const third = DRV.nextAction(f(2), null);
   assert.equal(third.do, 'hold', 'the third attempt is refused');
-  assert.equal(third.kind, 'infra');
+  assert.equal(third.kind, 'infra_limit');
   assert.equal(DRV.nextAction(f(2), last).do, 'hold');
   assert.equal(DRV.nextAction({ ...f(0), infra_holds: -1 }, last).kind, 'limits', 'an unknown counter holds (limits)');
   // a restart of a ci_passed feature with two holds is refused the same way
   const facts = { orphans_alive: 0, leftover_worktrees: 0, resumes: 0, pr_exists: true, pr_head: 'a'.repeat(40), verdict: 'absent' };
   assert.equal(DRV.resumeAction(f(2), facts).do, 'hold');
   assert.equal(DRV.resumeAction(f(0), facts).do, 'verify');
+  // M2: Docker unreachable has its own hold text
+  const d = DRV.nextAction(f(0), { step: 'verify', kind: 'docker_unreachable' });
+  assert.equal(d.do, 'hold'); assert.equal(d.kind, 'docker'); assert.match(d.reason, /Docker is not reachable/);
 });
 
 // ---- R14: docker unreachable, run id recorded ------------------------------------------------------------------------------------
 test('R14: services configured and Docker unreachable: refuse to verify before any worktree or container; recordRunId is required', async (t) => {
   const w = world(t);
   const { s, log } = seams({ docker: createFakeDocker({ daemonDown: true }) });
-  await assert.rejects(VF.verifyFeature(w.args(), s), /Docker is not reachable/);
+  await assert.rejects(VF.verifyFeature(w.args(), s), (e) => /Docker is not reachable/.test(e.message) && e.code === VF.DOCKER_UNREACHABLE && !(e instanceof SVC.InfraFault));
   assert.equal(of(log, 'setup').length, 0);
   assert.equal(fs.existsSync(w.wt), false);
   const w2 = world(t);
@@ -266,7 +342,8 @@ test('(e) an extra container labeled with this run id fails closed (only recorde
   const { s, log } = seams({ docker, over: { runApiScenario: async () => { docker.add({ labels: { 'factory.run': of(log, 'runId')[0][1] } }); return { status: 'pass' }; } } });
   const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
   assert.ok(e instanceof Error);
-  assert.match(e.message, /container/);
+  assert.match(e.message, /a container labeled with this verification's run id that the driver did not start exists after the app/);
+  assert.ok(!(e instanceof SVC.InfraFault));
   assert.ok(fs.existsSync(w.wt), 'worktree kept');
 });
 
@@ -276,7 +353,18 @@ test('(e) a service container that cannot be removed at the end fails closed: no
   const { s } = seams({ docker, over: { runApiScenario: async () => { for (const c of labeled(docker)) docker.cfg.rmFails.add(c.id); return { status: 'pass' }; } } });
   const e = await VF.verifyFeature(w.args(), s).catch((x) => x);
   assert.ok(e instanceof Error, 'throws');
+  assert.ok(!(e instanceof SVC.InfraFault), 'a plain escape, never an infra hold');
+  assert.match(e.message, /service containers of this verification could not be removed/);
   assert.ok(labeled(docker).length > 0);
+  const vfile = VD.verdictPath('o__r', 'FEATURE-001', w.sha);
+  assert.equal(fs.existsSync(vfile), false, 'no verdict file is written');
+});
+
+test('M4: phase networks (migrate, seed, stop) refuse Docker daemon ports and bad ports; nothing to connect is none', () => {
+  assert.equal(PLAN.phaseNetwork([]), 'none');
+  assert.deepEqual(PLAN.phaseNetwork([5, 5, 6]), { localhostPorts: { bind: [], connect: [5, 6] } });
+  for (const p of [2375, 2376]) assert.throws(() => PLAN.phaseNetwork([p]), /Docker daemon port/);
+  assert.throws(() => PLAN.phaseNetwork([0]), /1-65535/);
 });
 
 test('R8: a foreign listener on ::1 or 127.0.0.1 at a process port, or on ::1 at a service port, refuses the next start', async (t) => {

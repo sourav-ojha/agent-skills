@@ -28,7 +28,7 @@ import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilder
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
 import { startupSweep, dockerCli, InfraFault } from './lib/services.mjs';
-import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable } from './lib/verify.mjs';
+import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
 import { portOf, portInUse } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
@@ -1365,6 +1365,7 @@ async function stepVerify(ctx, f) {
   if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
   if (err instanceof EvaluatorFault) return { step: 'verify', kind: 'evaluator_fault' };
   if (err instanceof InfraFault) return { step: 'verify', kind: 'infra_fault' };
+  if (err?.code === DOCKER_UNREACHABLE) return { step: 'verify', kind: 'docker_unreachable' };
   if (!ok) return { step: 'verify', kind: 'threw' };
   return { step: 'verify', kind: r.verdict };
 }

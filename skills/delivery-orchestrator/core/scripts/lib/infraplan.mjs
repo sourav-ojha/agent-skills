@@ -157,6 +157,17 @@ export function connectPortsFor(process, { ports, plan }) {
   return { bind: [own], connect: out };
 }
 
+// The network of a driver-run phase that only connects (app.migrate, app.seed, app.stop): { localhostPorts: { bind: [], connect } },
+// or 'none' with nothing to connect to. Fails closed like connectPortsFor (1..65535, never a Docker daemon port: R11).
+export function phaseNetwork(connect) {
+  const out = [...new Set(connect)];
+  for (const p of out) {
+    if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`phase connect port ${String(p)} is not an integer 1-65535`);
+    if (DOCKER_PORTS.has(p)) throw new Error(`port ${p} is a Docker daemon port and is never allowed`);
+  }
+  return out.length ? { localhostPorts: { bind: [], connect: out } } : 'none';
+}
+
 // ---- placeholder contexts ----
 // handles: { postgres?: { owner_url, app_url }, redis?: { url } }. A runtime process never sees owner_url.
 const processUrls = (ports) => Object.fromEntries(Object.entries(ports?.processes ?? {}).map(([n, p]) => [n, { url: `http://127.0.0.1:${p}` }]));

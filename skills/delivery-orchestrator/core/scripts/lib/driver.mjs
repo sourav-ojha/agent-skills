@@ -20,7 +20,8 @@ export const RESULTS = Object.freeze({
   push: Object.freeze(['ok', 'error']),
   // evaluator_fault: a ui run faulted twice in a row (U21, U34): no verdict, no fix round; the feature is held (the second time, blocked: U52).
   // infra_fault (phase 1c): a driver-side service fault (Docker) on both attempts of one verification: no verdict, no fix round.
-  verify: Object.freeze(['pass', 'fail', 'threw', 'evaluator_fault', 'infra_fault']),
+  // docker_unreachable: app.services is configured and Docker could not be reached; verification refused before anything ran.
+  verify: Object.freeze(['pass', 'fail', 'threw', 'evaluator_fault', 'infra_fault', 'docker_unreachable']),
   verified: Object.freeze(['ok', 'error']),
   merge: Object.freeze(['merged', 'stale', 'updated', 'held', 'blocked', 'error']),
   block: Object.freeze(['ok', 'error']),
@@ -46,11 +47,11 @@ const stop = (kind, reason, extra = {}) => ({ do: 'stop', kind, reason: cut(reas
 const block = (reason) => ({ do: 'block', reason: cut(reason), attention: true });
 const next = (run) => (typeof run?.stop === 'string' && run.stop ? stop('run_stop', run.stop) : { do: 'next' });
 // Phase 1c: verification of a ci_passed feature, unless its infra holds are used up (the third attempt is refused: the feature
-// waits for a person, who fixes Docker and resets the feature). An unknown counter holds.
+// waits for a person under hold kind infra_limit; `deliver retry` of that hold resets f.infra_holds). An unknown counter holds.
 const verifyOrRefuse = (f) => {
   const n = f.infra_holds ?? 0;
   if (!isCount(n)) return hold('limits', 'infra hold counter unknown');
-  if (n >= MAX_INFRA_HOLDS) return hold('infra', `the service infrastructure (Docker) faulted on ${n} verifications of this feature: refusing another attempt; a person checks Docker`);
+  if (n >= MAX_INFRA_HOLDS) return hold('infra_limit', `the service infrastructure (Docker) faulted on ${n} verifications of this feature: refusing another attempt; a person checks Docker`);
   return { do: 'verify' };
 };
 
@@ -245,6 +246,7 @@ function decide(f, lastResult, run) {
         if (n >= 1) return block('the UI evaluator could not verify this feature twice');
         return hold('evaluator', 'the UI evaluator faulted twice in a row (environment or reply format): a person looks at it; no fix round used');
       }
+      if (is(last, 'verify', 'docker_unreachable')) return hold('docker', 'Docker is not reachable and this repository\'s app.services needs it: start Docker, then retry the feature; no fix round used');
       if (is(last, 'verify', 'infra_fault')) {
         // Phase 1c: a driver-side service fault (retried once inside verification) never costs a fix round and is never a verdict.
         // The hold is counted (f.infra_holds, by the caller); at MAX_INFRA_HOLDS the next attempt is refused (verifyOrRefuse).

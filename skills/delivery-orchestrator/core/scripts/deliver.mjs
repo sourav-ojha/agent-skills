@@ -963,6 +963,8 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
   if (opt['no-ci']) q.no_ci = true;
   if (opt.checks) q.checks = parseList(opt.checks);
   q.stop = null;
+  // Phase 1c: releasing the refusal after the infra holds were used up gives the feature its infra holds back (a person fixed Docker).
+  if (f.hold_kind === 'infra_limit') f.infra_holds = 0;
   f.hold_kind = null; delete f.budget_hold;
   transition(f, 'pr_open', 'retry');
   save(q);
