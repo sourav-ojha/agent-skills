@@ -1,5 +1,5 @@
 // In-memory simulator of the docker CLI for services.mjs tests (phase 1c). It speaks the seam
-// `async (argv, opts) => { code, stdout, stderr }` and supports run, port, exec, inspect, logs, rm and ps. Every call is
+// `async (argv, opts) => { code, stdout, stderr }` and supports run, port, exec, restart, inspect, logs, rm and ps. Every call is
 // recorded in `calls` as { argv, opts } so tests can check what the driver sent.
 //
 // Failure injection (each keyed by service name, 'postgres' or 'redis', taken from the image name):
@@ -14,6 +14,14 @@
 //   failStart:    Set of services whose container is created (labeled, status `created`) but fails to start: code 125, no id.
 //   runThrows:    Set of services whose container is created, then the seam throws (a client timeout).
 //   runGarbage:   Set of services whose container is created, but run exits 0 with stdout that is not a container id.
+// Driver SQL and Redis commands (Task 4): `exec -i ... psql` / `exec -i ... redis-cli` read opts.input as stdin; every input is
+// recorded on the container (`psql`, `redisCmds`). Simulated state: `pgRoleSettings` (rows in pg_db_role_setting, per container;
+// the reset DO block empties it) and `aclUsers` (Redis ACL users created at runtime, lost on `docker restart`).
+//   pgFail:          RegExp; a psql input matching it fails like psql with ON_ERROR_STOP (code 3, stderr echoes the input).
+//   pgCountOutput:   string; replaces the stdout of the pg_db_role_setting count query (garbage output).
+//   resetIneffective: the reset DO block runs but leaves pg_db_role_setting as it was.
+//   redisReply:      string; every redis-cli stdin command gets this reply instead of OK.
+//   restartFails:    `docker restart` fails.
 const SERVICE_OF = (image) => (/^postgres[@:]/.test(image) ? 'postgres' : /^redis[@:]/.test(image) ? 'redis' : 'other');
 
 // Flags of `docker run` that take a value (so the image is the first argument after them that is not a flag).
@@ -25,6 +33,7 @@ export function createFakeDocker(inject = {}) {
     portHost: inject.portHost || '127.0.0.1', readyAfter: inject.readyAfter ?? 1, rmFails: new Set(inject.rmFails || []),
     missing: new Set(inject.missing || []), failStart: new Set(inject.failStart || []), runThrows: new Set(inject.runThrows || []),
     runGarbage: new Set(inject.runGarbage || []),
+    pgFail: null, pgCountOutput: null, resetIneffective: false, redisReply: null, restartFails: false,
   };
   const containers = new Map();
   const calls = [];
@@ -35,9 +44,11 @@ export function createFakeDocker(inject = {}) {
   const fail = (stderr, code = 1) => ({ code, stdout: '', stderr });
   const find = (ref) => containers.get(ref) || [...containers.values()].find((c) => c.id.startsWith(ref));
 
+  const state = () => ({ psql: [], redisCmds: [], pgRoleSettings: 0, aclUsers: new Set() });
+
   function add({ labels = {}, image = 'busybox@sha256:' + '0'.repeat(64), status = 'running' } = {}) {
     const id = newId();
-    containers.set(id, { id, labels, image, service: SERVICE_OF(image), env: {}, cmd: [], ports: {}, status, checks: 0, argv: [] });
+    containers.set(id, { id, labels, image, service: SERVICE_OF(image), env: {}, cmd: [], ports: {}, status, checks: 0, argv: [], ...state() });
     return id;
   }
 
@@ -61,7 +72,7 @@ export function createFakeDocker(inject = {}) {
     if (cfg.failRun.has(service)) return fail(`docker: Error response from daemon: failed to start: ${args.join(' ')}`, 125);
     const id = newId();
     const created = cfg.failStart.has(service);
-    containers.set(id, { id, labels, image, service, env, cmd: args.slice(i + 1), ports, status: created ? 'created' : cfg.exitEarly.has(service) ? 'exited' : 'running', checks: 0, argv: args });
+    containers.set(id, { id, labels, image, service, env, cmd: args.slice(i + 1), ports, status: created ? 'created' : cfg.exitEarly.has(service) ? 'exited' : 'running', checks: 0, argv: args, ...state() });
     if (created) return fail('docker: Error response from daemon: failed to create task for container: OCI runtime create failed', 125);
     if (cfg.runThrows.has(service)) throw new Error('docker client timed out');
     if (cfg.runGarbage.has(service)) return ok('WARNING: something odd happened\n');
@@ -73,10 +84,14 @@ export function createFakeDocker(inject = {}) {
     for (; i < args.length && args[i].startsWith('-'); i++) {
       if (args[i] === '-e') { const v = args[++i]; const k = v.indexOf('='); if (k < 0) env[v] = opts?.env?.[v]; else env[v.slice(0, k)] = v.slice(k + 1); }
     }
+    const interactive = args.slice(0, i).includes('-i');
     const c = find(args[i]);
     if (!c) return fail(`Error response from daemon: No such container: ${args[i]}`);
     if (c.status !== 'running') return fail(`Error response from daemon: container ${c.id} is not running`);
     const cmd = args.slice(i + 1);
+    const input = interactive ? String(opts?.input ?? '') : null;
+    if (cmd[0] === 'psql') return psql(c, cmd, env, input);
+    if (cmd[0] === 'redis-cli' && input !== null) return redisCli(c, env, input);
     const ready = !cfg.neverReady.has(c.service) && ++c.checks > cfg.readyAfter;
     if (cmd[0] === 'pg_isready') return ready ? ok('127.0.0.1:5432 - accepting connections\n') : fail('127.0.0.1:5432 - no response\n', 2);
     if (cmd[0] === 'redis-cli') {
@@ -84,6 +99,29 @@ export function createFakeDocker(inject = {}) {
       return ready ? ok('PONG\n') : fail('Could not connect to Redis at 127.0.0.1:6379: Connection refused\n');
     }
     return fail(`exec: unknown command ${cmd[0]}`, 127);
+  }
+
+  function psql(c, cmd, env, input) {
+    if (input === null) return fail('psql: no input (exec without -i)', 2);
+    if (env.PGPASSWORD !== c.env.POSTGRES_PASSWORD) return fail('psql: error: FATAL:  password authentication failed for user "postgres"\n', 2);
+    c.psql.push({ argv: cmd, input });
+    if (cfg.pgFail && cfg.pgFail.test(input)) return fail(`psql:<stdin>:1: ERROR:  simulated failure\nLINE 1: ${input.split('\n')[0]}\n`, 3);
+    if (/pg_db_role_setting/.test(input) && /\bRESET ALL\b/.test(input) && !cfg.resetIneffective) c.pgRoleSettings = 0;
+    if (/^SELECT count\(\*\) FROM pg_db_role_setting;$/m.test(input)) return ok(cfg.pgCountOutput ?? `${c.pgRoleSettings}\n`);
+    return ok('');
+  }
+
+  function redisCli(c, env, input) {
+    if (env.REDISCLI_AUTH !== c.cmd[c.cmd.indexOf('--requirepass') + 1]) return ok('NOAUTH Authentication required.\n');
+    const out = [];
+    for (const line of input.split('\n').filter(Boolean)) {
+      const words = line.split(' ');
+      c.redisCmds.push(words);
+      if (cfg.redisReply) { out.push(cfg.redisReply); continue; }
+      if (words[0] === 'ACL' && words[1] === 'SETUSER') c.aclUsers.add(words[2]);
+      out.push('OK');
+    }
+    return ok(out.map((x) => x + '\n').join(''));
   }
 
   async function docker(argv, opts = {}) {
@@ -99,6 +137,15 @@ export function createFakeDocker(inject = {}) {
         return ok(`${cfg.portHost}:${c.ports[cp]}\n`);
       }
       case 'exec': return exec(args, opts);
+      case 'restart': {
+        const c = find(args[args.length - 1]);
+        if (!c) return fail(`Error response from daemon: No such container: ${args[args.length - 1]}`);
+        if (cfg.restartFails) return fail(`Error response from daemon: Cannot restart container ${c.id}: simulated`);
+        // tmpfs content and runtime ACL users are lost; the daemon may publish a different ephemeral host port
+        c.aclUsers = new Set(); c.checks = 0; c.status = 'running';
+        for (const k of Object.keys(c.ports)) c.ports[k] = nextPort++;
+        return ok(c.id + '\n');
+      }
       case 'inspect': {
         const c = find(args[args.length - 1]);
         return c ? ok(c.status + '\n') : fail(`Error: No such object: ${args[args.length - 1]}`);

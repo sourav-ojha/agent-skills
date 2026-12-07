@@ -12,7 +12,8 @@
 //   - provisioning is all or nothing: on any fault every container started so far is removed, then every container labeled
 //     with this run id (one that was created but never reported its id), then an InfraFault is thrown.
 // InfraFault is the only error thrown for a driver-side service fault; a plain Error means a programmer mistake.
-// Task 4 adds roles, the template and per-run resets on top of the handles (ownerUrl, appUrl and redis url stay null here).
+// Task 4 (below provisionServices) adds the builder-reachable roles, the protected template, the per-scenario-run reset and the
+// Redis builder ACL, as handle methods; ownerUrl, appUrl and the redis url stay null until bootstrap() fills them.
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { DIGEST_IMAGE } from './config.mjs';
@@ -145,8 +146,11 @@ export async function provisionServices(specs, { runId, docker, now = Date.now, 
   if (typeof runId !== 'string' || !RUN_ID.test(runId)) throw new Error('provisionServices: invalid run id');
   const names = ORDER.filter((n) => specs && Object.hasOwn(specs, n) && specs[n]);
   for (const k of Object.keys(specs || {})) if (!serviceOf(k)) throw new Error(`provisionServices: unknown service ${JSON.stringify(k)}`);
+  if (names.includes('postgres')) checkExtensions(specs.postgres.extensions ?? []);
   const secrets = Object.fromEntries(names.map((n) => [n, newSecret()]));
-  const redact = redactor(Object.values(secrets));
+  // Every secret the driver knows for this run; bootstrap() adds the role and builder passwords, so they are redacted too.
+  const known = Object.values(secrets);
+  const redact = redactor(known);
   // Every argv is built (and every spec checked) before anything starts, so programmer misuse never leaves a container behind.
   const argvs = Object.fromEntries(names.map((n) => [n, dockerRunArgv(specs[n], { runId, name: n, secret: secrets[n] })]));
   const started = []; // { name, id, removed }
@@ -191,9 +195,13 @@ export async function provisionServices(specs, { runId, docker, now = Date.now, 
 
       const h = name === 'postgres' ? { port, ownerUrl: null, appUrl: null, containerId: id } : { port, url: null, containerId: id };
       // Readable by the driver, but not enumerable: a spread, JSON.stringify or console.log of a handle does not carry them.
-      const adminUrl = name === 'postgres' ? `postgres://postgres:${secret}@127.0.0.1:${port}/postgres` : `redis://:${secret}@127.0.0.1:${port}`;
-      Object.defineProperty(h, 'adminUrl', { value: adminUrl, enumerable: false });
+      // adminUrl follows h.port (a redis restart can move the published port).
+      const adminUrl = name === 'postgres' ? () => `postgres://postgres:${secret}@127.0.0.1:${h.port}/postgres` : () => `redis://:${secret}@127.0.0.1:${h.port}`;
+      Object.defineProperty(h, 'adminUrl', { get: adminUrl, enumerable: false });
       Object.defineProperty(h, 'adminPassword', { value: secret, enumerable: false });
+      const ctx = { docker, secret, known, redact, now, sleep, readyTimeoutMs, pollMs };
+      if (name === 'postgres') attachPostgres(h, ctx, specs.postgres.extensions ?? []);
+      else attachRedis(h, ctx);
       handles[name] = h;
     } catch (e) {
       throw await fault(name, e instanceof StepFailure || e instanceof InfraFault ? e.message : `unexpected error: ${e?.message ?? e}`);
@@ -254,11 +262,14 @@ export async function sweepContainers({ docker, runId } = {}) {
 // daemon and config) plus opts.env (used to hand a secret to `-e NAME` without putting it in argv). Output is capped; a timeout
 // kills the client and reports code 124.
 export const DOCKER_ENV_ALLOW = Object.freeze(['PATH', 'HOME', 'USER', 'TMPDIR', 'DOCKER_HOST', 'DOCKER_CONFIG', 'DOCKER_CONTEXT', 'DOCKER_CERT_PATH', 'DOCKER_TLS_VERIFY']);
-export function dockerCli(argv, { env = {}, timeoutMs = 120_000, bin = 'docker', maxOutput = 1024 * 1024 } = {}) {
+// opts.input, when given, is written to the client's stdin (`docker exec -i`): the driver's SQL and Redis commands travel there, so
+// role and ACL passwords never appear in argv.
+export function dockerCli(argv, { env = {}, input, timeoutMs = 120_000, bin = 'docker', maxOutput = 1024 * 1024 } = {}) {
   const base = {};
   for (const k of DOCKER_ENV_ALLOW) if (process.env[k] !== undefined) base[k] = process.env[k];
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, argv, { env: { ...base, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, argv, { env: { ...base, ...env }, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+    if (input !== undefined) { child.stdin.on('error', () => {}); child.stdin.end(String(input)); }
     let stdout = ''; let stderr = ''; let timedOut = false;
     child.stdout.on('data', (d) => { if (stdout.length < maxOutput) stdout = (stdout + d).slice(0, maxOutput); });
     child.stderr.on('data', (d) => { if (stderr.length < maxOutput) stderr = (stderr + d).slice(0, maxOutput); });
@@ -269,5 +280,265 @@ export function dockerCli(argv, { env = {}, timeoutMs = 120_000, bin = 'docker',
       if (timedOut) resolve({ code: 124, stdout, stderr: `${stderr}${stderr ? '\n' : ''}docker timed out after ${timeoutMs} ms` });
       else resolve({ code: code ?? (signal ? 128 : 1), stdout, stderr });
     });
+  });
+}
+
+// ---- Task 4: roles, database, extensions, template, reset, Redis ACL ----------------------------------------------------------
+// Postgres (spec T1, T5, rulings C3, C4, I3):
+//   - `owner` (NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS) owns the working database and runs migrate/seed;
+//     `app` is a non-owner runtime role (RLS applies) that gets CONNECT on the database and table/sequence/schema privileges
+//     through the owner's default privileges. PUBLIC loses CONNECT on the database (and on postgres and template1) and CREATE
+//     on schema public.
+//   - extensions come from config, only from PG_EXTENSIONS_ALLOWED, and are created by the driver as superuser. A database owner
+//     could still create *trusted* extensions on its own, so an event trigger owned by the superuser rejects any CREATE/ALTER
+//     EXTENSION that actually changes something when run by a non-superuser (SQLSTATE 42501). `CREATE EXTENSION IF NOT EXISTS`
+//     of an already created extension, common in migrations, changes nothing and passes.
+//   - the driver connects only to the `postgres` maintenance database (`psql -d postgres`), with one exception: bootstrap
+//     `\connect`s once to the working database it has just created, before any builder phase, to create extensions, the guard and
+//     default privileges (all per-database). After migrate it never connects to a database builder code has touched.
+//   - template: after migrate, `CREATE DATABASE tpl TEMPLATE db`, then ALLOW_CONNECTIONS false (datallowconn = false) and
+//     REVOKE CONNECT FROM PUBLIC; tpl stays owned by the superuser, so builder roles can neither connect to nor alter it.
+//   - per scenario run: terminate connections, DROP DATABASE db WITH (FORCE), CREATE DATABASE db TEMPLATE tpl OWNER owner,
+//     re-apply the database ACL (CREATE DATABASE does not copy it), empty pg_db_role_setting; assertClean() checks it is empty.
+//   - identifiers match IDENT and are always double-quoted; the only literals are validated names and generated hex passwords,
+//     quoted by sqlLiteral. No builder-controlled string ever enters driver SQL. SQL travels to psql on stdin, never argv.
+// Redis (spec T2, ruling I4): the builder user gets an explicit command allowlist (REDIS_BUILDER_COMMANDS), all keys and
+// channels. The admin is the `default` user with the per-run requirepass password, known only to the driver; builder code only
+// ever gets the builder user's URL. ACL users live in memory only (no aclfile, tmpfs data), so restart() re-applies them.
+const IDENT = /^[a-z][a-z0-9_]{0,30}$/;
+const RESERVED_IDENT = new Set(['postgres', 'template0', 'template1', 'public', 'default']);
+
+export const PG_NAMES = Object.freeze({ db: 'app', owner: 'app_owner', app: 'app_user', tpl: 'app_template' });
+export const REDIS_BUILDER_USER = 'app';
+export const PG_EXTENSIONS_ALLOWED = Object.freeze(['pgcrypto', 'uuid-ossp', 'citext', 'pg_trgm', 'btree_gin', 'btree_gist', 'hstore', 'ltree']);
+export const ROLE_SETTINGS_COUNT_SQL = 'SELECT count(*) FROM pg_db_role_setting;';
+
+function ident(name) {
+  if (typeof name !== 'string' || !IDENT.test(name) || RESERVED_IDENT.has(name) || name.startsWith('pg_')) {
+    throw new Error(`invalid identifier ${JSON.stringify(String(name).slice(0, 40))}: must match ${IDENT} and not be reserved`);
+  }
+  return name;
+}
+export function sqlIdent(name) {
+  return `"${ident(name)}"`;
+}
+// A standard SQL string literal (standard_conforming_strings is on). Backslashes and NUL are refused outright.
+export function sqlLiteral(s) {
+  if (typeof s !== 'string' || /[\\\u0000]/.test(s)) throw new Error('sqlLiteral: refused value');
+  return `'${s.replace(/'/g, "''")}'`;
+}
+function secretLiteral(pw) {
+  if (typeof pw !== 'string' || !SECRET.test(pw)) throw new Error('invalid generated password');
+  return sqlLiteral(pw);
+}
+function checkExtensions(extensions) {
+  if (!Array.isArray(extensions)) throw new Error('postgres extensions must be a list');
+  for (const x of extensions) {
+    if (!PG_EXTENSIONS_ALLOWED.includes(x)) throw new Error(`postgres extension ${JSON.stringify(String(x).slice(0, 40))} is not allowed (allowed: ${PG_EXTENSIONS_ALLOWED.join(', ')})`);
+  }
+  return extensions;
+}
+const roleSql = (name, pw) => `CREATE ROLE ${sqlIdent(name)} WITH LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS PASSWORD ${pw === undefined ? 'NULL' : secretLiteral(pw)};`;
+
+const GUARD_FN = `CREATE FUNCTION factory_guard.deny_extension() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$
+BEGIN
+  IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) AND EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger_ddl_commands()) THEN
+    RAISE EXCEPTION 'extensions are created by the factory driver only' USING ERRCODE = '42501';
+  END IF;
+END
+$guard$;`;
+
+// Pure: the bootstrap statements, run by the driver as superuser starting in the postgres database (see the notes above).
+// Passwords are optional here (omitted: PASSWORD NULL, no password login); bootstrap() always passes generated ones.
+export function postgresBootstrapSql({ db, owner, app, extensions, ownerPassword, appPassword }) {
+  const [D, O, A] = [sqlIdent(db), sqlIdent(owner), sqlIdent(app)];
+  if (owner === app) throw new Error('owner and app must be different roles');
+  const exts = checkExtensions(extensions);
+  return [
+    roleSql(owner, ownerPassword),
+    roleSql(app, appPassword),
+    `CREATE DATABASE ${D} OWNER ${O};`,
+    `REVOKE ALL ON DATABASE ${D} FROM PUBLIC;`,
+    `GRANT CONNECT, TEMPORARY ON DATABASE ${D} TO ${A};`,
+    // builder roles reach no database but the working one (the driver, a superuser, is unaffected)
+    'REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC;',
+    'REVOKE CONNECT, TEMPORARY ON DATABASE template1 FROM PUBLIC;',
+    `\\connect ${ident(db)}`,
+    'REVOKE CREATE ON SCHEMA public FROM PUBLIC;',
+    `GRANT USAGE ON SCHEMA public TO ${A};`,
+    ...exts.map((x) => `CREATE EXTENSION IF NOT EXISTS "${x}";`),
+    'CREATE SCHEMA factory_guard;',
+    'REVOKE ALL ON SCHEMA factory_guard FROM PUBLIC;',
+    GUARD_FN,
+    "CREATE EVENT TRIGGER factory_deny_extension ON ddl_command_end WHEN TAG IN ('CREATE EXTENSION', 'ALTER EXTENSION') EXECUTE FUNCTION factory_guard.deny_extension();",
+    `ALTER DEFAULT PRIVILEGES FOR ROLE ${O} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${A};`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE ${O} GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO ${A};`,
+    `ALTER DEFAULT PRIVILEGES FOR ROLE ${O} GRANT USAGE ON SCHEMAS TO ${A};`,
+  ];
+}
+
+const terminateSql = (db) => `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${sqlLiteral(ident(db))} AND pid <> pg_backend_pid();`;
+
+// Pure: snapshot the migrated working database into the protected template (from the postgres database).
+export function snapshotTemplateSql(db, tpl) {
+  const [D, T] = [sqlIdent(db), sqlIdent(tpl)];
+  if (db === tpl) throw new Error('template and working database must differ');
+  return [
+    terminateSql(db),
+    `DROP DATABASE IF EXISTS ${T} WITH (FORCE);`,
+    `CREATE DATABASE ${T} TEMPLATE ${D};`,
+    `ALTER DATABASE ${T} WITH ALLOW_CONNECTIONS false;`,
+    `REVOKE CONNECT, TEMPORARY ON DATABASE ${T} FROM PUBLIC;`,
+  ];
+}
+
+// Pure: re-clone the working database from the template (from the postgres database). owner and app are required: the clone is
+// owned by owner and CREATE DATABASE does not copy the database ACL, so app's CONNECT is granted again.
+export function cloneFromTemplateSql(db, tpl, { owner, app } = {}) {
+  const [D, T, O, A] = [sqlIdent(db), sqlIdent(tpl), sqlIdent(owner), sqlIdent(app)];
+  if (db === tpl) throw new Error('template and working database must differ');
+  return [
+    terminateSql(db),
+    `DROP DATABASE IF EXISTS ${D} WITH (FORCE);`,
+    `CREATE DATABASE ${D} TEMPLATE ${T} OWNER ${O};`,
+    `REVOKE ALL ON DATABASE ${D} FROM PUBLIC;`,
+    `GRANT CONNECT, TEMPORARY ON DATABASE ${D} TO ${A};`,
+  ];
+}
+
+// Pure: empty pg_db_role_setting (ALTER ROLE ... SET / ALTER DATABASE ... SET / ALTER ROLE ... IN DATABASE ... SET left by a
+// scenario run). Names come from the catalogs and are quoted with format('%I'); a row naming nothing fails the block (closed).
+export function resetClusterStateSql() {
+  return [`DO $reset$
+DECLARE r record;
+BEGIN
+  FOR r IN SELECT s.setdatabase, s.setrole, d.datname, a.rolname FROM pg_catalog.pg_db_role_setting s
+           LEFT JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase LEFT JOIN pg_catalog.pg_roles a ON a.oid = s.setrole LOOP
+    IF r.setrole = 0 THEN EXECUTE format('ALTER DATABASE %I RESET ALL', r.datname);
+    ELSIF r.setdatabase = 0 THEN EXECUTE format('ALTER ROLE %I RESET ALL', r.rolname);
+    ELSE EXECUTE format('ALTER ROLE %I IN DATABASE %I RESET ALL', r.rolname, r.datname);
+    END IF;
+  END LOOP;
+END
+$reset$;`];
+}
+
+// The builder's Redis commands: what ioredis and BullMQ (v5: queue, worker, flow producer, events, Lua scripts) send, directly
+// or from their Lua scripts (Redis checks the ACL for redis.call too). Deliberately absent: CONFIG, MODULE, DEBUG, REPLICAOF,
+// SLAVEOF, SAVE, BGSAVE, BGREWRITEAOF, FUNCTION, FCALL, SCRIPT FLUSH/KILL/DEBUG, FLUSHALL, FLUSHDB, SHUTDOWN, ACL, MONITOR,
+// MIGRATE, DUMP/RESTORE, SYNC/PSYNC, SWAPDB, CLUSTER, FAILOVER, CLIENT LIST/KILL/PAUSE, OBJECT, MEMORY, LATENCY, SORT, WAIT.
+// Lua scripts run under the same ACL, so EVAL gives nothing beyond this list (and the scripting engine has no file access).
+export const REDIS_BUILDER_COMMANDS = Object.freeze([
+  // connection and server info
+  'auth', 'hello', 'ping', 'echo', 'select', 'quit', 'reset', 'info', 'time', 'client|setname', 'client|setinfo', 'client|id', 'client|getname',
+  // scripting (BullMQ is Lua-based)
+  'eval', 'evalsha', 'script|load', 'script|exists',
+  // keyspace
+  'del', 'unlink', 'exists', 'expire', 'pexpire', 'expireat', 'pexpireat', 'ttl', 'pttl', 'persist', 'type', 'keys', 'scan', 'rename', 'renamenx', 'dbsize',
+  // strings
+  'get', 'set', 'setnx', 'setex', 'psetex', 'getset', 'getdel', 'getex', 'mget', 'mset', 'msetnx', 'incr', 'incrby', 'incrbyfloat', 'decr', 'decrby', 'append', 'strlen',
+  // hashes
+  'hset', 'hsetnx', 'hget', 'hmset', 'hmget', 'hgetall', 'hdel', 'hexists', 'hincrby', 'hincrbyfloat', 'hkeys', 'hvals', 'hlen', 'hscan', 'hstrlen',
+  // lists
+  'lpush', 'rpush', 'lpushx', 'rpushx', 'lpop', 'rpop', 'lrange', 'llen', 'lrem', 'lindex', 'lset', 'ltrim', 'linsert', 'lpos', 'lmove', 'blmove', 'rpoplpush', 'brpoplpush', 'blpop', 'brpop',
+  // sets
+  'sadd', 'srem', 'smembers', 'sismember', 'smismember', 'scard', 'spop', 'srandmember', 'sscan', 'sinter', 'sunion', 'sdiff',
+  // sorted sets
+  'zadd', 'zrem', 'zrange', 'zrangebyscore', 'zrevrange', 'zrevrangebyscore', 'zrangebylex', 'zcard', 'zscore', 'zmscore', 'zincrby', 'zcount', 'zrank', 'zrevrank',
+  'zpopmin', 'zpopmax', 'bzpopmin', 'bzpopmax', 'zremrangebyscore', 'zremrangebyrank', 'zscan',
+  // streams
+  'xadd', 'xread', 'xrange', 'xrevrange', 'xlen', 'xdel', 'xtrim', 'xgroup', 'xack', 'xreadgroup', 'xinfo', 'xclaim', 'xautoclaim', 'xpending',
+  // pub/sub
+  'publish', 'subscribe', 'psubscribe', 'unsubscribe', 'punsubscribe',
+  // transactions
+  'multi', 'exec', 'discard', 'watch', 'unwatch',
+]);
+
+// Pure: the redis-cli commands (run as the admin `default` user) that create the builder user with exactly that allowlist.
+export function redisAclCommands({ builderUser, builderPassword }) {
+  ident(builderUser);
+  if (typeof builderPassword !== 'string' || !SECRET.test(builderPassword)) throw new Error('invalid generated password');
+  return [['ACL', 'SETUSER', builderUser, 'reset', 'on', `>${builderPassword}`, '~*', '&*', '-@all', ...REDIS_BUILDER_COMMANDS.map((c) => `+${c}`)]];
+}
+
+const PSQL_ARGV = (id) => ['exec', '-i', '-e', 'PGPASSWORD', id, 'psql', '-X', '-q', '-At', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-U', 'postgres', '-d', 'postgres'];
+const REDIS_CLI_ARGV = (id) => ['exec', '-i', '-e', 'REDISCLI_AUTH', id, 'redis-cli'];
+const define = (h, name, fn) => Object.defineProperty(h, name, { value: fn, enumerable: false });
+
+async function psql(h, ctx, statements, what) {
+  const r = await call(ctx.docker, PSQL_ARGV(h.containerId), { env: { PGPASSWORD: ctx.secret }, input: statements.join('\n') + '\n' }, { redact: ctx.redact, service: 'postgres', what });
+  if (r.code !== 0) throw new InfraFault(ctx.redact(`postgres ${what} failed (code ${r.code}): ${(r.stderr.trim() || r.stdout.trim()).slice(0, 500)}`), { service: 'postgres' });
+  return r;
+}
+
+function attachPostgres(h, ctx, extensions) {
+  const st = { bootstrapped: false, busy: false, snapshotted: false };
+  const N = PG_NAMES;
+  define(h, 'bootstrap', async () => {
+    if (st.bootstrapped || st.busy) throw new Error('postgres.bootstrap: already bootstrapped');
+    st.busy = true;
+    try {
+      const ownerPassword = newSecret(); const appPassword = newSecret();
+      ctx.known.push(ownerPassword, appPassword);
+      await psql(h, ctx, postgresBootstrapSql({ db: N.db, owner: N.owner, app: N.app, extensions, ownerPassword, appPassword }), 'bootstrap');
+      h.ownerUrl = `postgres://${N.owner}:${ownerPassword}@127.0.0.1:${h.port}/${N.db}`;
+      h.appUrl = `postgres://${N.app}:${appPassword}@127.0.0.1:${h.port}/${N.db}`;
+      st.bootstrapped = true;
+    } finally { st.busy = false; }
+  });
+  define(h, 'snapshotTemplate', async () => {
+    if (!st.bootstrapped) throw new Error('postgres.snapshotTemplate: bootstrap first');
+    await psql(h, ctx, snapshotTemplateSql(N.db, N.tpl), 'snapshotTemplate');
+    st.snapshotted = true;
+  });
+  define(h, 'cloneFromTemplate', async () => {
+    if (!st.snapshotted) throw new Error('postgres.cloneFromTemplate: snapshotTemplate first');
+    await psql(h, ctx, [...cloneFromTemplateSql(N.db, N.tpl, { owner: N.owner, app: N.app }), ...resetClusterStateSql()], 'cloneFromTemplate');
+  });
+  // Fails closed: a failed query, or output that is not exactly one count, is a fault, never "clean".
+  define(h, 'assertClean', async () => {
+    const r = await psql(h, ctx, [ROLE_SETTINGS_COUNT_SQL], 'assertClean');
+    const out = r.stdout.trim();
+    if (!/^\d+$/.test(out)) throw new InfraFault(ctx.redact(`postgres assertClean: unexpected output ${JSON.stringify(out.slice(0, 80))}`), { service: 'postgres' });
+    if (Number(out) !== 0) throw new InfraFault(`postgres assertClean: pg_db_role_setting is not empty (${Number(out)} rows)`, { service: 'postgres' });
+  });
+}
+
+function attachRedis(h, ctx) {
+  const st = { builderPassword: null };
+  const applyAcl = async (what) => {
+    const cmds = redisAclCommands({ builderUser: REDIS_BUILDER_USER, builderPassword: st.builderPassword });
+    const r = await call(ctx.docker, REDIS_CLI_ARGV(h.containerId), { env: { REDISCLI_AUTH: ctx.secret }, input: cmds.map((c) => c.join(' ')).join('\n') + '\n' }, { redact: ctx.redact, service: 'redis', what });
+    const replies = r.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (r.code !== 0 || replies.length !== cmds.length || replies.some((x) => x !== 'OK')) {
+      throw new InfraFault(ctx.redact(`redis ${what}: ACL SETUSER failed (code ${r.code}): ${(r.stdout.trim() + ' ' + r.stderr.trim()).trim().slice(0, 300)}`), { service: 'redis' });
+    }
+  };
+  define(h, 'bootstrap', async () => {
+    if (st.builderPassword) throw new Error('redis.bootstrap: already bootstrapped');
+    const pw = newSecret();
+    ctx.known.push(pw);
+    st.builderPassword = pw;
+    try {
+      await applyAcl('bootstrap');
+    } catch (e) { st.builderPassword = null; throw e; }
+    h.url = `redis://${REDIS_BUILDER_USER}:${pw}@127.0.0.1:${h.port}`;
+  });
+  // Per scenario run (T5: functions and the script cache survive FLUSHALL). Data and runtime ACL users are lost with the
+  // restart, and the daemon may publish a different loopback port, so the port is read back and the ACL re-applied.
+  define(h, 'restart', async () => {
+    if (!st.builderPassword) throw new Error('redis.restart: bootstrap first');
+    const fail = (m) => new InfraFault(ctx.redact(`redis restart: ${m}`), { service: 'redis' });
+    const r = await call(ctx.docker, ['restart', h.containerId], {}, { redact: ctx.redact, service: 'redis', what: 'restart' });
+    if (r.code !== 0) throw fail(`docker restart failed (code ${r.code}): ${r.stderr.trim().slice(0, 300)}`);
+    try {
+      await waitReady({ docker: ctx.docker, name: 'redis', id: h.containerId, check: SERVICES.redis.ready(h.containerId, ctx.secret), now: ctx.now, sleep: ctx.sleep, readyTimeoutMs: ctx.readyTimeoutMs, pollMs: ctx.pollMs, redact: ctx.redact });
+    } catch (e) { throw fail(e.message); }
+    const pr = await call(ctx.docker, ['port', h.containerId, `${SERVICES.redis.port}/tcp`], {}, { redact: ctx.redact, service: 'redis', what: 'port' });
+    const port = pr.code === 0 ? parsePublishedPort(pr.stdout) : null;
+    if (port === null) throw fail('published port is not a single 127.0.0.1 binding after restart');
+    h.port = port;
+    await applyAcl('restart');
+    h.url = `redis://${REDIS_BUILDER_USER}:${st.builderPassword}@127.0.0.1:${h.port}`;
   });
 }
