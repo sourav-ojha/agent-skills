@@ -1509,24 +1509,37 @@ function reportHardStops(ctx) {
 // factory.run-labeled containers and volumes that dead runs left. This driver holds this repository's lock, so no run of THIS
 // repository is live. Another repository's driver may be mid-verification, and its run ids are NOT yet recorded in its lock file
 // (Task 8 stores the run id there); until then any other live or unreadable lock makes every labeled container count as live, so
-// the sweep never kills a running verification. Only labeled objects are ever touched. Skipped entirely without app.services (no
-// docker call). An unreachable daemon is one warning here: refusing to verify without Docker is Task 8's job, not the sweep's.
+// the sweep never kills a running verification. The locks are RE-SCANNED for every object right before its removal (isLive is
+// called per object by startupSweep), so a driver that locks and starts a run after the sweep began is seen. Fail closed: an
+// unreadable lock, an odd file name in locks/, or a scan error counts as live. Only locks under this FACTORY_HOME are visible.
+// Only labeled objects are ever touched. Skipped entirely without app.services (no docker call). An unreachable daemon is one
+// warning here: refusing to verify without Docker is Task 8's job, not the sweep's.
+function otherLocks(ctx) {
+  const sys = ctx.deps.lockSys ? { sys: ctx.deps.lockSys } : {};
+  let names;
+  try { names = fs.readdirSync(path.join(ctx.fh, 'locks')); } catch (e) { return e?.code === 'ENOENT' ? [] : [{ key: '(locks directory)', why: 'unreadable' }]; }
+  const found = [];
+  for (const n of names) {
+    if (n === `${ctx.key}.lock` || n.startsWith(`${ctx.key}.lock.`)) continue; // this repository's own lock (and its takeover files)
+    const m = /^(.+)\.lock$/.exec(n);
+    if (!m) { found.push({ key: n.slice(0, 60), why: 'unexpected file name' }); continue; }
+    try {
+      const st = inspect(m[1], { home: ctx.fh, ...sys }).state;
+      if (st === 'live') found.push({ key: m[1], why: 'live' }); else if (st === 'unreadable') found.push({ key: m[1], why: 'unreadable' });
+    } catch { found.push({ key: m[1], why: 'unreadable' }); }
+  }
+  return found;
+}
 export async function dockerSweep(ctx) {
   if (!ctx.policy?.app?.services) return;
-  const sys = ctx.deps.lockSys ? { sys: ctx.deps.lockSys } : {};
-  let otherLive = false;
-  let names = [];
-  try { names = fs.readdirSync(path.join(ctx.fh, 'locks')); } catch { /* no locks directory: no other driver */ }
-  for (const n of names) {
-    const m = /^(.+)\.lock$/.exec(n);
-    if (!m || m[1] === ctx.key) continue;
-    try { if (inspect(m[1], { home: ctx.fh, ...sys }).state !== 'stale') otherLive = true; } catch { otherLive = true; } // fail closed
-  }
+  const blockers = new Map();
+  const isLive = () => { const f = otherLocks(ctx); for (const x of f) blockers.set(`${x.key} (${x.why})`, true); return f.length > 0; };
   try {
-    const r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive: () => otherLive });
+    const r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive });
     if (r.removed.length) ctx.out(`docker sweep: removed ${r.removed.length} leftover object(s) from earlier runs`);
+    if (blockers.size) ctx.out(`warning: the Docker leftover sweep left ${r.skipped.length} labeled object(s) alone because another factory lock is held: ${[...blockers.keys()].join(', ')}`);
   } catch (e) {
-    ctx.out(`warning: the Docker leftover sweep did not run (${redactLine(e)}); start Docker before a verification that needs services`);
+    ctx.out(`warning: the Docker leftover sweep failed (some leftovers may remain): ${redactLine(e)}; start Docker before a verification that needs services`);
   }
 }
 

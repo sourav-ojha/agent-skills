@@ -276,13 +276,14 @@ export async function prepareImages({ config, docker } = {}) {
   const services = config?.app?.services;
   const images = [...new Set(Object.values(services || {}).map((s) => s?.image))];
   for (const image of images) if (typeof image !== 'string' || !DIGEST_IMAGE.test(image)) throw new Error('prepareImages: every image must be pinned by digest (name@sha256:<64 hex>)');
-  const redact = redactor([]);
+  const redact = redactor([]); // prepare handles no secrets; the redactor is only the shared control-character/length scrub
   const pulled = []; const present = [];
   for (const image of images) {
     const has = (l) => Array.isArray(l) && l.some((d) => d.endsWith(`@${DIGEST_OF(image)}`));
     if (has(await repoDigests(docker, image, redact))) { present.push(image); continue; }
     const r = await call(docker, ['pull', image], {}, { redact, service: null, what: 'pull' });
     if (r.code !== 0) throw new InfraFault(`docker pull ${image} failed (code ${r.code}): ${redact((r.stderr.trim() || r.stdout.trim()).slice(0, 300))}`);
+    // Belt and braces: docker itself verifies the digest of what it pulls; this re-checks that the image is now known by it.
     if (!has(await repoDigests(docker, image, redact))) throw new InfraFault(`the image pulled for ${image} does not have the requested digest ${DIGEST_OF(image)}; it was not trusted (is the digest wrong for this platform, or was the image replaced?)`);
     pulled.push(image);
   }
@@ -295,7 +296,8 @@ export async function prepareImages({ config, docker } = {}) {
 // removed: container ids (12 hex) and `volume:<name>`; skipped: live ones and label values that are not run ids (left alone).
 export async function startupSweep({ docker, isLive } = {}) {
   if (typeof docker !== 'function' || typeof isLive !== 'function') throw new Error('startupSweep: docker and isLive required');
-  const redact = redactor([]);
+  const redact = redactor([]); // no secrets here; see prepareImages
+  // isLive is evaluated per object, immediately before its removal (never cached): a run that went live since the listing is seen.
   const list = async (argv, what) => {
     const r = await call(docker, argv, {}, { redact, service: null, what });
     if (r.code !== 0) throw new InfraFault(`docker ${what} failed (code ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);

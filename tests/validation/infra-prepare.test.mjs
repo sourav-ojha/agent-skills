@@ -130,9 +130,19 @@ function cliRepo({ cfg, docker = 'present' } = {}) {
   fs.mkdirSync(bin);
   fs.copyFileSync(FAKE_GH, path.join(bin, 'gh.mjs'));
   fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nexec node "${path.join(bin, 'gh.mjs')}" "$@"\n`, { mode: 0o755 });
+  // A stateful fake docker client: `absent` images are missing until a pull succeeds; `mismatch` pulls a different digest;
+  // `pullfail` fails the pull; `present` has every image already. State lives in $DOCKER_STATE (one file per image).
   const dockerBody = docker === 'down'
     ? 'echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1'
-    : 'case "$1" in version) echo 27.0.0;; image) for a; do last="$a"; done; echo "[\\"$last\\"]";; *) echo "unexpected: $*" >&2; exit 1;; esac';
+    : `st="${path.join(root, 'dstate')}"; mkdir -p "$st"; mode=${docker}
+last=""; for a; do last="$a"; done; f="$st/$(echo "$last" | tr '/@:' '___')"
+case "$1" in
+  version) echo 27.0.0;;
+  image) if [ "$mode" = present ]; then echo "[\\"$last\\"]"; elif [ -f "$f" ]; then cat "$f"; else echo "Error response from daemon: No such image: $last" >&2; exit 1; fi;;
+  pull) echo "pull $last" >> "$st/pulls"; if [ "$mode" = pullfail ]; then echo "pull access denied for $last" >&2; exit 1; fi
+        if [ "$mode" = mismatch ]; then echo "[\\"\${last%@*}@sha256:$(printf 'c%.0s' $(seq 64))\\"]" > "$f"; else echo "[\\"$last\\"]" > "$f"; fi; echo "Digest: $last";;
+  *) echo "unexpected: $*" >&2; exit 1;;
+esac`;
   fs.writeFileSync(path.join(bin, 'docker'), `#!/bin/sh\n${dockerBody}\n`, { mode: 0o755 });
   sh(root, 'init', '-q', '--bare', '-b', 'main', origin);
   sh(root, 'clone', '-q', origin, work);
@@ -147,7 +157,7 @@ function cliRepo({ cfg, docker = 'present' } = {}) {
   fs.writeFileSync(state, JSON.stringify({ origin, prs: [], calls: [] }));
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAKE_GH_STATE: state, SKILL_RUNLOG: 'off', FACTORY_HOME: home };
   const d = (...a) => { const r = spawnSync('node', [DELIVER, ...a, '--dir', work], { encoding: 'utf8', env }); return { code: r.status, out: r.stdout, err: r.stderr }; };
-  return { root, d };
+  return { root, d, pulls: () => { try { return fs.readFileSync(path.join(root, 'dstate', 'pulls'), 'utf8').trim().split('\n'); } catch { return []; } } };
 }
 test('deliver prepare: images present locally are listed and nothing is pulled (exit 0)', () => {
   const r = cliRepo({ cfg: config });
@@ -174,4 +184,86 @@ test('deliver prepare: an unreachable Docker daemon is exit 2 with a hint to sta
 test('deliver help documents prepare', () => {
   const x = spawnSync('node', [DELIVER, 'help'], { encoding: 'utf8' });
   assert.match(x.stdout, /prepare/);
+});
+test('deliver prepare: absent images are pulled, listed as pulled, and a second run pulls nothing', () => {
+  const r = cliRepo({ cfg: config, docker: 'absent' });
+  const x = r.d('prepare');
+  assert.equal(x.code, 0, x.out + x.err);
+  assert.match(x.out, new RegExp(`pulled\\s+${PG}`)); assert.match(x.out, new RegExp(`pulled\\s+${RD}`));
+  assert.equal(r.pulls().length, 2);
+  const y = r.d('prepare');
+  assert.equal(y.code, 0, y.out + y.err);
+  assert.match(y.out, /present/); assert.doesNotMatch(y.out, /pulled/);
+  assert.equal(r.pulls().length, 2, 'no pull on the second run');
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+test('deliver prepare: a digest mismatch after the pull is exit 2', () => {
+  const r = cliRepo({ cfg: config, docker: 'mismatch' });
+  const x = r.d('prepare');
+  assert.equal(x.code, 2, x.out + x.err);
+  assert.match(x.err, /digest/);
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+test('deliver prepare: a pull failure is exit 2', () => {
+  const r = cliRepo({ cfg: config, docker: 'pullfail' });
+  const x = r.d('prepare');
+  assert.equal(x.code, 2, x.out + x.err);
+  assert.match(x.err, /pull/);
+  fs.rmSync(r.root, { recursive: true, force: true });
+});
+
+// ---- sweep and locks ----------------------------------------------------------------------------------------------------------
+const lockLib = await import(path.join(SK, 'core', 'scripts', 'lib', 'lock.mjs'));
+const lockHome = () => { const h = tmpDir('sweep-lock-'); fs.mkdirSync(path.join(h, 'locks'), { recursive: true, mode: 0o700 }); return h; };
+test('driver sweep: a lock appearing between the ps listing and the rm stops the removal (locks are re-scanned per object)', async () => {
+  const f = createFakeDocker(); const home = lockHome();
+  const leftover = f.add({ labels: { 'factory.run': 'old' } });
+  let h = null;
+  const docker = async (argv, o) => { const r = await f.docker(argv, o); if (argv[0] === 'ps') h = lockLib.acquire('p__q', { home }); return r; }; // another driver locks right after the listing
+  try {
+    const ctx = ctxFor(config.app.services, docker, home);
+    await fac.dockerSweep(ctx);
+    assert.ok(f.containers.has(leftover), 'not removed');
+    assert.ok(!f.calls.some((c) => c.argv[0] === 'rm'));
+    assert.ok(ctx.lines.some((l) => /^warning:.*p__q \(live\)/.test(l)), ctx.lines.join('|'));
+  } finally { h?.release(); }
+});
+test('driver sweep: a stale lock does not block the sweep', async () => {
+  const f = createFakeDocker(); const home = lockHome();
+  const h = lockLib.acquire('p__q', { home });
+  const leftover = f.add({ labels: { 'factory.run': 'old' } });
+  const ctx = ctxFor(config.app.services, f.docker, home);
+  ctx.deps.lockSys = { startOf: () => null }; // the recorded holder is gone
+  await fac.dockerSweep(ctx);
+  assert.ok(!f.containers.has(leftover));
+  assert.ok(!ctx.lines.some((l) => /^warning:/.test(l)));
+  h.release();
+});
+test('driver sweep: an unreadable lock or an odd file name blocks the sweep with one named warning', async () => {
+  for (const [name, why] of [['x__y.lock', /x__y \(unreadable\)/], ['weird.lock.takeover', /weird\.lock\.takeover \(unexpected file name\)/]]) {
+    const f = createFakeDocker(); const home = lockHome();
+    fs.writeFileSync(path.join(home, 'locks', name), 'garbage');
+    const leftover = f.add({ labels: { 'factory.run': 'old' } }); f.add({ labels: { 'factory.run': 'old2' } });
+    const ctx = ctxFor(config.app.services, f.docker, home);
+    await fac.dockerSweep(ctx);
+    assert.ok(f.containers.has(leftover), name);
+    const w = ctx.lines.filter((l) => /^warning:/.test(l));
+    assert.equal(w.length, 1, ctx.lines.join('|')); assert.match(w[0], why);
+  }
+});
+test('driver sweep: a partial removal failure is reported as such', async () => {
+  const f = createFakeDocker(); const a = f.add({ labels: { 'factory.run': 'r1' } }); f.cfg.rmFails.add(a);
+  const ctx = ctxFor(config.app.services, f.docker);
+  await fac.dockerSweep(ctx);
+  assert.match(ctx.lines.join('|'), /sweep failed \(some leftovers may remain\)/);
+});
+test('cmdRun calls dockerSweep after the lock is acquired and before any run starts', () => {
+  const src = fs.readFileSync(path.join(SK, 'core', 'scripts', 'factory.mjs'), 'utf8');
+  const main = src.slice(src.indexOf('export async function main('));
+  assert.ok(main.indexOf('prepare(ctx)') < main.indexOf('COMMANDS[cmd](ctx)'), 'the lock (prepare) comes before the command');
+  assert.ok(src.slice(src.indexOf('export function prepare(ctx)')).indexOf('acquire(ctx.key') > 0);
+  const run = src.slice(src.indexOf('export async function cmdRun('));
+  const at = run.indexOf('await dockerSweep(ctx)');
+  assert.ok(at > 0);
+  for (const later of ["sweep(ctx);\n  let q", "deliver(ctx, 'init'", 'loop(ctx', 'checkout']) { const i = run.indexOf(later); assert.ok(i > at, `${later} must come after the docker sweep`); }
 });
