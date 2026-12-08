@@ -483,7 +483,7 @@ export async function staticReadiness(ctx, o = {}) {
   await timed('C1', () => c1Draft(raw));
   await timed('C2', c2);
   const noProbe = { ...sctx, config: { ...config, app: { ...config.app, logs_dir: null } } };
-  await timed('C4', c4, noProbe);
+  await timed('C4', async (c) => { const r = await c4(c); return config.app.logs_dir && r.status === 'pass' ? { ...r, reason: `${r.reason} (logs_dir ignore check left to the dynamic run)` } : r; }, noProbe);
   await timed('C5', c5);
   const blockers = [];
   if (!raw || typeof raw !== 'object' || !raw.readiness) blockers.push('the draft has no readiness block: add readiness {min_level, max_age_days} to opt the project in');

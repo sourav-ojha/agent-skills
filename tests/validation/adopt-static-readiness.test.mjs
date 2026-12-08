@@ -45,7 +45,7 @@ test('static: a valid draft is unknown level with the command checks pending', a
   assert.deepEqual(r.dynamicPending, ['C3', 'C6', 'C7', 'C8', 'C9', 'C10', 'C12', 'C14']);
   assert.deepEqual(r.dynamicPending, [...rd.CHECKS, ...rd.INFRA_CHECKS].filter((x) => x.runsCommands).map((x) => x.id));
   assert.ok(r.blockers.some((b) => /no readiness block/.test(b)));
-  assert.ok(!f.calls.some((x) => x.includes('worktree')));
+  assert.ok(f.calls.length > 0 && f.calls.every((x) => ['rev-parse', 'ls-tree', 'api'].includes(x[0] === 'git' ? x[1] : x[1])));
 });
 
 test('static: an invalid draft fails C1 with the parser error and skips the equals-origin comparison', async () => {
@@ -54,7 +54,7 @@ test('static: an invalid draft fails C1 with the parser error and skips the equa
   const r = await rd.staticReadiness(ctxFor(bad, f));
   assert.equal(byId(r).C1.status, 'fail');
   assert.match(byId(r).C1.reason, /app\.start/);
-  assert.ok(!f.calls.some((x) => x.includes('show')));
+  assert.ok(!r.results.some((x) => x.id === 'C1' && /origin/.test(x.reason)));
   assert.equal((await rd.staticReadiness(ctxFor(GOOD))).results[0].status, 'pass');
 });
 
@@ -68,6 +68,13 @@ test('static: logs_dir is not probed with a worktree', async () => {
   const f = fake();
   const r = await rd.staticReadiness(ctxFor({ ...GOOD, app: { logs_dir: 'logs/' } }, f));
   assert.equal(byId(r).C4.status, 'pass');
+  assert.match(byId(r).C4.reason, /logs_dir ignore check left to the dynamic run/);
+});
+
+test('static: ctx.accountError fails C2', async () => {
+  const ctx = ctxFor(GOOD);
+  ctx.accountError = 'gh has no login for "alice" on github.com';
+  assert.match(byId(await rd.staticReadiness(ctx)).C2.reason, /no login for "alice"/);
 });
 
 test('static: a readiness block clears that blocker; inventory adds the compose services blocker', async () => {
@@ -94,7 +101,7 @@ test('CLI: readiness --config prints the result, writes no readiness file and ru
   shim('git', 'case "$1" in rev-parse) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;; ls-tree) printf "README.md\\n.github/workflows/ci.yml\\n";; *) exit 1;; esac');
   shim('gh', 'case "$2" in user) echo me;; *) echo "HTTP 404 Not Found" >&2; exit 1;; esac');
   const draft = path.join(dir, 'draft.json');
-  fs.writeFileSync(draft, JSON.stringify(GOOD));
+  fs.writeFileSync(draft, JSON.stringify({ ...GOOD, app: { logs_dir: 'logs/' } }));
   const list = () => fs.readdirSync(home, { recursive: true }).sort();
   const before = list();
   const r = spawnSync('node', [path.join(SCRIPTS, 'deliver.mjs'), 'readiness', '--config', draft, '--json', '--dir', dir], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FACTORY_HOME: home } });
@@ -109,4 +116,26 @@ test('CLI: readiness --config prints the result, writes no readiness file and ru
   assert.equal(plain.status, 0, plain.stderr);
   assert.match(plain.stdout, /C3, C6/);
   assert.deepEqual(list(), before);
+});
+
+test('CLI: the draft github.account selects the gh login for C2', () => {
+  const dir = tmpDir('sr-');
+  const bin = path.join(dir, 'bin'), home = path.join(dir, 'home');
+  fs.mkdirSync(bin); fs.mkdirSync(home);
+  // default login is bob; alice's token resolves to alice
+  const shim = (n, body) => fs.writeFileSync(path.join(bin, n), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  shim('git', 'case "$1" in rev-parse) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;; ls-tree) printf "README.md\\n.github/workflows/ci.yml\\n";; *) exit 1;; esac');
+  shim('gh', 'if [ "$1" = auth ]; then echo tok-alice; exit 0; fi; if [ "$2" = user ]; then if [ "$GH_TOKEN" = tok-alice ]; then echo alice; else echo bob; fi; exit 0; fi; echo "HTTP 404 Not Found" >&2; exit 1');
+  const draft = path.join(dir, 'draft.json');
+  fs.writeFileSync(draft, JSON.stringify({ ...GOOD, github: { account: 'alice' } }));
+  const run = () => spawnSync('node', [path.join(SCRIPTS, 'deliver.mjs'), 'readiness', '--config', draft, '--json', '--dir', dir], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FACTORY_HOME: home } });
+  const r = run();
+  assert.equal(r.status, 0, r.stderr);
+  const c2 = JSON.parse(r.stdout).results.find((x) => x.id === 'C2');
+  assert.equal(c2.status, 'pass', c2.reason);
+  // an account gh has no login for is reported by C2, not a crash
+  shim('gh', 'if [ "$1" = auth ]; then exit 1; fi; if [ "$2" = user ]; then echo bob; exit 0; fi; exit 1');
+  const r2 = run();
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.match(JSON.parse(r2.stdout).results.find((x) => x.id === 'C2').reason, /no login for "alice"/);
 });

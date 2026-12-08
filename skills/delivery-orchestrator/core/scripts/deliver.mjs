@@ -42,7 +42,7 @@ const HELP = `commands: init [--features-dir D] [--only IDS] [--limit N] [--base
   retry ID [--no-ci] [--checks A,B] | block ID --reason R | skip ID --reason R | status [--json] | reset --yes
   hold ID --reason R [--kind K [--sha S --ids G1,G4]]   (factory driver only: a queue under FACTORY_HOME; from building/fixing only --kind budget; --kind budget also from ci_passed)
   unhold ID --to building|fixing|ci_passed   (factory driver only: resumes a budget hold)
-  readiness --config <draft> [--json]   static checks (C1 C2 C4 C5) on a draft config; runs no repo command and writes nothing
+  readiness --config <draft> [--json]   static checks (C1 C2 C4 C5) on a draft config; runs no repo command and writes no readiness file
   readiness [--repeat N] [--json]   check the project against the factory readiness levels (writes $FACTORY_HOME/readiness/<repo>.json)
   prepare   pull the service images named in the base config (app.services, by digest) so verification never pulls: the only command that pulls. Exit 2 without app.services or without a running Docker daemon
   config [--write]   show and validate the project policy (.product/delivery.json); --write creates it from the template   (all take --dir D)
@@ -420,7 +420,10 @@ C.readiness = async () => {
     } catch (e) { die(`cannot read draft ${opt.config}: ${flat(e.message, 160)}`); }
     const base = opt.base || (draft && typeof draft === 'object' && validRef(draft.base) ? draft.base : 'main');
     if (!validRef(base)) die('--base is not a valid branch name');
-    const ctx = makeCtx({ root, config: null, base, git, gh });
+    // A clean draft picks the gh login (and host) exactly as the full readiness run does; an invalid one leaves gh on its default.
+    const pd = draft && typeof draft === 'object' && !Array.isArray(draft) ? parseConfig(draft) : null;
+    const accountError = pd && !pd.errors.length ? useAccount(pd.config.github.account, pd.config.github.host, { soft: true }) : undefined;
+    const ctx = makeCtx({ root, config: null, base, git, gh, accountError });
     ctx.draft = draft;
     const out = await staticReadiness(ctx);
     if (opt.json) emit(out);
