@@ -32,8 +32,9 @@ export function codeSpan(s, cap = CAP) {
 // defanged so no autolink is formed. `_` stays: intraword it is never emphasis, and identifiers stay readable.
 const ENT = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '`': '&#96;', '[': '&#91;', ']': '&#93;', '~': '&#126;', '#': '&#35;', '*': '&#42;', '|': '&#124;', '\\': '&#92;' };
 const escapeMd = (t) => t.replace(/[&<>`[\]~#*|\\]/g, (c) => ENT[c]).replace(/\b([A-Za-z][A-Za-z0-9+.-]{0,31}):\/\//g, '$1[:]//').replace(/\bwww\./gi, (w) => `${w.slice(0, 3)}[.]`)
-  // the redaction markers stay readable: a bare [..] with no ( or [ after it and no reference definitions is not a link
-  .replace(/&#91;((?:line )?redacted(?:: [a-z ]{1,40})?)&#93;/g, '[$1]');
+  // redaction markers read as \[redacted\]: backslash-escaped brackets never open a link, an image or a reference definition, whatever
+  // repo text follows them (`(javascript:...)`, `: url`); rendered they show as [redacted]
+  .replace(/&#91;((?:line )?redacted(?:: [a-z ]{1,40})?)&#93;/g, '\\[$1\\]');
 export const safeText = (s, cap = 300) => escapeMd(clean(s, cap));
 
 // A blockquote of untrusted text: every line starts with `> ` and is escaped, so nothing can end the quote or become markup.

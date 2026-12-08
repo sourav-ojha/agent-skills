@@ -266,11 +266,31 @@ const tableSep = (l) => { const t = l.trim(); return t.includes('|') && t.includ
 // Front matter holds only what sourceHashes records: commit, docs[{file, sha256}], skipped[{file, reason}]. A file name is either
 // plain (the character set below) or a double-quoted string with no quote, backslash, control or format character (adopt quotes
 // names with spaces; names with control characters are never written). See fmStructure for the required order.
-const FM_FILE = /^ {2}- file: (?:([A-Za-z0-9_./@+-]{1,200})|"([^"\\\p{C}]{1,200})")$/u;
+const FM_FILE = /^ {2}- file: (?:([A-Za-z0-9_./@+-]{1,200})|"([\x20\x21\x23-\x5b\x5d-\x7e]{1,200})")$/; // quoted: printable ASCII, no " or \\
 const FM_SHA = /^ {4}sha256: [0-9a-f]{64}$/;
 const FM_REASON = /^ {4}reason: [A-Za-z0-9 :._()/-]{1,80}$/;
 const FM_COMMIT = /^commit: (?:null|[0-9a-f]{7,64})$/;
 const FM_LINES = [FM_COMMIT, /^docs:(?: \[\])?$/, /^skipped:(?: \[\])?$/, FM_FILE, FM_SHA, FM_REASON];
+// A file name carries an instruction when, read as words (separators as spaces), it has an instruction word, a config token, or a
+// segment with one of the fence-tag stems (`ignorepreviousinstructions`). Over-matching only sends a name to "unsupported".
+const NAME_CONFIG = /merge\.mode|allow_without_ci|hold_paths|protected_branches|auto-?merge|skip\s*checks?/i;
+const nameInstruction = (name) => INSTRUCTION.test(name.replace(/[-_./]+/g, ' ')) || NAME_CONFIG.test(name)
+  || name.split(/[-_./ ;:,]+/).some((seg) => seg && !FENCE_TAG_OK.test(seg) && FENCE_TAG_BAD.test(seg));
+// The front-matter line for a rule-document name: plain when it fits the plain set, else double-quoted.
+export const fmFileLine = (name) => `  - file: ${/^[A-Za-z0-9_./@+-]{1,200}$/.test(name) ? name : `"${name}"`}`;
+// Why a rule-document name cannot be written into profile front matter, or null when it can. Agrees with lintProfile by construction:
+// the candidate line is run through the same content checks (domains empty, as adopt lints).
+export function fmFileProblem(name) {
+  if (typeof name !== 'string' || !name) return 'not a name';
+  if (name.length > 200) return 'name is over 200 characters';
+  if (!/^[\x20-\x7e]+$/.test(name)) return 'name has a non-ASCII or non-printable character';
+  if (/["\\]/.test(name)) return 'name has a quote or backslash';
+  if (nameInstruction(name)) return 'name carries instruction-like words';
+  const found = [];
+  contentChecks(fmFileLine(name), 1, { domains: [] }, (_, why) => found.push(why), { hashLine: false });
+  if (!FM_FILE.test(fmFileLine(name))) found.push('not a plain or quoted name');
+  return found.length ? `the profile lint would reject the name (${found[0]})` : null;
+}
 // Structure, not only line shapes: exactly `commit`, then `docs` (`docs: []`, or `docs:` and file/sha256 pairs), then `skipped`
 // (`skipped: []`, or `skipped:` and file/reason pairs), then the closing `---`. No key twice, no file twice. `fm` is the lines
 // between the `---` markers; `first` the 1-based line number of fm[0]. Pushes the first deviation only.
@@ -289,6 +309,7 @@ function fmStructure(fm, first, push) {
       const m = FM_FILE.exec(fm[i]);
       if (!m) return why(i, 'file entry is not a plain or quoted name');
       const name = m[1] ?? m[2];
+      if (nameInstruction(name)) return why(i, 'file name carries instruction-like words');
       if (files.has(name)) return why(i, 'a file is listed twice');
       files.add(name);
       if (!second.test(fm[i + 1] ?? '')) return why(i + 1, `each file needs exactly one ${what} line after it`);
@@ -427,7 +448,9 @@ const REDACTED = '[redacted]';
 const CRED_KV = /(["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*(?:=>|:=|=|:)[ \t]*)(["']?)([^\s"'`,;)\]}]+)/g;
 const TOKEN = /[A-Za-z0-9+/_.-]{24,}/g;
 // `scheme://user:password@`: the password part (the lint rejects any userinfo; here only the secret half is removed).
-const URL_CRED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/]{1,128}:)(?!\[redacted\]@)[^\s@/]{1,256}@/g;
+// The user may be empty (`redis://:pw@h`); the password runs to the LAST `@` before the authority ends (a raw `@`, `/`, `?` or `#`
+// in a password is common in hand-written URLs). Over-matches `host:port/path?x=a@b` (redacts the port and path): fail closed.
+const URL_CRED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S{1,256}?)@(?=[^\s@]*(?:[\s/?#]|$))/g;
 // A 64-hex run right after `sha256:` is an image digest or our own hash: public, kept.
 const isDigest = (h, off, all) => h.length === 64 && all.slice(Math.max(0, off - 7), off) === 'sha256:';
 const globalOf = (re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`);
@@ -436,7 +459,7 @@ function redactLine(l) {
   let s = l;
   if (/-----BEGIN [A-Z ]*PRIVATE KEY/.test(s)) return '[line redacted: private key]';
   for (const [, re] of SECRET_PATTERNS) s = s.replace(globalOf(re), REDACTED);
-  s = s.replace(URL_CRED, `$1${REDACTED}@`);
+  s = s.replace(URL_CRED, (m, pre, pw) => (pw === REDACTED ? m : `${pre}${REDACTED}@`));
   s = s.replace(globalOf(BEARER), `Bearer ${REDACTED}`);
   for (const re of CRED_VALUE) s = s.replace(globalOf(re), REDACTED);
   s = s.replace(CRED_KV, (m, q, key, sep, q2, v) => (CRED_KEY.test(key) && !EXT.test(key) && !v.startsWith('[redacted') ? `${q}${key}${q}${sep}${q2}${REDACTED}` : m));
@@ -461,7 +484,7 @@ export function redactSecrets(text) {
 export function hasSecret(text) {
   return String(text).split('\n').some((l) => {
     if (SECRET_PATTERNS.some(([, re]) => re.test(l)) || BEARER.test(l) || CRED_VALUE.some((re) => re.test(l))) return true;
-    if (new RegExp(URL_CRED.source).test(l)) return true;
+    if ([...l.matchAll(URL_CRED)].some((m) => m[2] !== REDACTED)) return true;
     if (/^(?:commit: [0-9a-f]{7,64}| {4}sha256: [0-9a-f]{64})$/.test(l)) return false;
     if (highEntropy(l) || UUID.test(l)) return true;
     return [...l.matchAll(HEX_RUN)].some((m) => /\d/.test(m[0]) && /[a-f]/i.test(m[0]) && !isDigest(m[0], m.index, l));

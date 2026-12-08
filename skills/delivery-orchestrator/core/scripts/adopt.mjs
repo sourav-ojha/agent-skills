@@ -12,7 +12,7 @@ import { confineOut, writeOut, readText } from './lib/adoptfs.mjs';
 import { inventory } from './lib/adoptinv.mjs';
 import { draftConfig } from './lib/adoptdraft.mjs';
 import { extractRules, validateRules } from './lib/adoptrules.mjs';
-import { validateSkillMap, lintProfile, sourceHashes, redactSecrets, hasSecret } from './lib/adoptprofile.mjs';
+import { validateSkillMap, lintProfile, sourceHashes, redactSecrets, hasSecret, fmFileLine, fmFileProblem } from './lib/adoptprofile.mjs';
 import { makeCtx, staticReadiness } from './lib/readiness.mjs';
 import { diffLines } from './lib/configedit.mjs';
 import { gateKeys } from './lib/configcmd.mjs';
@@ -148,10 +148,13 @@ function checkOut() {
   if (real !== outDir || !st.isDirectory() || (outId && (id.dev !== outId.dev || id.ino !== outId.ino))) die(`${outRel} was replaced or redirected while adopt ran; refusing to write`);
   return id;
 }
-// Files under the out folder that git tracks: adopt output must never be repository content.
+// Files under the out folder that git tracks: adopt output must never be repository content. Case-insensitive (`.Factory-Adopt/`
+// checks out onto `.factory-adopt` on macOS). Inside a work tree, an ls-files failure counts as tracked (fail closed).
 function trackedOut() {
-  const r = git('ls-files', '-z', '--', outRel);
-  return r.code === 0 ? r.out.split('\0').filter(Boolean) : [];
+  const r = git('ls-files', '-z', '--', `:(icase)${outRel}`);
+  if (r.code === 0) return r.out.split('\0').filter(Boolean);
+  const inside = git('rev-parse', '--is-inside-work-tree');
+  return inside.code === 0 && inside.out === 'true' ? [`(git ls-files failed: ${flat(r.err, 80)})`] : [];
 }
 // True when the marker names this very folder (same device and inode), i.e. an adopt run created or adopted it here.
 function markerValid() {
@@ -198,16 +201,18 @@ function dropSecretish(draft) {
   }
 }
 
-// Front matter names: plain when they fit the lint's plain set, else double-quoted; a name with a control or format character, a
-// quote or a backslash is not written at all (it could forge lines) and is reported instead.
-const FM_PLAIN = /^[A-Za-z0-9_./@+-]{1,200}$/;
-const fmName = (f) => (typeof f !== 'string' ? null : FM_PLAIN.test(f) ? f : /^[^"\\\p{C}]{1,200}$/u.test(f) ? `"${f}"` : null);
+// Front matter names: only names the profile lint accepts are written (fmFileProblem agrees with it by construction); any other name
+// (non-ASCII, control characters, quotes, instruction-like words, too long) is reported with its reason, so finish can always pass.
+const fmOk = (f) => fmFileProblem(f) === null;
 
 async function analyse() {
   const inv = { ...inventory(root), root: '.' };
   const draft = await draftConfig(inv, { gh, repo: flags.repo, base });
   dropSecretish(draft);
-  for (const f of inv.ruleDocs.filter((d) => fmName(d) === null)) draft.unsupported.push(`rule document ${JSON.stringify(f)}: its name has a control character, quote or backslash, so it is not recorded in the profile's source hashes (a change to it will not show as drift); rename it`);
+  for (const f of inv.ruleDocs) {
+    const why = fmFileProblem(f);
+    if (why) draft.unsupported.push(`rule document ${JSON.stringify(f)}: ${why}, so it is not recorded in the profile's source hashes (a change to it will not show as drift); rename it`);
+  }
   const rules = extractRules(root, inv.ruleDocs);
   const ctx = makeCtx({ root, config: null, base, git, gh, repo: flags.repo });
   ctx.draft = draft.doc;
@@ -245,6 +250,7 @@ function baseOutputs(a) {
 // folder's identity, remove the agent files for --fresh, then write each file after re-checking that identity. The marker is
 // rewritten each time so it always names this folder.
 function writeAll(files, { fresh = false } = {}) {
+  if (process.env.ADOPT_TEST_ABORT === 'before-write') die('test seam: stopped before the first write'); // tests: nothing may change before this point
   for (const [n, t] of Object.entries(files)) if (hasSecret(t)) die(`refusing to write ${n}: it would contain a secret-shaped string`);
   try { fs.mkdirSync(outDir, { recursive: true }); outDir = confineOut(root, outArg); } catch (e) { die(flat(e.message)); }
   outId = checkOut();
@@ -262,13 +268,13 @@ function writeAll(files, { fresh = false } = {}) {
 
 const FM_END = /^---\n[\s\S]*?\n---\n/;
 function frontMatter(h) {
-  const docs = h.docs.filter((d) => fmName(d.file) !== null);
-  const skipped = h.skipped.filter((d) => fmName(d.file) !== null);
+  const docs = h.docs.filter((d) => fmOk(d.file));
+  const skipped = h.skipped.filter((d) => fmOk(d.file));
   const l = ['---', `commit: ${h.commit ?? 'null'}`];
   l.push(docs.length ? 'docs:' : 'docs: []');
-  for (const d of docs) l.push(`  - file: ${fmName(d.file)}`, `    sha256: ${d.sha256}`);
+  for (const d of docs) l.push(fmFileLine(d.file), `    sha256: ${d.sha256}`);
   l.push(skipped.length ? 'skipped:' : 'skipped: []');
-  for (const s of skipped) l.push(`  - file: ${fmName(s.file)}`, `    reason: ${String(s.reason).replace(/[^A-Za-z0-9 :._()/-]+/g, ' ').trim().slice(0, 80) || 'unreadable'}`);
+  for (const s of skipped) l.push(fmFileLine(s.file), `    reason: ${String(s.reason).replace(/[^A-Za-z0-9 :._()/-]+/g, ' ').trim().slice(0, 80) || 'unreadable'}`);
   l.push('---', '');
   return l.join('\n');
 }
