@@ -9,6 +9,7 @@ One guide per skill, or per small family of skills that are used together. Each 
 | Decide *what* to build (market, competitors, prioritised ideas, specs) | `product-intelligence` | [product-intelligence](product-intelligence.md) |
 | Turn an idea, requirement, bug or plan I already understand into an approved spec | `feature-intake` | [feature-intake](feature-intake.md) |
 | Build an approved spec or a raw idea, with tests and evidence | `implementer` | [implementer](implementer.md) |
+| Onboard an existing repo onto the factory: draft config, rule-to-gate map, project profile | `project-adopt` | [project-adopt](project-adopt.md) |
 | Deliver every ready spec unattended: PR, CI, squash merge, next | `delivery-orchestrator` | [delivery-orchestrator](delivery-orchestrator.md) |
 | Explore an idea, plan it, execute the plan step by step | `brainstorming` → `writing-plans` → `executing-plans` / `subagent-driven-development` | [build-workflow](build-workflow.md) |
 | Review a PR (quick or deep) or respond to review feedback | `pr-review`, `pr-review-orchestrator`, `requesting-code-review`, `receiving-code-review` | [review-and-quality](review-and-quality.md) |
@@ -76,6 +77,6 @@ They are alternatives, not layers. Use `implementer` when you have specs (from p
 
 ## Where each skill comes from
 
-Some skills are authored here (`product-intelligence`, `feature-intake`, `implementer`, `delivery-orchestrator`, `experience-audit`, `growth-strategy`, `skill-insights`), some are vendored from other repositories, and some are imported unchanged from the author's own set. `skills.lock.json` records the origin of each one. The guides for vendored skills describe how they are used in this setup, not their upstream docs.
+Some skills are authored here (`product-intelligence`, `feature-intake`, `implementer`, `delivery-orchestrator`, `project-adopt`, `experience-audit`, `growth-strategy`, `skill-insights`), some are vendored from other repositories, and some are imported unchanged from the author's own set. `skills.lock.json` records the origin of each one. The guides for vendored skills describe how they are used in this setup, not their upstream docs.
 
 Install any skill with `npx skills add sourav-ojha/agent-skills --skill <name> -a claude-code` and update with `npx skills update`. See [installation](../installation.md).

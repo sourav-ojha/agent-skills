@@ -125,6 +125,11 @@
       "origin": "authored",
       "path": "skills/product-intelligence"
     },
+    "project-adopt": {
+      "kind": "skill",
+      "origin": "authored",
+      "path": "skills/project-adopt"
+    },
     "receiving-code-review": {
       "kind": "skill",
       "origin": "vendored",
