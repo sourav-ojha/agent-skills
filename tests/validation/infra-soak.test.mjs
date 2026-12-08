@@ -1,0 +1,143 @@
+// Phase 1c Task 14: infra-soak.mjs's deterministic parts: the kill rotation, the phase hook (where the kill lands), the wrapped
+// service handles and seams, the arguments and the summary. The soak itself (real Docker, real sandbox, SIGKILL) is run by hand:
+//   node skills/delivery-orchestrator/core/scripts/infra-soak.mjs tests/fixtures/factory-apps/multi --runs 50
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { REPO } from './helpers.mjs';
+
+const SCRIPTS = path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts');
+const S = await import(path.join(SCRIPTS, 'infra-soak.mjs'));
+const F = await import(path.join(SCRIPTS, 'factory.mjs'));
+
+class Blocked extends Error {}
+const hookFor = (target) => {
+  const lines = [];
+  const hook = S.makeHook({ target, emit: (l) => lines.push(l), block: () => { throw new Blocked(); } });
+  return { hook, lines };
+};
+
+test('kill rotation: 50 runs kill every phase at least 4 times, at enter, mid and exit, and the last occurrence too', () => {
+  const plans = Array.from({ length: 50 }, (_, i) => S.killPlan(i));
+  for (const p of S.PHASES) {
+    const mine = plans.filter((x) => x.phase === p);
+    assert.ok(mine.length >= 4, `${p}: ${mine.length}`);
+    for (const pt of S.POINTS) assert.ok(mine.some((x) => x.point === pt), `${p} ${pt}`);
+    assert.ok(mine.some((x) => x.occ === S.MAX_OCC[p]), `${p} last occurrence`);
+    for (const x of mine) assert.ok(x.occ >= 1 && x.occ <= S.MAX_OCC[p]);
+  }
+  assert.deepEqual(S.killPlan(0), { phase: 'provision', point: 'enter', occ: 1 });
+  assert.deepEqual(S.killPlan(11), { phase: 'provision', point: 'mid', occ: 1 });
+  assert.deepEqual(S.killPlan(22 + 6), { phase: 'start', point: 'exit', occ: 1 });
+  assert.deepEqual(S.killPlan(33 + 9), { phase: 'stop', point: 'enter', occ: 8 });
+});
+
+test('phase hook: enter blocks before the phase runs, exit after it, mid signals and lets it run; other occurrences pass', async () => {
+  // enter: the phase body never runs
+  let ran = 0;
+  let h = hookFor({ phase: 'seed', point: 'enter', occ: 2 });
+  const seed = h.hook.wrap('seed', async () => { ran++; return 'ok'; });
+  assert.equal(await seed(), 'ok'); // occurrence 1 is not the target
+  await assert.rejects(seed(), Blocked);
+  assert.equal(ran, 1);
+  assert.deepEqual(h.lines, ['PHASE seed enter 1', 'PHASE seed exit 1', 'PHASE seed enter 2', 'KILL seed enter 2']);
+  // exit: the body ran, then the driver blocks before returning
+  ran = 0;
+  h = hookFor({ phase: 'provision', point: 'exit', occ: 1 });
+  await assert.rejects(h.hook.wrap('provision', async () => { ran++; })(), Blocked);
+  assert.equal(ran, 1);
+  assert.deepEqual(h.lines.slice(-2), ['PHASE provision exit 1', 'KILL provision exit 1']);
+  // mid: the kill is announced at entry and the body runs on (the parent's SIGKILL lands while it runs)
+  h = hookFor({ phase: 'ready', point: 'mid', occ: 1 });
+  assert.equal(await h.hook.wrap('ready', async () => true)(), true);
+  assert.deepEqual(h.lines, ['PHASE ready enter 1', 'KILL ready mid 1', 'PHASE ready exit 1']);
+  // a sync phase (process start)
+  h = hookFor({ phase: 'start', point: 'exit', occ: 1 });
+  assert.throws(() => h.hook.wrapSync('start', () => 7)(), Blocked);
+  await assert.rejects(S.makeHook({ emit: () => {}, block: () => {} }).wrap('nope', async () => {})(), /unknown phase/);
+});
+
+// Fake handles shaped like services.mjs's: methods non-enumerable and non-configurable, secrets non-enumerable.
+function fakeServices(calls) {
+  const def = (o, k, v) => Object.defineProperty(o, k, { value: v, enumerable: false });
+  const pg = { port: 5001, ownerUrl: null, appUrl: null, containerId: 'a'.repeat(12) };
+  def(pg, 'adminPassword', 'pw');
+  def(pg, 'bootstrap', async () => { calls.push('pg.bootstrap'); pg.ownerUrl = 'postgres://o@127.0.0.1:5001/app'; });
+  def(pg, 'snapshotTemplate', async () => { calls.push('pg.snapshot'); });
+  def(pg, 'cloneFromTemplate', async () => { calls.push('pg.clone'); });
+  def(pg, 'assertClean', async () => { calls.push('pg.assertClean'); });
+  const rd = { port: 6001, url: null, containerId: 'b'.repeat(12) };
+  def(rd, 'bootstrap', async () => { calls.push('redis.bootstrap'); });
+  def(rd, 'restart', async () => { calls.push('redis.restart'); rd.port = 6002; });
+  const svc = { postgres: pg, redis: rd };
+  def(svc, 'stop', async () => { calls.push('stop'); });
+  return svc;
+}
+
+test('wrapped handles: the lifecycle methods go through the hook, everything else (ports moved by a restart included) reads through', async () => {
+  const calls = []; const infos = [];
+  const { hook, lines } = hookFor(null);
+  const svc = fakeServices(calls);
+  const w = S.wrapHandles(svc, hook, (o) => infos.push(o));
+  assert.deepEqual(Object.keys(w), ['postgres', 'redis'], 'stop stays non-enumerable');
+  assert.equal(w.postgres.port, 5001);
+  assert.equal(w.postgres.containerId, 'a'.repeat(12));
+  assert.equal(w.postgres.adminPassword, 'pw');
+  await w.postgres.bootstrap(); await w.redis.bootstrap();
+  assert.equal(w.postgres.ownerUrl, 'postgres://o@127.0.0.1:5001/app', 'set on the original, read through the wrapper');
+  await w.postgres.snapshotTemplate(); await w.postgres.cloneFromTemplate(); await w.postgres.assertClean(); await w.redis.restart();
+  assert.equal(w.redis.port, 6002);
+  assert.deepEqual(infos, [{ port: 6002, service: 'redis' }]);
+  await w.stop();
+  assert.deepEqual(calls, ['pg.bootstrap', 'redis.bootstrap', 'pg.snapshot', 'pg.clone', 'pg.assertClean', 'redis.restart', 'stop']);
+  assert.deepEqual(lines.filter((l) => l.includes('enter')), ['PHASE bootstrap enter 1', 'PHASE bootstrap enter 2', 'PHASE snapshot enter 1', 'PHASE reset enter 1', 'PHASE reset enter 2', 'PHASE teardown enter 1']);
+});
+
+test('instrumented seams: each verification step is named (migrate vs seed by the config argv) and reports run id and ports', async () => {
+  const calls = []; const infos = [];
+  const { hook, lines } = hookFor({ phase: 'scenario', point: 'enter', occ: 1 });
+  const real = {
+    provision: async (specs, o) => { calls.push(['provision', o.runId]); return fakeServices(calls); },
+    runSandboxed: async (argv) => { calls.push(['run', argv.join(' ')]); return { code: 0 }; },
+    startSandboxed: (argv, o) => { calls.push(['start', o.env.PORT]); return { pgid: 4242 }; },
+    waitReady: async () => true,
+    runApiScenario: async () => ({ status: 'pass' }),
+    stopApp: async () => {},
+  };
+  const s = S.instrumentSeams(hook, real, { phaseArgv: { migrate: ['node', 'migrate.mjs'], seed: ['node', 'seed.mjs'] }, info: (o) => infos.push(o) });
+  const svc = await s.provision({}, { runId: 'v-abc' });
+  assert.equal(typeof svc.postgres.bootstrap, 'function');
+  await s.runSandboxed(['node', 'migrate.mjs'], {});
+  await s.runSandboxed(['node', 'seed.mjs'], {});
+  assert.deepEqual(s.startSandboxed(['node', 'api.mjs'], { env: { PORT: '7001' } }), { pgid: 4242 });
+  assert.equal(await s.waitReady({}, {}), true);
+  await s.stopApp({});
+  await assert.rejects(s.runApiScenario({}, 'http://x'), Blocked);
+  assert.deepEqual(infos, [{ runId: 'v-abc' }, { port: 5001, service: 'postgres' }, { port: 6001, service: 'redis' }, { port: 7001 }, { pgid: 4242 }]);
+  assert.deepEqual(lines.filter((l) => l.startsWith('PHASE') && l.includes(' enter ')).map((l) => l.split(' ')[1]), ['provision', 'migrate', 'seed', 'start', 'ready', 'stop', 'scenario']);
+});
+
+test('arguments, summary and row format', () => {
+  assert.deepEqual(S.parseArgs(['fx']), { dir: 'fx', runs: 50, out: null, from: 1 });
+  assert.deepEqual(S.parseArgs(['fx', '--runs', '3', '--from', '7', '--out', 'r.json']), { dir: 'fx', runs: 3, out: 'r.json', from: 7 });
+  for (const bad of [[], ['fx', '--runs', '0'], ['fx', '--runs', 'x'], ['fx', '--from', '0'], ['fx', '--out'], ['fx', '--nope'], ['a', 'b']]) assert.throws(() => S.parseArgs(bad), S.UsageError, bad.join(' '));
+  const rows = [
+    { i: 0, ...S.killPlan(0), delivered: true, leftovers: {} },
+    { i: 1, ...S.killPlan(1), delivered: true, leftovers: { processes: ['pid 1'], listeners: ['127.0.0.1:1'] } },
+    { i: 2, ...S.killPlan(2), delivered: false, outcome: 'done:pass', leftovers: {} },
+  ];
+  const s = S.summarize(rows);
+  assert.equal(s.iterations, 3); assert.equal(s.delivered, 2); assert.equal(s.dirty, 1); assert.equal(s.clean, false);
+  assert.equal(s.leftovers.processes, 1); assert.equal(s.leftovers.containers, 0);
+  assert.deepEqual(s.coverage.provision, { enter: 1, mid: 0, exit: 0 });
+  assert.equal(S.summarize([rows[0]]).clean, true);
+  assert.equal(S.summarize([]).clean, false);
+  assert.match(S.formatRow(rows[1]), /bootstrap .* killed .*listeners,processes/);
+  assert.match(S.formatRow(rows[2]), /done:pass/);
+});
+
+test('the factory start sweep the soak calls is exported', () => {
+  assert.equal(typeof F.sweep, 'function');
+  assert.equal(typeof F.dockerSweep, 'function');
+  assert.equal(typeof F.verifySeamsFor, 'function');
+});

@@ -1433,7 +1433,7 @@ function verdictFact(ctx, f, sha) {
 // Orphan process groups from the dead holder are killed; FACTORY_HOME/trash is emptied; leftover verification worktrees of this
 // repository and kept run temps are removed only when no process still carries their path (otherwise they count as leftovers and the
 // run stops). Run temps are shared by all repositories, so they are swept only when no other factory lock exists.
-function sweep(ctx) {
+export function sweep(ctx) {
   try { ctx.lock.killOrphans(); } catch { /* counted below */ }
   ctx.orphansAlive = ctx.lock.orphans().length;
   const markersLeft = sweepMarkers(ctx);
