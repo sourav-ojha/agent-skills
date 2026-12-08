@@ -1,5 +1,5 @@
 {
-  "note": "Factory Phase 1c infra benchmark cases (spec docs/factory/specs/phase-1c-infra-sandbox.md, Slice D and exit criterion 2). Each patch applies to the multi-service fixture tests/fixtures/factory-apps/multi/ (git apply); the specs are features/FEATURE-029..032.md. caught_by: scenario = a hidden scenario fails on a fresh, reset database; migrate-twice = only a second app.migrate run on the migrated database shows it (no hidden scenario can).",
+  "note": "Factory Phase 1c infra benchmark cases (spec docs/factory/specs/phase-1c-infra-sandbox.md, Slice D and exit criterion 2). Each patch applies to the multi-service fixture tests/fixtures/factory-apps/multi/ (git apply); the specs are features/FEATURE-029..032.md. caught_by: scenario = a hidden scenario fails on a fresh, reset database; migrate-twice = verification's second app.migrate run on the migrated database shows it (a fail verdict with the fixed migrate brief line; no hidden scenario can).",
   "base": "tests/fixtures/factory-apps/multi",
   "features_dir": "bench/factory/cases-infra/features",
   "cases": [

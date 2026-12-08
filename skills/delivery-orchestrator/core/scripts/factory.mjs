@@ -28,7 +28,7 @@ import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilder
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
 import { startupSweep, dockerCli, InfraFault } from './lib/services.mjs';
-import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
+import { verifyFeature, scanSurvivors, survivorPids, verdictBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
 import { portOf, portInUse } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
@@ -1144,7 +1144,7 @@ function symptomLines(ctx, f) {
     // The cli failed-family words ({ 'S-n': word }) are not in the verdict file: they come from the in-memory result of the
     // verification this process ran for this exact sha. After a driver restart they are absent and the brief has the generic line.
     const fam = ctx.famMem?.[f.id]?.sha === f.verdict_sha ? ctx.famMem[f.id].families : null;
-    if (doc && sc) lines = symptomBrief(doc.results.filter((r) => r.status !== 'pass' || r.flaky).map((r) => (fam && typeof fam[r.id] === 'string' ? { ...r, failed: fam[r.id] } : r)), sc, sc.canary);
+    if (doc && sc) lines = verdictBrief(doc, sc, fam); // a failed second app.migrate (A1): its one fixed line
   } catch { lines = []; }
   return lines.length ? lines : ['behaviour does not satisfy the acceptance criteria'];
 }

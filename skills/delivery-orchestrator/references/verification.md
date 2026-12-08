@@ -262,9 +262,19 @@ Started by the driver at `ci_passed`, for the commit CI passed (`ci_sha`), after
 
 A throw means the driver holds the feature (`hold_kind: verification`); no fix round is used.
 
+**With `app.services` (Phase 1c, migrate twice).** After setup, `app.migrate` runs in the sandbox as the database owner (network:
+the Postgres port only). A failed or timed-out first run blocks every scenario (family `setup`), like a failed setup. If it succeeds,
+**the same command runs a second time** (same sandbox profile and env) on the migrated database, before the template snapshot:
+deploys run migrations again on every release, so a migration must be safe to repeat. A second run that fails or times out is a
+**`fail` verdict**, not a hold and not a setup block: no scenario runs (each is recorded `blocked`), the verdict file carries
+`migrate_rerun: "fail"`, and the builder's brief is the one fixed line `app.migrate fails when it runs again on an already migrated
+database` (no output, exit code or timing). This is one extra migrate per verification, outside the per-scenario-run overhead that
+exit criterion 4 of the 1c spec gates. Readiness C12 checks the same on the base only; this check covers the feature branch.
+
 ## Verdict file
 
-`FACTORY_HOME/verdicts/<owner>__<repo>/<FEATURE-ID>.<sha>.json`, written only by the driver, exactly these 7 keys:
+`FACTORY_HOME/verdicts/<owner>__<repo>/<FEATURE-ID>.<sha>.json`, written only by the driver, exactly these 7 keys (plus the optional
+`migrate_rerun`, only `"fail"` and only on a `fail` verdict: the second `app.migrate` run failed):
 
 | Key | Value |
 |---|---|
@@ -280,7 +290,7 @@ Reading is fail-closed: a symlinked dir or file, over 256 KiB, unknown keys, a m
 
 ## Symptom brief (what the builder sees)
 
-Per failed or flaky scenario: `<covers IDs>: an endpoint returned an unexpected status or body` (`api`), or `<covers IDs>: a page did not show or do what was expected` (`ui`, with ` (<family>)` appended for a fixed family word only; see [UI scenarios](#outcomes-families-and-the-brief)). A line that would contain the canary or any scenario string (4+ characters, from setup, request, assertions, steps, expectations, or request body/header keys) becomes `behaviour does not satisfy <IDs>`, or is dropped. No scenario IDs, paths or data. Lines are deduplicated, sorted by IDs, capped at 50.
+Per failed or flaky scenario: `<covers IDs>: an endpoint returned an unexpected status or body` (`api`), or `<covers IDs>: a page did not show or do what was expected` (`ui`, with ` (<family>)` appended for a fixed family word only; see [UI scenarios](#outcomes-families-and-the-brief)). A line that would contain the canary or any scenario string (4+ characters, from setup, request, assertions, steps, expectations, or request body/header keys) becomes `behaviour does not satisfy <IDs>`, or is dropped. No scenario IDs, paths or data. Lines are deduplicated, sorted by IDs, capped at 50. A verdict with `migrate_rerun: "fail"` has exactly one line instead: `app.migrate fails when it runs again on an already migrated database`.
 
 ## `factory/verified`
 

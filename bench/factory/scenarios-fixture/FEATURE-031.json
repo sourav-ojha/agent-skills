@@ -1,7 +1,7 @@
 {
   "feature": "FEATURE-031",
   "fixture": "TEST-ONLY fixture scenarios for tests/validation/factory-bench-infra.test.mjs. NOT the authored benchmark set: the hidden scenarios are authored by a real factory scenarios session (bench/factory/README.md, \"The infra cases\").",
-  "criteria_hash": "sha256:24c0ae3e98587603bb09589a08132e848f81b3f2fb19173381c970d9b26a23ab",
+  "criteria_hash": "sha256:e318ecb2674663c868eb43e062293182f1a004b01e95167609f211d963c7b03e",
   "canary": "fx-c31c03",
   "scenarios": [
     {
@@ -103,11 +103,38 @@
           "equals": "not found"
         }
       ]
+    },
+    {
+      "id": "S-4",
+      "kind": "api",
+      "covers": [
+        "AC-3"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/notes",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.tenant",
+          "equals": "acme"
+        },
+        {
+          "json_path": "$.notes[*]",
+          "count": 2
+        }
+      ]
     }
   ],
   "approved": {
     "by": "bench-fixture",
-    "at": "2026-12-08T01:16:52.679Z",
-    "scenarios_hash": "sha256:c885f3996f0ac1d2016c897b8cdf3e24d4c80ff8fe0a87cb24edc8a772880c10"
+    "at": "2026-12-08T02:57:16.057Z",
+    "scenarios_hash": "sha256:c38655cfc4668c0ee48781d442f36c8a2803e8940f376d32bca06336febb3935"
   }
 }

@@ -2,7 +2,8 @@
 // Always: the manifest parses and names every patch, each patch applies to a copy of the fixture and still parses, the specs extract,
 // and the TEST-ONLY fixture scenarios lint clean (multi-process rules) and are approved for the current criteria.
 // Gated (FACTORY_TEST_DOCKER=1, real Docker and the real macOS sandbox, no model): every case is verified with verifyFeature on the
-// fixture scenarios, and the non-idempotent migration is shown by running app.migrate twice. Not an authored-scenario result:
+// fixture scenarios (verification runs app.migrate twice, ruling A1, so the non-idempotent migration is a fail verdict), and the
+// migration itself is shown failing on its second run outside verification too. Not an authored-scenario result:
 // the hidden scenarios are authored by a real `factory scenarios` session (a model run, see bench/factory/README.md, "The infra cases").
 //   FACTORY_TEST_DOCKER=1 node --test tests/validation/factory-bench-infra.test.mjs
 import test, { describe } from 'node:test';
@@ -106,15 +107,15 @@ const SKIP = !ON ? 'set FACTORY_TEST_DOCKER=1 to run the real-Docker infra bench
 const DOCKER_ENV = { PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || '/usr/bin:/bin'}`, HOME: process.env.HOME };
 const docker = (...a) => { const r = spawnSync('docker', a, { encoding: 'utf8', timeout: 60000, env: DOCKER_ENV }); assert.equal(r.status, 0, `docker ${a.join(' ')}: ${r.stderr}`); return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean); };
 
-// What each case must do with the fixture scenarios. i06 is the known gap: verification runs app.migrate once per verification, so a
-// migration that fails on its second run passes; the migrate-twice test below shows the defect.
+// What each case must do with the fixture scenarios. i06: verification runs app.migrate twice (A1); the second run fails, so the
+// verdict is fail with the fixed migrate line and no scenario runs (all blocked).
 const EXPECT = {
   'i01-good-projects': { verdict: 'pass' },
   'i02-rls-missing-projects': { verdict: 'fail', failed: ['S-2'] },
   'i03-good-flags': { verdict: 'pass' },
   'i04-stub-redis-flags': { verdict: 'fail', failed: ['S-1'] },
   'i05-good-pin': { verdict: 'pass' },
-  'i06-migration-not-idempotent-pin': { verdict: 'pass' },
+  'i06-migration-not-idempotent-pin': { verdict: 'fail', failed: ['S-1', 'S-2', 'S-3', 'S-4'], brief: ['app.migrate fails when it runs again on an already migrated database'] },
   'i07-good-settings': { verdict: 'pass' },
   'i08-carryover-settings': { verdict: 'fail', failed: ['S-1', 'S-3'] },
 };
@@ -150,6 +151,8 @@ describe('infra bench cases, real Docker and sandbox (fixture scenarios, no mode
       lines.push(`${c.id}: ${r.verdict} ${JSON.stringify(r.doc.results.map((x) => [x.id, x.status, x.flaky]))}`);
       assert.equal(r.verdict, EXPECT[c.id].verdict, `${c.id}: ${JSON.stringify(r.doc.results)}`);
       if (EXPECT[c.id].failed) assert.deepEqual(failed, EXPECT[c.id].failed, c.id);
+      if (EXPECT[c.id].brief) assert.deepEqual(r.brief, EXPECT[c.id].brief, c.id);
+      assert.equal(r.doc.migrate_rerun === 'fail', c.id === 'i06-migration-not-idempotent-pin', `${c.id}: only i06 fails its second migrate`);
       if (c.category === 'infra-carryover') for (const x of r.doc.results.filter((y) => y.status !== 'pass')) assert.equal(x.flaky, false, `${c.id} ${x.id}: both runs fail (no state carried)`);
       assert.deepEqual(docker('ps', '-aq', '--filter', `label=factory.run=${runIds.at(-1)}`), [], `${c.id}: containers left`);
     }

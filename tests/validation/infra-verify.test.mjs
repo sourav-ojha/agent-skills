@@ -112,11 +112,14 @@ test('(a) phase order: provision, setup, migrate, snapshot; per run reset, seed,
   const keep = ['runId', 'provision', 'setup', 'migrate', 'snapshot', 'clone', 'assertClean', 'restart', 'seed', 'start', 'ready', 'scenario', 'stop', 'scan', 'rm'];
   const run = ['clone', 'assertClean', 'restart', 'seed', 'scan', 'start api', 'ready api', 'start web', 'ready web', 'scenario', 'stop web', 'stop api', 'scan'];
   assert.deepEqual(names(log, keep), [
-    'runId', 'provision postgres', 'provision redis', 'setup', 'scan', 'migrate', 'scan', 'snapshot',
+    'runId', 'provision postgres', 'provision redis', 'setup', 'scan', 'migrate', 'scan', 'migrate', 'scan', 'snapshot',
     ...run, ...run,
     'rm', 'rm', 'scan', 'scan', // services removed (reverse order), then the final checks
   ]);
   assert.equal(of(log, 'snapshot').length, 1, 'the template is taken once, after migrate');
+  // migrate twice (ruling A1): the second run is the same sandboxed command, profile and env, on the migrated database
+  const [m1, m2] = of(log, 'migrate');
+  assert.deepEqual(m2[1], m1[1]); assert.deepEqual(m2[2].env, m1[2].env); assert.equal(m2[2].profile, m1[2].profile);
   assert.equal(labeled(docker).length, 0, 'no labeled container is left');
   assert.equal(fs.existsSync(w.wt), false, 'worktree removed');
   // the run id is recorded before the first docker run, and every container carries exactly it
@@ -143,6 +146,49 @@ test('(b) a failing migrate yields blocked (family setup), not a hold, not a pas
   const b = seams({ phase: (k) => (k === 'migrate' ? { code: null, timedOut: true } : { code: 0, timedOut: false }) });
   const r2 = await VF.verifyFeature(w2.args(), b.s);
   assert.deepEqual(r2.doc.results.map((x) => x.status), ['blocked']);
+});
+
+// ---- migrate twice (controller ruling A1) -----------------------------------------------------------------------------------------
+// A migration that fails when it runs again on an already migrated database is a defect of the feature (FEATURE-031's idempotency
+// rule; bench case i06): the verdict is fail with one fixed brief line, never blocked/setup (an environment hold) and never a pass.
+test('A1: a second app.migrate that fails or times out: fail verdict, scenarios not run, the fixed brief line (also rebuilt from the stored verdict)', async (t) => {
+  for (const second of [{ code: 1, timedOut: false }, { code: null, timedOut: true }]) {
+    const w = world(t);
+    let n = 0;
+    const { s, log, docker } = seams({ phase: (k) => (k === 'migrate' && ++n === 2 ? second : { code: 0, timedOut: false }) });
+    const r = await VF.verifyFeature(w.args(), s);
+    assert.equal(r.verdict, 'fail');
+    assert.equal(of(log, 'migrate').length, 2);
+    assert.equal(of(log, 'snapshot').length, 0, 'no snapshot of a database the second migrate may have left half changed');
+    assert.equal(of(log, 'start').length, 0); assert.equal(of(log, 'scenario').length, 0);
+    assert.deepEqual(r.doc.results.map((x) => x.status), ['blocked']);
+    assert.equal(r.doc.migrate_rerun, 'fail');
+    assert.deepEqual(r.brief, [VF.MIGRATE_RERUN_SYMPTOM]);
+    assert.equal(labeled(docker).length, 0);
+    // the factory rebuilds the brief from the stored verdict (after a restart too): same line
+    const stored = VD.readVerdict('o__r', 'FEATURE-001', w.sha);
+    assert.equal(stored?.migrate_rerun, 'fail');
+    assert.deepEqual(VF.verdictBrief(stored, w.args().scenarios), [VF.MIGRATE_RERUN_SYMPTOM]);
+  }
+  // a first migrate that fails is unchanged (blocked, the api sentence; no second run)
+  const w = world(t);
+  const { s, log } = seams({ phase: (k) => (k === 'migrate' ? { code: 1, timedOut: false } : { code: 0, timedOut: false }) });
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(of(log, 'migrate').length, 1);
+  assert.equal(Object.hasOwn(r.doc, 'migrate_rerun'), false);
+  assert.deepEqual(VF.verdictBrief(r.doc, w.args().scenarios), [`AC-1: ${VF.API_SYMPTOM}`]);
+});
+
+test('A1: the verdict file accepts migrate_rerun only as "fail" on a fail verdict', () => {
+  const doc = { feature: 'FEATURE-001', sha: 'a'.repeat(40), scenarios_hash: D, criteria_hash: VCH, results: [{ id: 'S-1', covers: ['AC-1'], status: 'blocked', flaky: false }], verdict: 'fail', at: new Date().toISOString() };
+  assert.equal(VD.validVerdict(doc), true);
+  assert.equal(VD.validVerdict({ ...doc, migrate_rerun: 'fail' }), true);
+  assert.equal(VD.validVerdict({ ...doc, migrate_rerun: 'pass' }), false);
+  assert.equal(VD.validVerdict({ ...doc, migrate_rerun: true }), false);
+  const pass = { ...doc, results: [{ ...doc.results[0], status: 'pass' }], verdict: 'pass' };
+  assert.equal(VD.validVerdict(pass), true);
+  assert.equal(VD.validVerdict({ ...pass, migrate_rerun: 'fail' }), false, 'never on a pass');
+  assert.equal(VD.validVerdict({ ...doc, other: 1 }), false, 'no other key');
 });
 
 // ---- (c) readiness timeout -------------------------------------------------------------------------------------------------------
@@ -472,14 +518,14 @@ test('(f) no service handle is spread into a process env or the result (adminUrl
 });
 
 // ---- Task 10: the per-run reset counts (two scenarios) and a dirty cluster state --------------------------------------------------
-test('T10: two scenarios: migrate and snapshot once; clone, assertClean and redis restart once per scenario run', async (t) => {
+test('T10: two scenarios: migrate twice and snapshot once per verification; clone, assertClean and redis restart once per scenario run', async (t) => {
   const w = world(t, { docs: scenarios(2) });
   const { s, log, docker } = seams();
   const r = await VF.verifyFeature(w.args(), s);
   assert.equal(r.verdict, 'pass');
   const runs = of(log, 'scenario').length;
   assert.equal(runs, 4, 'two scenarios, two runs each');
-  assert.equal(of(log, 'migrate').length, 1, 'migrate runs once');
+  assert.equal(of(log, 'migrate').length, 2, 'migrate runs twice per verification (A1), not per scenario run');
   assert.equal(of(log, 'snapshot').length, 1, 'the template is taken once');
   assert.equal(of(log, 'clone').length, runs, 'one template clone per scenario run');
   assert.equal(of(log, 'assertClean').length, runs, 'assertClean per scenario run');

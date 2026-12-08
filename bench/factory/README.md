@@ -116,13 +116,14 @@ row-level security, Redis); `cases-infra/cases.json` lists one good case and one
 |---|---|---|---|
 | FEATURE-029 tenant projects | `i01-good-projects` | `i02-rls-missing-projects`: no RLS policy on the new table, tenants read each other's rows | a scenario (fresh database) |
 | FEATURE-030 tenant flags (Redis) | `i03-good-flags` | `i04-stub-redis-flags`: answers 200, stores nothing | a scenario |
-| FEATURE-031 pin a note | `i05-good-pin` | `i06-migration-not-idempotent-pin`: `ADD COLUMN` without `IF NOT EXISTS` | **only a second `app.migrate` run** |
+| FEATURE-031 pin a note | `i05-good-pin` | `i06-migration-not-idempotent-pin`: `ADD COLUMN` without `IF NOT EXISTS` | verification's second `app.migrate` run (fail verdict, fixed brief line; no scenario can show it) |
 | FEATURE-032 tenant settings | `i07-good-settings` | `i08-carryover-settings`: the first read writes defaults and answers 404; passes only when state carries over between runs | a scenario, both runs failing (the per-run reset) |
 
 `tests/validation/factory-bench-infra.test.mjs` checks the structure always (patches apply to the fixture, the specs extract, the
 TEST-ONLY fixture scenarios `scenarios-fixture/FEATURE-029..032.json` lint clean) and, with `FACTORY_TEST_DOCKER=1`, verifies every
-case on those fixture scenarios with real Docker and the sandbox (no model). **Known gap:** verification runs `app.migrate` once per
-verification, and readiness C12 checks idempotency on the BASE only, so `i06` passes verification; that test runs the migration twice
-to show the defect. The fixture scenarios are not a result: the hidden scenarios for FEATURE-029..032 are authored by a real
+case on those fixture scenarios with real Docker and the sandbox (no model). Verification runs `app.migrate` twice before the
+database snapshot (readiness C12 checks idempotency on the BASE only), so `i06` is a fail verdict whose brief is the one fixed line
+"app.migrate fails when it runs again on an already migrated database". A hidden set catches `i04` only with a set-then-read
+scenario (the stub answers every write with 200). The fixture scenarios are not a result: the hidden scenarios for FEATURE-029..032 are authored by a real
 `factory scenarios` session (model spend: ask first) on a repository made from the fixture plus `cases-infra/features/` copied to
 `.product/features/`, and kept in `scenarios/` (gitignored). `run.mjs` does not run these cases yet.

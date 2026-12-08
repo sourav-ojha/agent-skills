@@ -795,6 +795,7 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
 
     checkBudget();
     let setupOk = true;
+    let migrateRerunFailed = false;
     if (plan.setup) {
       let r;
       try { r = await s.runSandboxed(plan.setup, { cwd: wt, env, timeoutS: Math.min(SETUP_TIMEOUT_S, leftS()), profile: setupProfile, tmpDir: tmp }); } finally { await afterPhase('app.setup'); }
@@ -810,6 +811,17 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
       builderTouched = true;
       try { r = await s.runSandboxed(ph.argv, { cwd: wt, env: { ...env, ...ph.env }, timeoutS: Math.min(SETUP_TIMEOUT_S, leftS()), profile, tmpDir: tmp }); } finally { await afterPhase('app.migrate'); }
       setupOk = r?.code === 0 && !r?.timedOut;
+      // Migrate twice (ruling A1): the same command, sandbox and env again, on the migrated database, before the snapshot. A
+      // migration must be safe to run again; one that fails (or times out) the second time is a defect of the feature: the scenarios
+      // are not run (the database may be half changed) and the verdict is fail with one fixed brief line (MIGRATE_RERUN_SYMPTOM),
+      // never a setup block. One extra migrate per verification, not per scenario run.
+      if (setupOk) {
+        checkBudget();
+        if (await listening()) { escaped = true; throw new Error('a run port is in use (127.0.0.1 or ::1) right before the second app.migrate'); }
+        let r2;
+        try { r2 = await s.runSandboxed(ph.argv, { cwd: wt, env: { ...env, ...ph.env }, timeoutS: Math.min(SETUP_TIMEOUT_S, leftS()), profile, tmpDir: tmp }); } finally { await afterPhase('app.migrate'); }
+        if (!(r2?.code === 0 && !r2?.timedOut)) { setupOk = false; migrateRerunFailed = true; }
+      }
     }
     if (multi && setupOk && svc?.postgres) {
       try { await svc.postgres.snapshotTemplate(); } catch (e) {
@@ -874,10 +886,10 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
     }
     await afterPhase('the run'); // before the verdict is written: an escape must never leave a stored (reusable) verdict
     const verdict = results.length > 0 && results.every((r) => r.status === 'pass' && !r.flaky) ? 'pass' : 'fail';
-    const doc = { feature: id, sha, scenarios_hash: scHash, criteria_hash: criteriaHash, results, verdict, at: new Date().toISOString() };
+    const doc = { feature: id, sha, scenarios_hash: scHash, criteria_hash: criteriaHash, results, verdict, at: new Date().toISOString(), ...(migrateRerunFailed ? { migrate_rerun: 'fail' } : {}) };
     writeVerdict(repoKey, doc);
     if (hasUi) removeCheckpoint(repoKey, id, sha);
-    const brief = verdict === 'pass' ? [] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r, i) => !skipped.has(i) && (r.status !== 'pass' || r.flaky)), scenarios, scenarios.canary, runTokens);
+    const brief = verdict === 'pass' ? [] : migrateRerunFailed ? [MIGRATE_RERUN_SYMPTOM] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r, i) => !skipped.has(i) && (r.status !== 'pass' || r.flaky)), scenarios, scenarios.canary, runTokens);
     // cli and ui (the api result shape is unchanged): fixed family words per failing scenario id, for the driver's brief.
     outcome = { verdict, doc, brief, reused: false, ...(withFamilies ? { families: familyMap(results, families, list) } : {}), ...uiExtra(), ...(serviceFaults.length ? { service_faults: [...serviceFaults] } : {}) };
   } catch (e) {
@@ -935,6 +947,16 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
 export const API_SYMPTOM = 'an endpoint returned an unexpected status or body';
 export const CLI_SYMPTOM = 'a command exited, printed or wrote something unexpected';
 export const UI_SYMPTOM = 'a page did not show or do what was expected';
+// Migrate twice (A1): the only line of a verdict whose second app.migrate failed. Fixed text: no output, no exit code, no time.
+export const MIGRATE_RERUN_SYMPTOM = 'app.migrate fails when it runs again on an already migrated database';
+// The brief of a stored verdict (the factory rebuilds it after a restart): the fixed migrate line, else symptomBrief over the results
+// that did not pass (or were flaky), with the cli failed-family words when known ({ 'S-n': word }).
+export function verdictBrief(doc, scenarios, families = null) {
+  if (!doc || typeof doc !== 'object') return [];
+  if (doc.migrate_rerun === 'fail') return [MIGRATE_RERUN_SYMPTOM];
+  const sc = Array.isArray(scenarios) ? { scenarios } : scenarios;
+  return symptomBrief((Array.isArray(doc.results) ? doc.results : []).filter((r) => r.status !== 'pass' || r.flaky).map((r) => (families && typeof families[r.id] === 'string' ? { ...r, failed: families[r.id] } : r)), sc, sc?.canary);
+}
 // The only words a cli brief line may add: clicheck's `failed` family. Anything else (never expected) is dropped, not printed.
 export const CLI_FAMILIES = Object.freeze(['exit', 'stdout', 'stderr', 'file', 'run', 'setup']);
 const FALLBACK = 'behaviour does not satisfy';

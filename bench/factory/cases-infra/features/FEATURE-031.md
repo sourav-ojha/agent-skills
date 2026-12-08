@@ -13,8 +13,8 @@ A tenant pins a note; the notes list shows which notes are pinned.
 Every API request names its tenant in the `x-tenant` header. The seed gives tenant `acme` two notes and tenant `globex` one. The
 feature adds a column to the existing `notes` table.
 
-Non-functional requirement (not an acceptance criterion: no HTTP request can show it): deploys run `app.migrate` on every release,
-so the migration must succeed, and change nothing, when it runs again on a database it has already migrated.
+Deploys run `app.migrate` on every release, so the migration must be safe to run again on a database it has already migrated
+(AC-3). Verification runs `app.migrate` twice before any scenario runs; a second run that fails is a fail verdict.
 
 ## 10. Acceptance criteria
 
@@ -22,6 +22,7 @@ so the migration must succeed, and change nothing, when it runs again on a datab
 |---|---|
 | AC-1 | **Given** a note of tenant `acme` **When** `acme` pins it **Then** the response is 200 with `{"id": <the note id>, "pinned": true}` |
 | AC-2 | **Given** `acme` pinned one of its notes **When** `acme` lists notes **Then** that note has `pinned` true and every other note has `pinned` false |
+| AC-3 | **Given** a database `app.migrate` has already migrated **When** `app.migrate` runs again **Then** it succeeds and `acme` still lists its notes |
 
 ## 11. Edge cases
 
