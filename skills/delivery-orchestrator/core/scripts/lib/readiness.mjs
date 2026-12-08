@@ -453,3 +453,43 @@ export async function runChecks(ctx, { only } = {}) {
   if (want('A1')) await timed('A1', () => a1(ctx));
   return results;
 }
+
+// ---- static readiness for a draft config (adopt) ------------------------------------------------------------------------
+// Draft variant of C1: only the parser's verdict on the draft; there is no file on origin/<base> to compare with yet.
+export function c1Draft(raw) {
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return res('fail', 'the draft is not a JSON object');
+  const { errors } = parseConfig(raw);
+  return errors.length ? res('fail', `draft config: ${errors.join('; ')}`) : res('pass', 'draft config is valid');
+}
+
+const composeKinds = (inv) => {
+  const kinds = new Set();
+  for (const s of inv?.compose?.services || []) {
+    const repo = String(s.image || '').split('@')[0].replace(/:[^/]*$/, '').split('/').pop();
+    for (const k of [repo, String(s.name || '')]) if (k === 'postgres' || k === 'redis') kinds.add(k);
+  }
+  return [...kinds];
+};
+
+// Runs only the checks that read no repo command: C1 (draft), C2, C4, C5. Everything that runs commands is listed as pending.
+// o.draft: the raw draft object (defaults to ctx.draft). Writes nothing; C4's logs_dir ignore probe needs a worktree, so it is left to the dynamic run.
+export async function staticReadiness(ctx, o = {}) {
+  const raw = o.draft ?? ctx.draft;
+  const parsed = raw && typeof raw === 'object' && !Array.isArray(raw) ? parseConfig(raw) : { errors: ['not an object'], config: null };
+  const config = parsed.errors.length ? parseConfig(undefined).config : parsed.config;
+  const sctx = { ...ctx, config, worktree: () => { throw new Error('static readiness runs no repository commands'); } };
+  const results = [];
+  const timed = async (id, fn, c = sctx) => { const t0 = Date.now(); let r; try { r = await fn(c); } catch (e) { r = res('fail', `check crashed: ${e.message}`); } results.push({ id, ...r, ms: Date.now() - t0 }); };
+  await timed('C1', () => c1Draft(raw));
+  await timed('C2', c2);
+  const noProbe = { ...sctx, config: { ...config, app: { ...config.app, logs_dir: null } } };
+  await timed('C4', c4, noProbe);
+  await timed('C5', c5);
+  const blockers = [];
+  if (!raw || typeof raw !== 'object' || !raw.readiness) blockers.push('the draft has no readiness block: add readiness {min_level, max_age_days} to opt the project in');
+  if (o.inventory && !raw?.app?.services) {
+    const kinds = composeKinds(o.inventory);
+    if (kinds.length) blockers.push(`compose lists ${kinds.join(' and ')} but the draft has no app.services: the app cannot be verified against its services`);
+  }
+  return { results, level: 'unknown', dynamicPending: CHECKS.filter((c) => c.runsCommands).map((c) => c.id).concat(INFRA_CHECKS.filter((c) => c.runsCommands).map((c) => c.id)), blockers };
+}

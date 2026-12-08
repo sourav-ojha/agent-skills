@@ -21,7 +21,7 @@ import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/cri
 import { loadScenarios, scenariosHash, isCurrentApproved } from './lib/scenarios.mjs';
 import { checkDiff, classify, holdReason } from './lib/antigaming.mjs';
 import { gitSafeOpts, verifyGitConfig, checkRepoMetadata, checkNoReplaceRefs, checkNoHooks, GIT_SAFE_FLAGS } from './lib/gitsafe.mjs';
-import { runChecks, makeCtx, computeLevel, fixItem, needsFix, ALL_CHECKS } from './lib/readiness.mjs';
+import { runChecks, makeCtx, computeLevel, fixItem, needsFix, ALL_CHECKS, staticReadiness } from './lib/readiness.mjs';
 import { inspect, acquire } from './lib/lock.mjs';
 import { runConfigCommand, SUBCOMMANDS } from './lib/configcmd.mjs';
 
@@ -42,6 +42,7 @@ const HELP = `commands: init [--features-dir D] [--only IDS] [--limit N] [--base
   retry ID [--no-ci] [--checks A,B] | block ID --reason R | skip ID --reason R | status [--json] | reset --yes
   hold ID --reason R [--kind K [--sha S --ids G1,G4]]   (factory driver only: a queue under FACTORY_HOME; from building/fixing only --kind budget; --kind budget also from ci_passed)
   unhold ID --to building|fixing|ci_passed   (factory driver only: resumes a budget hold)
+  readiness --config <draft> [--json]   static checks (C1 C2 C4 C5) on a draft config; runs no repo command and writes nothing
   readiness [--repeat N] [--json]   check the project against the factory readiness levels (writes $FACTORY_HOME/readiness/<repo>.json)
   prepare   pull the service images named in the base config (app.services, by digest) so verification never pulls: the only command that pulls. Exit 2 without app.services or without a running Docker daemon
   config [--write]   show and validate the project policy (.product/delivery.json); --write creates it from the template   (all take --dir D)
@@ -103,7 +104,7 @@ const OR = (b) => `refs/remotes/origin/${b}`;
 // that change anything are refused: a person racing the driver would corrupt its queue or branches. The driver's own calls carry
 // FACTORY_DRIVER_PID = the lock holder's pid. A convenience guard, not a security control (anyone can set the variable). Read-only
 // commands (status, config, readiness --json, help) always run.
-const READ_ONLY = cmd === 'status' || cmd === 'config' || (cmd === 'readiness' && opt.json === true);
+const READ_ONLY = cmd === 'status' || cmd === 'config' || (cmd === 'readiness' && (opt.json === true || opt.config !== undefined));
 function factoryGuard(nameWithOwner) {
   if (READ_ONLY) return;
   let key;
@@ -408,6 +409,29 @@ C.init = async () => {
 
 const HELPER_VERSION = '0.2.0'; // 0.2.0: C11-C14 (app.services); a stored result from before is not accepted for a services config
 C.readiness = async () => {
+  if (opt.config !== undefined) {
+    if (typeof opt.config !== 'string' || !opt.config) die('--config needs a draft file');
+    let draft;
+    try {
+      const st = fs.lstatSync(opt.config);
+      if (!st.isFile()) die(`draft ${opt.config} is not a regular file (a symlink is refused)`);
+      if (st.size > 65536) die(`draft ${opt.config} is over 64 KiB`);
+      draft = JSON.parse(fs.readFileSync(opt.config, 'utf8'));
+    } catch (e) { die(`cannot read draft ${opt.config}: ${flat(e.message, 160)}`); }
+    const base = opt.base || (draft && typeof draft === 'object' && validRef(draft.base) ? draft.base : 'main');
+    if (!validRef(base)) die('--base is not a valid branch name');
+    const ctx = makeCtx({ root, config: null, base, git, gh });
+    ctx.draft = draft;
+    const out = await staticReadiness(ctx);
+    if (opt.json) emit(out);
+    else {
+      console.log(`static readiness for ${opt.config} (level ${out.level}: the command checks have not run)`);
+      for (const r of out.results) console.log(`  ${r.id} ${r.status}${r.reason ? `: ${flat(r.reason, 160)}` : ''}`);
+      console.log(`  pending (run commands): ${out.dynamicPending.join(', ')}`);
+      for (const b of out.blockers) console.log(`  blocker: ${flat(b, 200)}`);
+    }
+    return;
+  }
   const top = git('rev-parse', '--show-toplevel');
   if (top.code !== 0) die('not a git repository');
   if (fs.realpathSync(top.out) !== fs.realpathSync(root)) die(`run from the repository root (${top.out}); --dir points at a subfolder`);
