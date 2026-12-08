@@ -145,6 +145,30 @@ Template clone replaces migrate-per-run; one container start per service per ver
 5. OffenFlow `dev`: the dry run above is green, and `factory readiness` reports C11 to C14 with fix lines when the config is incomplete.
 6. Backward compatibility: the full existing suite passes unchanged, and the deterministic (api and cli) bench results are identical with a legacy single-process config; the ui bench stays within its recorded Wilson interval.
 
+## Deviations (implementation)
+
+Recorded 2026-12-08 after the final whole-branch review. The code as built differs from the design above in these points. Each is
+either accepted as is or left open, as marked. Operator view: `skills/delivery-orchestrator/references/verification.md`, section
+"Services, migrations and several processes (Phase 1c)". Exit status: `docs/factory/spikes/infra-exit-2026-12-08.md`.
+
+| # | Design says | Built | Status |
+|---|---|---|---|
+| D1 | Step 4: `app.migrate` runs once, then the snapshot | It runs twice (ruling A1, Task 14a). A failure of the second run is a `fail` verdict with one fixed brief line | Accepted. It catches non-idempotent migrations on the feature branch. One extra migrate per verification |
+| D2 | Step 2 then 3: `app.setup`, then provision | Services are provisioned (and bootstrapped) **before** `app.setup` | Accepted. Setup's `registries` network denies every localhost port, so setup cannot reach them. Cost: the containers idle during setup, up to its 900 s timeout |
+| D3 | Speed: readiness polled every 100 ms | Polled every 500 ms (`proc.mjs`, shared with 1a) | Accepted. The timing gate is met with it (median 4.3 s per scenario run). Up to about 0.4 s per process start could still be saved |
+| D4 | Open point: the driver checks `SHOW server_version` against `version` | Built in the final wave (I-1). Postgres `SHOW server_version` and Redis `INFO server` are compared with `version` after start. Every dotted component of `version` must match. A mismatch is a driver-side `InfraFault` with a redacted message | Done. Not built: the readiness warning when the digest differs from the repo's own compose image |
+| D5 | C12: `app.migrate` present and idempotent on an empty database | C12 **fails** when `app.migrate` is absent; it does not skip | Accepted. Services without a migrate command are not a supported shape |
+| D6 | C13: no literal port in `start` argv or in committed `.env` examples | C13 checks the `start` argv of each process (or `app.start`) only. No `.env` example or other committed env file is read | Open. A literal port in a committed `.env.example` is not reported |
+| D7 | C14: the app reaches `ready` without outbound network | C14 checks that every process becomes ready with only `app.env_example` and the service URLs (no credentials in env or home). It does **not** test outbound network | Accepted. Outbound network is denied by the verification sandbox on every run. C14, like C6-C9, runs the base code unsandboxed |
+| D8 | Readiness level 4 | With `app.services` and `app.processes`, C6-C8 are waived at level 4 (C11-C14 cover start and ready). A config with `app.processes` but **no** `app.services` cannot reach level 4: C6 needs `app.start`, and the waiver applies only with services | Open (I-6). It fails closed: merge is refused under `readiness.min_level: 4`. Fix: extend the waiver, or a C6 variant for processes |
+| D9 | Scenarios run against "the plan's origin" | API scenarios and `ui` start URLs target the **entry** process only. A scenario cannot call a second process directly | Open. OffenFlow (web plus api) needs a decision: API scenarios against the api process, or through the web proxy only |
+| D10 | Step 4 sandbox for migrate | The second migrate run shares the worktree, `TMPDIR` and `HOME` of the first (m-3). A first run can leave files that change the second run's behaviour | Accepted residual. Both runs are builder code on the same tree; the database state is the point of the second run |
+| D11 | Crash cleanup (T4) by recorded process groups and run dirs | Also built: containers carry `factory.run=<run id>` and `factory.home=<hash of FACTORY_HOME>`. The startup sweep removes only containers with this home's hash and no live lock (I-4). A `factory.run` container without `factory.home` (an older build) is never removed: the run refuses until a person removes it. A verification registers an exit-time removal of its own containers (m-5). The marker sweep kills only by markers under `<FACTORY_HOME>/tmp` (m-2) | Done. The legacy refusal needs a manual `docker rm` once after upgrade |
+| D12 | Config shape | `app.start` combined with `app.services`, `app.migrate` or `app.processes` is a config parse error (m-6) | Done |
+| D13 | Secrets per phase (I2) | `app.seed` gets `{postgres.owner_url}`, like `app.migrate` (m-11). Seed code could write the owner URL somewhere a runtime process reads it | Accepted. Seed is builder code that already runs as the owner; the runtime roles are still enforced by Postgres |
+| D14 | Slice E: native fallback provider, `service` sandbox role and its spike | Not built. Docker is the only provider | Open, as planned (Revision 3): needed only if Docker Desktop is unavailable |
+| D15 | T1: `initdb --auth=scram-sha-256`, `service` profile | The Docker provider uses the container controls instead (read-only root, cap-drop ALL, tmpfs data, `127.0.0.1`-only publish, per-run random passwords). The probes cover T1-T3 and T5 | Accepted (Revision 3) |
+
 ## Open points (decided, to be reviewed)
 
 - **Version pinning.** Decision: the image digest in config is the pin; the driver checks `SHOW server_version` against `version`. Readiness warns if the digest differs from the repo's own compose image.
