@@ -175,8 +175,8 @@ function urlChecks(l, nc, o, push, n) {
   if (NET_VERB.test(nc)) {
     for (const m of nc.matchAll(DOTTED_ANY)) {
       // A name ending in a file extension is most likely a file named in prose (`http client in client.ts`): say so, so the writer
-      // can rephrase or cite it. Still a hit (fail closed).
-      if (EXT_SET.has(m[1].split('.').at(-1).toLowerCase())) { if (!hostAllowed(m[1], o.domains)) push(n, 'possible host: dotted name on a line with a network command (write the file as a path or cite it)'); }
+      // can write it with its directory (a cite would not help: the check runs with cites removed). Still a hit (fail closed).
+      if (EXT_SET.has(m[1].split('.').at(-1).toLowerCase())) { if (!hostAllowed(m[1], o.domains)) push(n, 'possible host: dotted name on a line with a network command (write the file with its directory, e.g. src/client.ts)'); }
       else hosts.push(m[1]);
     }
     for (const m of l.matchAll(NUM_DOTTED)) hosts.push(m[1]); // any label count: `curl 1.1`, `curl 127.0.1`
@@ -383,4 +383,40 @@ export function sourceHashes(root, docs, commit) {
     else out.skipped.push({ file: String(file), reason: r.reason });
   }
   return out;
+}
+
+// ---------------------------------------------------------------- redaction
+// Repo text that adopt writes anywhere (rule text, imperatives, names) passes through here first. The same shapes the lint rejects are
+// replaced by `[redacted]`: the four secret patterns, bearer tokens, `--password v`-style values, the value of a credential-looking key,
+// high-entropy tokens, long hex runs and UUIDs. Fails closed: a line whose markup-stripped or NFKC copy still matches a secret pattern
+// is replaced whole. Lines over MAX_CHARS * 4 are replaced whole too (no regex runs on them). Over-redaction is accepted.
+const REDACTED = '[redacted]';
+const CRED_KV = /(["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*(?:=>|:=|=|:)[ \t]*)(["']?)([^\s"'`,;)\]}]+)/g;
+const TOKEN = /[A-Za-z0-9+/_.-]{24,}/g;
+const globalOf = (re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`);
+function redactLine(l) {
+  if (l.length > MAX_CHARS * 4) return '[line redacted: too long to check]';
+  let s = l;
+  if (/-----BEGIN [A-Z ]*PRIVATE KEY/.test(s)) return '[line redacted: private key]';
+  for (const [, re] of SECRET_PATTERNS) s = s.replace(globalOf(re), REDACTED);
+  s = s.replace(globalOf(BEARER), `Bearer ${REDACTED}`);
+  for (const re of CRED_VALUE) s = s.replace(globalOf(re), REDACTED);
+  s = s.replace(CRED_KV, (m, q, key, sep, q2, v) => (CRED_KEY.test(key) && !EXT.test(key) && !v.startsWith('[redacted') ? `${q}${key}${q}${sep}${q2}${REDACTED}` : m));
+  s = s.replace(TOKEN, (t) => (highEntropy(t) ? REDACTED : t));
+  // an image digest (`sha256:<64 hex>`) is public and kept; any other long hex run is redacted
+  s = s.replace(HEX_RUN, (h, off, all) => (/\d/.test(h) && /[a-f]/i.test(h) && !(h.length === 64 && all.slice(Math.max(0, off - 7), off) === 'sha256:') ? REDACTED : h));
+  s = s.replace(globalOf(UUID), REDACTED);
+  const stripped = s.replace(MARKUP, '');
+  const nf = s.normalize('NFKC').replace(MARKUP, '');
+  for (const v of [stripped, stripped.replace(/_/g, ''), nf, nf.replace(/_/g, '')]) {
+    if (SECRET_PATTERNS.some(([, re]) => re.test(v)) || highEntropy(v)) return '[line redacted: possible secret]';
+  }
+  return s;
+}
+export function redactSecrets(text) {
+  return String(text).split('\n').map(redactLine).join('\n');
+}
+// True when text holds a secret shape (the four patterns or a private-key header) on any line: the last check before a write.
+export function hasSecret(text) {
+  return String(text).split('\n').some((l) => SECRET_PATTERNS.some(([, re]) => re.test(l)));
 }
