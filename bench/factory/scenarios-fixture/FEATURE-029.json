@@ -1,0 +1,118 @@
+{
+  "feature": "FEATURE-029",
+  "fixture": "TEST-ONLY fixture scenarios for tests/validation/factory-bench-infra.test.mjs. NOT the authored benchmark set: the hidden scenarios are authored by a real factory scenarios session (bench/factory/README.md, \"The infra cases\").",
+  "criteria_hash": "sha256:287d3bd29f4e9e2e68c30eff387b47cde1fbc4648e7d84b26fcb3118580d4cb0",
+  "canary": "fx-c29a01",
+  "scenarios": [
+    {
+      "id": "S-1",
+      "kind": "api",
+      "covers": [
+        "AC-1",
+        "EC-1"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/projects",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "name": "  Roadmap fx-c29a01  "
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/projects",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.projects[*].name",
+          "contains": "Roadmap fx-c29a01"
+        },
+        {
+          "json_path": "$.projects[0].name",
+          "equals": "Roadmap fx-c29a01"
+        }
+      ]
+    },
+    {
+      "id": "S-2",
+      "kind": "api",
+      "covers": [
+        "AC-2"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/projects",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "name": "Acme merger plan"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/projects",
+        "headers": {
+          "x-tenant": "globex"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.tenant",
+          "equals": "globex"
+        },
+        {
+          "json_path": "$.projects",
+          "equals": []
+        }
+      ]
+    },
+    {
+      "id": "S-3",
+      "kind": "api",
+      "covers": [
+        "ER-1"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/projects",
+        "headers": {
+          "x-tenant": "acme"
+        },
+        "body": {
+          "name": "   "
+        }
+      },
+      "assert": [
+        {
+          "status": 400
+        },
+        {
+          "json_path": "$.error",
+          "equals": "name required"
+        }
+      ]
+    }
+  ],
+  "approved": {
+    "by": "bench-fixture",
+    "at": "2026-12-08T01:16:52.673Z",
+    "scenarios_hash": "sha256:533addf430a048e1da3fd441a4d00ecefd2ab37cee4d05004bead9fdbf54874c"
+  }
+}

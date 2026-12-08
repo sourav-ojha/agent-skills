@@ -19,7 +19,9 @@ export const RESULTS = Object.freeze({
   fix: Object.freeze(['ok', 'error']),
   push: Object.freeze(['ok', 'error']),
   // evaluator_fault: a ui run faulted twice in a row (U21, U34): no verdict, no fix round; the feature is held (the second time, blocked: U52).
-  verify: Object.freeze(['pass', 'fail', 'threw', 'evaluator_fault']),
+  // infra_fault (phase 1c): a driver-side service fault (Docker) on both attempts of one verification: no verdict, no fix round.
+  // docker_unreachable: app.services is configured and Docker could not be reached; verification refused before anything ran.
+  verify: Object.freeze(['pass', 'fail', 'threw', 'evaluator_fault', 'infra_fault', 'docker_unreachable']),
   verified: Object.freeze(['ok', 'error']),
   merge: Object.freeze(['merged', 'stale', 'updated', 'held', 'blocked', 'error']),
   block: Object.freeze(['ok', 'error']),
@@ -27,11 +29,12 @@ export const RESULTS = Object.freeze({
 export const AG_FIX_ATTEMPTS = 1; // P1.3: G2/G3 at built get one "builder fix attempt"
 export const MAX_RESUMES = 3; // default cap on restarts of one feature (run.max_resumes overrides)
 export const MAX_TIMEOUTS = 3; // a step whose session timed out this many times (f.timeouts) blocks instead of continuing
+export const MAX_INFRA_HOLDS = 2; // phase 1c: infra holds of one feature (f.infra_holds); with this many, verification is refused
 const BUDGET_SCOPES = new Set(['feature', 'day']);
 
 const USAGE_KINDS = new Set(['session', 'weekly', 'model', 'rate']); // limits.mjs classifyFailure kinds
 const SHA = /^[0-9a-f]{40}$/;
-const G_ID = /^G[1-6]$/;
+const G_ID = /^G[1-7]$/;
 const own = (o, k) => o !== null && typeof o === 'object' && Object.hasOwn(o, k);
 const knownState = (s) => typeof s === 'string' && Object.hasOwn(TRANSITIONS, s);
 const isCount = (n) => Number.isInteger(n) && n >= 0;
@@ -43,6 +46,14 @@ const hold = (kind, reason, extra = {}) => ({ do: 'hold', kind, reason: cut(reas
 const stop = (kind, reason, extra = {}) => ({ do: 'stop', kind, reason: cut(reason), ...extra });
 const block = (reason) => ({ do: 'block', reason: cut(reason), attention: true });
 const next = (run) => (typeof run?.stop === 'string' && run.stop ? stop('run_stop', run.stop) : { do: 'next' });
+// Phase 1c: verification of a ci_passed feature, unless its infra holds are used up (the third attempt is refused: the feature
+// waits for a person under hold kind infra_limit; `deliver retry` of that hold resets f.infra_holds). An unknown counter holds.
+const verifyOrRefuse = (f) => {
+  const n = f.infra_holds ?? 0;
+  if (!isCount(n)) return hold('limits', 'infra hold counter unknown');
+  if (n >= MAX_INFRA_HOLDS) return hold('infra_limit', `the service infrastructure (Docker) faulted on ${n} verifications of this feature: refusing another attempt; a person checks Docker`);
+  return { do: 'verify' };
+};
 
 // Can the driver's `hold` action park this state in awaiting_human? On a state that cannot (queued, built, ci_failed,
 // verify_failed, and building/fixing) the caller writes the attention entry and stops the run, leaving the state.
@@ -223,7 +234,7 @@ function decide(f, lastResult, run) {
     }
 
     case 'ci_passed':
-      if (last === null || is(last, 'ci', 'passed', 'unverified-allowed')) return { do: 'verify' };
+      if (last === null || is(last, 'ci', 'passed', 'unverified-allowed')) return verifyOrRefuse(f);
       if (is(last, 'verify', 'pass')) return { do: 'verified' };
       if (is(last, 'verify', 'fail')) return fixOrBlock(f, run, 'verification');
       if (is(last, 'verify', 'threw')) return hold('verification', 'verification could not run to a verdict (busy port, app did not exit, escaped process or unsupported scenario): no fix round used');
@@ -234,6 +245,14 @@ function decide(f, lastResult, run) {
         if (!isCount(n)) return hold('limits', 'evaluator hold counter unknown');
         if (n >= 1) return block('the UI evaluator could not verify this feature twice');
         return hold('evaluator', 'the UI evaluator faulted twice in a row (environment or reply format): a person looks at it; no fix round used');
+      }
+      if (is(last, 'verify', 'docker_unreachable')) return hold('docker', 'Docker is not reachable and this repository\'s app.services needs it: start Docker, then retry the feature; no fix round used');
+      if (is(last, 'verify', 'infra_fault')) {
+        // Phase 1c: a driver-side service fault (retried once inside verification) never costs a fix round and is never a verdict.
+        // The hold is counted (f.infra_holds, by the caller); at MAX_INFRA_HOLDS the next attempt is refused (verifyOrRefuse).
+        const n = f.infra_holds ?? 0;
+        if (!isCount(n)) return hold('limits', 'infra hold counter unknown');
+        return hold('infra', 'the service infrastructure (Docker) faulted twice in a row during verification: a person looks at it; no fix round used', { count: true });
       }
       return hold('inconsistent', `a ${last.step} ${last.kind} result for a feature in ci_passed`);
 
@@ -330,7 +349,7 @@ function resume(f, facts, run) {
       if (f.state === 'verified') return facts.verdict === 'pass' ? { do: 'merge' } : agHold(f) ?? { do: 'ci', reopen: true, reason: 'the stored verdict is absent or does not match: CI and verification again' };
       if (facts.verdict === 'pass') return { do: 'verified' };
       if (facts.verdict === 'fail') return fixOrBlock(f, run, 'verification');
-      return { do: 'verify' };
+      return verifyOrRefuse(f);
     }
 
     default: // queued, ci_failed, verify_failed, awaiting_human, blocked, skipped, merged: as from a fresh start

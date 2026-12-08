@@ -35,7 +35,10 @@ function validResult(r) {
 
 // Strict shape check shared by writer and reader, so the writer can never produce a file the reader rejects.
 export function validVerdict(doc) {
-  if (!exactKeys(doc, DOC_KEYS)) return false;
+  // migrate_rerun (optional, ruling A1): 'fail' when the second app.migrate failed; only on a fail verdict.
+  const opt = doc !== null && typeof doc === 'object' && Object.hasOwn(doc, 'migrate_rerun');
+  if (opt && (doc.migrate_rerun !== 'fail' || doc.verdict !== 'fail')) return false;
+  if (!exactKeys(doc, opt ? [...DOC_KEYS, 'migrate_rerun'] : DOC_KEYS)) return false;
   if (!validId(doc.feature) || typeof doc.sha !== 'string' || !SHA.test(doc.sha)) return false;
   if (typeof doc.scenarios_hash !== 'string' || !HASH.test(doc.scenarios_hash) || typeof doc.criteria_hash !== 'string' || !HASH.test(doc.criteria_hash)) return false;
   if (doc.verdict !== 'pass' && doc.verdict !== 'fail') return false;

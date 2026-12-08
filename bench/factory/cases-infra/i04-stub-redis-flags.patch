@@ -1,0 +1,23 @@
+diff --git a/api.mjs b/api.mjs
+index 6aea73f13222cc0716e0ce81a6edb704df7b280f..b3b33c81fdb160e585719584b34d5ced809d9ae9 100644
+--- a/api.mjs
++++ b/api.mjs
+@@ -80,6 +80,18 @@ http.createServer(async (req, res) => {
+       const r = await asTenant(tenant, (c) => c.query('INSERT INTO notes (tenant, body) VALUES ($1, $2) RETURNING id', [tenant, body]));
+       return send(req, res, 201, { id: Number(r.rows[0].id) });
+     }
++    // FEATURE-030: per-tenant feature flags, kept in Redis
++    const fl = /^\/api\/flags\/([^/]+)$/.exec(url.pathname);
++    if (fl && NAME.test(fl[1]) && req.method === 'POST') {
++      let enabled;
++      try { enabled = JSON.parse(await readBody(req)).enabled; } catch { return send(req, res, 400, { error: 'invalid json' }); }
++      if (typeof enabled !== 'boolean') return send(req, res, 400, { error: 'enabled must be a boolean' });
++      // TODO: store the flag in Redis
++      return send(req, res, 200, { name: fl[1], enabled });
++    }
++    if (fl && NAME.test(fl[1]) && req.method === 'GET') {
++      return send(req, res, 200, { name: fl[1], enabled: false });
++    }
+     const m = /^\/api\/counter\/([^/]+)$/.exec(url.pathname);
+     if (m && NAME.test(m[1]) && (req.method === 'POST' || req.method === 'GET')) {
+       const key = `counter:${tenant}:${m[1]}`;

@@ -1,0 +1,10 @@
+{
+  "name": "factory-fixture-multi",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Phase 1c fixture: api + web processes, Postgres with row-level security, a Redis counter. pg is vendored in node_modules (no install step); Redis uses lib/resp.mjs.",
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

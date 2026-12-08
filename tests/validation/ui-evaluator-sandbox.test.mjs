@@ -48,7 +48,9 @@ test('browser role: connectPort is outbound only, unix sockets only in the run t
   assert.match(p, /\(allow network-outbound \(remote ip "localhost:40123"\)\)/);
   assert.doesNotMatch(p, /network-inbound/);
   assert.doesNotMatch(p, /network-bind[^\n]*\(local ip/);
-  for (const l of p.split('\n').filter((x) => /unix-socket/.test(x))) assert.ok(l.includes(`(subpath "${r.tmp}")`), l);
+  // every unix-socket ALLOW is confined to the run temp (the last line is the Docker-socket DENY, which grants nothing)
+  for (const l of p.split('\n').filter((x) => /^\(allow[^\n]*unix-socket/.test(x))) assert.ok(l.includes(`(subpath "${r.tmp}")`), l);
+  assert.match(p.trim().split('\n').at(-1), /^\(deny network-outbound \(remote unix-socket \(path-literal "\/private\/var\/run\/docker\.sock"\)\)/);
   assert.match(p, /\(deny ipc-posix-shm\*\)/);
 });
 

@@ -1,0 +1,181 @@
+{
+  "feature": "FEATURE-030",
+  "fixture": "TEST-ONLY fixture scenarios for tests/validation/factory-bench-infra.test.mjs. NOT the authored benchmark set: the hidden scenarios are authored by a real factory scenarios session (bench/factory/README.md, \"The infra cases\").",
+  "criteria_hash": "sha256:9f139096042488d6dd61053c04dbf972459d8e9889fd4b2eb630255c6175d8c0",
+  "canary": "fx-c30b02",
+  "scenarios": [
+    {
+      "id": "S-1",
+      "kind": "api",
+      "covers": [
+        "AC-1"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/flags/beta",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "enabled": true
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/flags/beta",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.enabled",
+          "equals": true
+        }
+      ]
+    },
+    {
+      "id": "S-2",
+      "kind": "api",
+      "covers": [
+        "AC-2"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/flags/beta",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "enabled": true
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/api/flags/beta",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "enabled": false
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/flags/beta",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.enabled",
+          "equals": false
+        }
+      ]
+    },
+    {
+      "id": "S-3",
+      "kind": "api",
+      "covers": [
+        "AC-3"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/flags/beta",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "enabled": true
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/flags/beta",
+        "headers": {
+          "x-tenant": "globex"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.enabled",
+          "equals": false
+        }
+      ]
+    },
+    {
+      "id": "S-4",
+      "kind": "api",
+      "covers": [
+        "EC-1"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/flags/fx-c30b02",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.name",
+          "equals": "fx-c30b02"
+        },
+        {
+          "json_path": "$.enabled",
+          "equals": false
+        }
+      ]
+    },
+    {
+      "id": "S-5",
+      "kind": "api",
+      "covers": [
+        "ER-1"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/flags/beta",
+        "headers": {
+          "x-tenant": "acme"
+        },
+        "body": {
+          "enabled": "yes"
+        }
+      },
+      "assert": [
+        {
+          "status": 400
+        },
+        {
+          "json_path": "$.error",
+          "equals": "enabled must be a boolean"
+        }
+      ]
+    }
+  ],
+  "approved": {
+    "by": "bench-fixture",
+    "at": "2026-12-08T01:16:52.678Z",
+    "scenarios_hash": "sha256:d712c7669029a79667e4364f0d0efc629b95022e7bcdcd7f4bb29ab0fbc1875d"
+  }
+}

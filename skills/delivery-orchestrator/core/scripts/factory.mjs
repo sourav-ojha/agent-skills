@@ -27,8 +27,9 @@ import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
-import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable } from './lib/verify.mjs';
-import { portOf, portInUse } from './lib/proc.mjs';
+import { startupSweep, dockerCli, InfraFault, homeTag, LABEL as RUN_LABEL } from './lib/services.mjs';
+import { verifyFeature, scanSurvivors, survivorPids, verdictBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
+import { portOf, portInUse, redact as redactText } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
 import { checkDiff, classify, holdReason } from './lib/antigaming.mjs';
@@ -239,13 +240,13 @@ export function baseCriteria(git, base, rel) {
 // Current approved scenarios: the stored doc RE-LINTED against the criteria on origin/<base> now, and approved for exactly its
 // content (isCurrentApproved binds the approval to scenarios_hash). The `approved` field alone is never trusted. mode is the base
 // config's verification.scenario_approval: under "human" an approval by "auto" does not count.
-export function scenarioState(key, id, bc, mode) {
+export function scenarioState(key, id, bc, mode, config) {
   if (!bc || !bc.criteria.ok) return { ok: false, why: 'criteria' };
   let doc;
   try { doc = loadScenarios(key, id); } catch { return { ok: false, why: 'corrupt' }; }
   if (!doc) return { ok: false, why: 'missing' };
   if (doc.feature !== id) return { ok: false, why: 'corrupt' };
-  const lint = lintScenarios(doc, bc.criteria, bc.hash);
+  const lint = lintScenarios(doc, bc.criteria, bc.hash, { multiProcess: Array.isArray(config?.app?.processes) });
   if (!lint.ok) return { ok: false, why: 'lint', problems: lint.problems, doc };
   if (!isCurrentApproved(doc, bc.hash, mode)) return { ok: false, why: 'unapproved', doc };
   return { ok: true, doc };
@@ -491,7 +492,25 @@ export function verifySeamsFor(ctx, f = null) {
     runSession: (o) => (ctx.deps.runSession || runSession)({ ...o, home: ctx.deps.home || defaultHome(ctx.env), baseEnv: ctx.env, now: ctx.deps.clock.now() }),
     browserStatus: () => browserNow(ctx),
   } : {};
-  return { ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
+  // Phase 1c: the docker client, and the lock that records each verification's run id before any container starts (R14).
+  // app.processes: each process group goes into the lock too (T4), so the next start sweep kills what a killed driver left running.
+  const infra = { docker: ctx.deps.docker || dockerCli, ...(ctx.lock ? { recordRunId: (runId) => ctx.lock.recordRunId(runId), recordGroup: (pgid) => ctx.lock.recordGroup(pgid), forgetGroup: (pgid) => ctx.lock.forgetGroup(pgid) } : {}) };
+  // Each run temp is also recorded in the lock as a marker before anything starts with it (T4 residual, review option a): every
+  // sandboxed process of the verification gets TMPDIR inside it, so the next start sweep (sweepMarkers) kills by environment what a
+  // driver killed between a spawn and its lock write left running, and migrate/seed/setup and readiness processes too. Fail closed:
+  // a run temp that cannot be recorded is removed and the verification throws.
+  const runTemp = (...a) => {
+    const d = make(...a);
+    if (ctx.lock) {
+      try { ctx.lock.recordMarker(d); } catch (e) {
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* the exit cleanup retries */ }
+        throw new Error(`the verification run temp ${d} could not be recorded in the lock (${e.message}): refusing to verify`);
+      }
+    }
+    (ctx.runTemps ||= []).push(d);
+    return d;
+  };
+  return { ...infra, ...ui, ...given, makeRunTemp: runTemp };
 }
 // How long this feature (or author spec) already waited for a usage limit, and how many rate retries it used. Per feature: a new
 // feature starts at zero, and a session that ends normally resets it.
@@ -620,7 +639,7 @@ async function authorOnce(ctx, spec, bc, extra) {
   const scenarios = parseAuthorReply(r.result);
   if (!scenarios) return { status: 'invalid', problems: ['the author reply is not one JSON object with a scenarios array'], usage: usageEntry('author', r) };
   const doc = { feature: spec.id, criteria_hash: bc.hash, canary, scenarios };
-  const lint = lintScenarios(doc, bc.criteria, bc.hash);
+  const lint = lintScenarios(doc, bc.criteria, bc.hash, { multiProcess: Array.isArray(ctx.policy?.app?.processes) });
   if (!lint.ok) return { status: 'invalid', problems: lint.problems, usage: usageEntry('author', r) };
   return { status: 'ok', doc, usage: usageEntry('author', r) };
 }
@@ -649,7 +668,7 @@ export async function cmdScenarios(ctx) {
     const spec = pick[i];
     const bc = baseCriteria(ctx.git, ctx.base, spec.rel);
     if (!bc || !bc.criteria.ok) { counts.criteria_errors++; ctx.out(`${spec.id} criteria: ${bc ? bc.criteria.errors.length : 1} error(s) in the base spec; fix the spec first`); code = 1; continue; }
-    const now = scenarioState(ctx.key, spec.id, bc, mode);
+    const now = scenarioState(ctx.key, spec.id, bc, mode, ctx.policy);
     if (now.ok) {
       const why = unverifiableWhy(ctx, now.doc, bc);
       if (why) counts.unverifiable++;
@@ -722,7 +741,7 @@ function approveCmd(ctx, id, by) {
   const spec = baseSpecs(ctx.git, ctx.base, ctx.policy.features_dir).find((s) => s.id === id);
   if (!spec) refuse(`${id} has no spec on origin/${ctx.base}`);
   const bc = baseCriteria(ctx.git, ctx.base, spec.rel);
-  const st = scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval);
+  const st = scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval, ctx.policy);
   if (st.ok) { try { resolveAttention(ctx.fh, ctx.key, { id, kind: 'scenario_approval' }); } catch { /* advisory */ } ctx.out(`${id} scenarios: already approved`); return 0; }
   if (st.why !== 'unapproved') refuse(`${id} has no current scenarios to approve (${st.why}${st.problems ? `: ${st.problems.length} problem(s)` : ''})`, `run "factory scenarios --only ${id}" first`);
   const { approved: _drop, ...doc } = st.doc;
@@ -764,7 +783,7 @@ function firstUnverifiable(ctx, ids) {
   for (const id of ids) {
     const s = specs.get(id);
     const bc = s ? baseCriteria(ctx.git, ctx.base, s.rel) : null;
-    const st = s ? scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval) : { ok: false };
+    const st = s ? scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval, ctx.policy) : { ok: false };
     if (!st.ok) continue; // missingScenarios reports these
     const why = unverifiableWhy(ctx, st.doc, bc, { rehash: true });
     if (why) return { id, why };
@@ -800,7 +819,7 @@ function missingScenarios(ctx, ids) {
   const bad = [];
   for (const id of ids) {
     const s = specs.get(id);
-    const st = s ? scenarioState(ctx.key, id, baseCriteria(ctx.git, ctx.base, s.rel), ctx.policy.verification.scenario_approval) : { ok: false, why: 'no base spec' };
+    const st = s ? scenarioState(ctx.key, id, baseCriteria(ctx.git, ctx.base, s.rel), ctx.policy.verification.scenario_approval, ctx.policy) : { ok: false, why: 'no base spec' };
     if (!st.ok) bad.push(`${id} (${st.why})`);
   }
   return bad;
@@ -1125,7 +1144,7 @@ function symptomLines(ctx, f) {
     // The cli failed-family words ({ 'S-n': word }) are not in the verdict file: they come from the in-memory result of the
     // verification this process ran for this exact sha. After a driver restart they are absent and the brief has the generic line.
     const fam = ctx.famMem?.[f.id]?.sha === f.verdict_sha ? ctx.famMem[f.id].families : null;
-    if (doc && sc) lines = symptomBrief(doc.results.filter((r) => r.status !== 'pass' || r.flaky).map((r) => (fam && typeof fam[r.id] === 'string' ? { ...r, failed: fam[r.id] } : r)), sc, sc.canary);
+    if (doc && sc) lines = verdictBrief(doc, sc, fam); // a failed second app.migrate (A1): its one fixed line
   } catch { lines = []; }
   return lines.length ? lines : ['behaviour does not satisfy the acceptance criteria'];
 }
@@ -1328,11 +1347,18 @@ function interruptedResult(e) {
   if (e.kind === 'budget') return { step: 'session', kind: 'budget', scope: e.scope, dim: e.dim, used: e.used, cap: e.cap };
   return null;
 }
+// Final review I-5: the reason of a driver-side service fault goes to the driver's run log, redacted (paths, URLs, secrets, long
+// tokens) and one line each, at most 10 lines: an InfraFault (held as infra) and the service faults a verification charged to the
+// builder (outcome.service_faults). Never the builder's brief.
+export function logVerifyFaults(ctx, id, err, result) {
+  const msgs = [...(err instanceof InfraFault ? [['infra fault', err.message]] : []), ...(Array.isArray(result?.service_faults) ? result.service_faults.map((m) => ['service fault', m]) : [])];
+  for (const [what, m] of msgs.slice(0, 10)) ctx.out(`${id} ${what}: ${redactText(String(m)).replace(/\s+/g, ' ').trim().slice(0, 300)}`);
+}
 async function stepVerify(ctx, f) {
   noLiveBuilder(ctx); // spec P1.2: no builder process may still run when verification starts
   const spec = baseSpecs(ctx.git, ctx.base, ctx.policy.features_dir).find((s) => s.id === f.id);
   const bc = spec ? baseCriteria(ctx.git, ctx.base, spec.rel) : null;
-  const st = scenarioState(ctx.key, f.id, bc, ctx.policy.verification.scenario_approval);
+  const st = scenarioState(ctx.key, f.id, bc, ctx.policy.verification.scenario_approval, ctx.policy);
   if (!st.ok || !SHA.test(String(f.ci_sha))) return { step: 'verify', kind: 'threw' };
   const nUi = st.doc.scenarios.filter((x) => x?.kind === 'ui').length;
   if (nUi > 0) { const pre = verifyPreflight(ctx, f, nUi); if (pre) return pre; }
@@ -1359,8 +1385,11 @@ async function stepVerify(ctx, f) {
     }
     if (ok) x.flaky_count = nOk(x.flaky_count) + (r.doc?.results || []).filter((y) => y.flaky === true).length;
   });
+  logVerifyFaults(ctx, f.id, err, ux);
   if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
   if (err instanceof EvaluatorFault) return { step: 'verify', kind: 'evaluator_fault' };
+  if (err instanceof InfraFault) return { step: 'verify', kind: 'infra_fault' };
+  if (err?.code === DOCKER_UNREACHABLE) return { step: 'verify', kind: 'docker_unreachable' };
   if (!ok) return { step: 'verify', kind: 'threw' };
   return { step: 'verify', kind: r.verdict };
 }
@@ -1428,7 +1457,7 @@ function verdictFact(ctx, f, sha) {
 // Orphan process groups from the dead holder are killed; FACTORY_HOME/trash is emptied; leftover verification worktrees of this
 // repository and kept run temps are removed only when no process still carries their path (otherwise they count as leftovers and the
 // run stops). Run temps are shared by all repositories, so they are swept only when no other factory lock exists.
-function sweep(ctx) {
+export function sweep(ctx) {
   try { ctx.lock.killOrphans(); } catch { /* counted below */ }
   ctx.orphansAlive = ctx.lock.orphans().length;
   const markersLeft = sweepMarkers(ctx);
@@ -1457,13 +1486,20 @@ function sweep(ctx) {
 // a crashed long run can leave hundreds); then each dir is removed (only a plain directory of this user inside FACTORY_HOME/tmp) and
 // the markers leave the lock. If a process still carries one, they all stay recorded and count as a leftover (the run stops, as for
 // any leftover; the next start retries). Returns that count.
+// Kill scope (final review m-2): only markers that are plain paths under <FACTORY_HOME>/tmp, where every run temp is made. Any
+// other marker (a damaged or edited lock) is never scanned, killed by or removed: it stays recorded and counts as a leftover.
 function sweepMarkers(ctx) {
-  let list;
-  try { list = ctx.lock.orphanMarkers(); } catch { return 0; }
-  if (!list.length) return 0;
+  let all;
+  try { all = ctx.lock.orphanMarkers(); } catch { return 0; }
+  if (!all.length) return 0;
   const scan = ctx.deps.survivorPids || survivorPids;
   const real = (d) => { try { return fs.realpathSync(d); } catch { return null; } };
   const tmpRoot = real(path.join(ctx.fh, 'tmp'));
+  const roots = [...new Set([path.resolve(ctx.fh, 'tmp'), tmpRoot].filter(Boolean))];
+  const inScope = (m) => typeof m === 'string' && path.isAbsolute(m) && path.normalize(m) === m && roots.some((r) => m.startsWith(r + path.sep));
+  const list = all.filter(inScope);
+  const outside = all.length - list.length;
+  if (!list.length) return outside ? 1 : 0;
   const pause = () => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); } catch { /* no wait */ } };
   let clear = false;
   for (let i = 0; i < 3 && !clear; i++) {
@@ -1484,7 +1520,7 @@ function sweepMarkers(ctx) {
     } catch { /* already gone */ }
   }
   try { ctx.lock.forgetOrphanMarkers(list); } catch { /* retried at the next start */ }
-  return 0;
+  return outside ? 1 : 0;
 }
 
 // ---- run: the loop ------------------------------------------------------------------------------------------------------------------
@@ -1502,6 +1538,54 @@ function reportHardStops(ctx) {
   if (rows.length && listAttention(ctx.fh, ctx.key).some((i) => i.id === item.id && i.kind === item.kind && i.what === what)) return;
   resolveAttention(ctx.fh, ctx.key, item); // the row always names the current set
   if (rows.length) addAttention(ctx.fh, ctx.key, { ...item, severity: 'medium', what, run: PROBE_RUN });
+}
+
+// Startup sweep of Docker leftovers (phase 1c): after the single-driver lock is held and before any run starts, remove the
+// factory.run-labeled containers and volumes that dead runs left. This driver holds this repository's lock, so no run of THIS
+// repository is live. Another repository's driver may be mid-verification: it records each verification's run id in its lock
+// BEFORE starting a container (verifyFeature's recordRunId seam, ruling R14), so an object is live exactly when a live lock records
+// its run id. The locks are RE-SCANNED for every object right before its removal (isLive is called per object by startupSweep), so
+// a driver that locks and starts a run after the sweep began is seen. Fail closed: an unreadable lock, an odd file name in locks/,
+// or a scan error counts as live for every object. Only locks under this FACTORY_HOME are visible.
+// Only labeled objects are ever touched. Skipped entirely without app.services (no docker call). An unreachable daemon is one
+// warning here: refusing to verify without Docker is verifyFeature's job (R14), not the sweep's.
+function otherLocks(ctx) {
+  const sys = ctx.deps.lockSys ? { sys: ctx.deps.lockSys } : {};
+  let names;
+  try { names = fs.readdirSync(path.join(ctx.fh, 'locks')); } catch (e) { return e?.code === 'ENOENT' ? [] : [{ key: '(locks directory)', why: 'unreadable' }]; }
+  const found = [];
+  for (const n of names) {
+    if (n === `${ctx.key}.lock` || n.startsWith(`${ctx.key}.lock.`)) continue; // this repository's own lock (and its takeover files)
+    const m = /^(.+)\.lock$/.exec(n);
+    if (!m) { found.push({ key: n.slice(0, 60), why: 'unexpected file name' }); continue; }
+    try {
+      const r = inspect(m[1], { home: ctx.fh, ...sys });
+      if (r.state === 'live') found.push({ key: m[1], why: 'live', runIds: r.runIds || [] }); else if (r.state === 'unreadable') found.push({ key: m[1], why: 'unreadable' });
+    } catch { found.push({ key: m[1], why: 'unreadable' }); }
+  }
+  return found;
+}
+export async function dockerSweep(ctx) {
+  if (!ctx.policy?.app?.services) return;
+  const blockers = new Map();
+  // A live lock blocks only the objects of the run ids it records; an unreadable one (or a scan error) blocks every object.
+  const isLive = (runId) => {
+    const hits = otherLocks(ctx).filter((x) => x.why !== 'live' || x.runIds.includes(runId));
+    for (const x of hits) blockers.set(`${x.key} (${x.why})`, true);
+    return hits.length > 0;
+  };
+  let r;
+  try {
+    r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive, home: homeTag(ctx.fh) });
+    if (r.removed.length) ctx.out(`docker sweep: removed ${r.removed.length} leftover object(s) from earlier runs`);
+    if (blockers.size) ctx.out(`warning: the Docker leftover sweep left ${r.skipped.length} labeled object(s) alone because another factory lock records their run or cannot be read: ${[...blockers.keys()].join(', ')}`);
+  } catch (e) {
+    ctx.out(`warning: the Docker leftover sweep failed (some leftovers may remain): ${redactLine(e)}; start Docker before a verification that needs services`);
+    return;
+  }
+  // I-4: a labeled object without the factory.home label cannot be attributed to this FACTORY_HOME, so it is never removed; the run
+  // refuses until a person removes it (an older factory version left it, or something else uses the label).
+  if (r.legacy?.length) refuse(`${r.legacy.length} Docker object(s) labeled ${RUN_LABEL} have no factory.home label, or a factory.run value that is not a run id (${r.legacy.slice(0, 5).join(', ')}): an older factory version or another tool left them, and they are never removed automatically`, `check them with "docker ps -a --filter label=${RUN_LABEL}" (and "docker volume ls --filter label=${RUN_LABEL}"), remove the ones that are leftovers by hand ("docker rm -f -v <id>"), then run again`);
 }
 
 export async function cmdRun(ctx) {
@@ -1522,6 +1606,7 @@ export async function cmdRun(ctx) {
   ctx.queueFile = path.join(privateDir(path.join(ctx.fh, 'queues')), `${ctx.key}.json`);
   ctx.bRoot = builderRoot(ctx);
   ctx.attention = 0;
+  await dockerSweep(ctx);
   sweep(ctx);
   let q = fs.existsSync(ctx.queueFile) ? readQueue(ctx) : null;
   if (q && (q.repo !== ctx.id.repo || q.base !== ctx.base)) refuse('the stored queue is for another repository or base', `DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs reset --yes`);
@@ -1738,6 +1823,8 @@ async function execute(ctx, q, f, act, last = null) {
       attention(ctx, f.id, 'awaiting_human', act.kind);
       // U52: the evaluator holds of this feature, across shas (the driver blocks at the second one).
       if (act.kind === 'evaluator') update(ctx, f.id, (x) => { x.evaluator_holds = nOk(x.evaluator_holds) + 1; });
+      // Phase 1c: the infra holds of this feature (an infra fault's hold counts; a refusal at the cap does not).
+      if (act.kind === 'infra' && act.count === true) update(ctx, f.id, (x) => { x.infra_holds = nOk(x.infra_holds) + 1; });
       return { cur: null };
     }
     case 'stop':

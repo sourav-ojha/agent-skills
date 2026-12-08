@@ -262,7 +262,16 @@ const refusedRequest = (r) => {
 const dataOf = (s) => canonical(s.kind === 'cli' ? [s.setup, s.run, s.assert] : [s.setup, s.request, s.steps, s.expect, s.start]);
 const strList = (a) => Array.isArray(a) && a.every((x) => typeof x === 'string' && x.trim() !== '' && x.length <= 500);
 
-export function lintScenarios(doc, criteria, currentHash) {
+// Rule `literal-port`: under app.processes ports are allocated per run, so a scenario that names one (localhost:4000, 127.0.0.1:3000,
+// [::1]:80) can never be right. Applies ONLY when the base config uses app.processes (opts.multiProcess). Why not always: a legacy
+// single-process config has ONE fixed, configured port (app.base_url), stored legacy sets and fixtures may legitimately carry it, and
+// they must keep linting exactly as before. Strings anywhere in the scenario are checked (every kind); the problem never echoes them.
+const LITERAL_PORT = /(?:localhost|127\.0\.0\.1|\[::1\]):\d+/i;
+const hasLiteralPort = (v, depth = 0) => (typeof v === 'string' ? LITERAL_PORT.test(v)
+  : depth > 12 ? false : Array.isArray(v) ? v.some((x) => hasLiteralPort(x, depth + 1))
+  : isObj(v) ? Object.values(v).some((x) => hasLiteralPort(x, depth + 1)) : false);
+
+export function lintScenarios(doc, criteria, currentHash, { multiProcess = false } = {}) {
   const problems = [];
   if (!criteria || criteria.ok !== true) {
     const n = Array.isArray(criteria?.errors) ? criteria.errors.length : 0;
@@ -296,6 +305,7 @@ export function lintScenarios(doc, criteria, currentHash) {
     }
 
     if (typeof s.kind === 'string') kindsSeen.add(s.kind);
+    if (multiProcess && hasLiteralPort(s)) problems.push(`scenario ${label}: literal-port: a scenario must not name a port (ports are allocated per run)`);
     if (s.kind === 'api') {
       const r = s.request;
       if (!r || typeof r !== 'object' || !nonEmptyArr(s.assert)) problems.push(`scenario ${label}: api scenario needs request and assert`);

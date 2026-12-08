@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as sbx from './sandbox.mjs';
@@ -37,8 +38,11 @@ import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAsse
 import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
 import { browserStatus, checkBrowserTools, probedToolsSha, browserServerArgv, browserProfileText } from './browser.mjs';
 import { runSession, materialiseSettings, MCP_TOOL_PREFIX } from './sessions.mjs';
-import { isLocalUrl, cliCommandProblem } from './config.mjs';
+import { cliCommandProblem } from './config.mjs';
+import { infraPlan, UiConfigError, startOrder, connectPortsFor, originOf, resolveProcessEnv, resolveProcessStart, resolveProcessReady, resolvePhase, phaseNetwork } from './infraplan.mjs';
+import { InfraFault, provisionServices, dockerCli, listLabeled, sweepContainers } from './services.mjs';
 import { FEATURE_ID } from './queue.mjs';
+import { labelCleanup } from './infrachecks.mjs';
 import { factoryHome, repoKey as repoKeyOf } from './factoryhome.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -55,6 +59,9 @@ const DEFAULT_BUDGET_S = 7200;
 const MAX_BUDGET_S = 86400;
 const SWEEP_WAIT_MS = 3000;
 const STATUSES = new Set(['pass', 'fail', 'blocked']);
+// The `code` of verifyFeature's refusal when app.services is configured and Docker cannot be reached (R14): the driver holds it with
+// its own text (not an InfraFault: nothing was provisioned, and nothing is retried).
+export const DOCKER_UNREACHABLE = 'DOCKER_UNREACHABLE';
 
 // Process group still alive (EPERM means it exists but is not ours to signal: treat as alive).
 const groupAlive = (app) => {
@@ -63,6 +70,13 @@ const groupAlive = (app) => {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A free loopback port from the OS's ephemeral range (multi-process plans); the lifecycle re-checks it on both loopbacks (R8).
+const freePort = () => new Promise((resolve, reject) => {
+  const srv = net.createServer();
+  srv.unref();
+  srv.on('error', reject);
+  srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+});
 const within = (p, root) => p === root || p.startsWith(`${root}/`);
 
 // Number of live (non-zombie) processes other than this one whose argv or environment (ps -E) mentions a marker path, or whose cwd
@@ -162,37 +176,16 @@ const DEFAULT_SEAMS = {
   rmVerdict: (file) => fs.rmSync(file, { force: true }),
   evaluatorPrompt: () => fs.readFileSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'), 'prompts', 'evaluator.md'), 'utf8'),
   now: () => Date.now(),
+  // Phase 1c (app.processes / app.services). recordRunId (the lock, R14) has no default: a config with services refuses without it.
+  docker: (argv, o) => dockerCli(argv, o),
+  provision: provisionServices,
+  allocatePort: freePort,
 };
 
 const isArgv = (a) => Array.isArray(a) && a.length > 0 && a.every((x) => typeof x === 'string' && x !== '');
-const pin127 = (url) => { const u = new URL(url); if (u.hostname === 'localhost') u.hostname = '127.0.0.1'; return u.toString(); };
 
-// The app plan from the BASE config. Throws on anything the sandbox network rule cannot honour.
-function appPlan(config, { ui = false } = {}) {
-  const a = config?.app;
-  if (!a || typeof a !== 'object') throw new Error('config.app is required for verification');
-  if (!isArgv(a.start)) throw new Error('app.start is required for verification');
-  for (const k of ['setup', 'seed', 'stop']) if (a[k] != null && !isArgv(a[k])) throw new Error(`app.${k} must be an argument list`);
-  if (!isLocalUrl(a.base_url)) throw new Error('app.base_url must be http://localhost:<port> or http://127.0.0.1:<port> for verification');
-  const port = proc.portOf(a.base_url);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('app.base_url has no usable port');
-  const r = a.ready;
-  if (!r || typeof r !== 'object' || (!r.url && !r.log_pattern)) throw new Error('app.ready is required for verification');
-  let ready = { ...r };
-  if (r.url !== undefined) {
-    if (!isLocalUrl(r.url)) throw new Error('app.ready.url must be a local http URL');
-    if (proc.portOf(r.url) !== port) throw new Error('app.ready.url must use the same port as app.base_url (the sandbox opens that port only)');
-    ready = { ...r, url: pin127(r.url) }; // the driver's own readiness probe must not reach an impostor on ::1
-  }
-  let uiPlan = null;
-  if (ui) {
-    if (!a.ui || typeof a.ui !== 'object' || typeof a.ui.entry !== 'string' || !a.ui.entry.startsWith('/')) throw new UiConfigError('app.ui is required to verify ui scenarios');
-    // U53: one origin string for --allowed-origins, the tap's origin check and the start URL: base_url with localhost pinned.
-    uiPlan = { entry: a.ui.entry, origin: new URL(pin127(a.base_url)).origin };
-  }
-  return { kind: 'api', setup: a.setup ?? null, seed: a.seed ?? null, stop: a.stop ?? null, start: a.start, baseUrl: a.base_url, port, ready, envExample: a.env_example ?? null, ui: uiPlan };
-}
-class UiConfigError extends Error {}
+// The app plan from the BASE config (lib/infraplan.mjs): legacy app.start + base_url, or app.processes. Throws on anything the sandbox network rule cannot honour.
+const appPlan = (config, o = {}) => infraPlan(config, o);
 
 // The cli plan from the BASE config: only app.cli (+ optional app.setup and app.env_example) is needed; app.start, base_url, ready,
 // seed and stop are not used for a cli set (a configured app.seed is ignored: there is no app to seed). Throws when unusable.
@@ -262,7 +255,9 @@ function appEnv(git, baseRef, plan) {
     if (r.code === 0 && typeof r.out === 'string' && r.out.length <= ENV_EXAMPLE_MAX) text = r.out;
   }
   const env = proc.allowEnv(text);
-  return plan.kind === 'cli' ? env : { ...env, HOST: '127.0.0.1', PORT: String(plan.port) };
+  if (plan.kind === 'cli') return env;
+  // app.processes: each process gets its own PORT at start (its env is resolved per process and per scenario run).
+  return plan.port == null ? { ...env, HOST: '127.0.0.1' } : { ...env, HOST: '127.0.0.1', PORT: String(plan.port) };
 }
 
 // app.cli.command with each `./` element resolved against the verification worktree (the PR's code runs; the BASE config picks the
@@ -365,7 +360,18 @@ const EVALUATOR_DEFAULTS = Object.freeze({ timeoutS: 900, maxTurns: 60 });
 // Throws (after stopping the app and removing the worktree when that is safe) on refusals and crashes; a thrown error may carry
 // `cleanupError`. A ui set adds: EvaluatorFault (a run faulted twice in a row: no verdict, hold the feature) and VerifyInterrupted
 // (a usage limit, a stop or a budget hit before or during an evaluator session: no verdict).
-export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenarios, criteriaHash, git, budgetS, evaluator = {} } = {}, seams = {}) {
+// Phase 1c (app.processes, app.services): an InfraFault (services.mjs: a driver-side service fault, never a builder-phase failure)
+// is retried ONCE from fresh state (everything of the first attempt torn down: worktree, run temp, containers; a new run id), and
+// thrown when the retry faults too. An attempt whose cleanup was incomplete (cleanupError) is never retried.
+export async function verifyFeature(args = {}, seams = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await verifyOnce(args, seams); } catch (e) {
+      if (!(e instanceof InfraFault) || attempt >= 1 || e.cleanupError) throw e;
+    }
+  }
+}
+
+async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criteriaHash, git, budgetS, evaluator = {} } = {}, seams = {}) {
   const s = { ...DEFAULT_SEAMS, ...seams };
   checkRepoKey(repoKey);
   if (typeof id !== 'string' || id.length > 64 || !FEATURE_ID.test(id)) throw new Error('invalid feature id (expected FEATURE-<n>)');
@@ -387,6 +393,10 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   if (budgetS === undefined) budgetS = hasUi ? uiBudgetS(nUi, ev.timeoutS) : DEFAULT_BUDGET_S;
   if (!Number.isInteger(budgetS) || budgetS < 1 || budgetS > MAX_BUDGET_S) throw new Error(`invalid budget (expected 1-${MAX_BUDGET_S} seconds)`);
   const plan = isCli ? cliPlan(config) : appPlan(config, { ui: hasUi });
+  // app.processes (Phase 1c): several processes on ports allocated per verification, optional Docker services. Legacy (app.start +
+  // base_url) keeps the single fixed-port path below unchanged.
+  const multi = !isCli && Array.isArray(config?.app?.processes);
+  const hasSvc = multi && !!plan.services && Object.keys(plan.services).length > 0;
   const scHash = scenariosHash(scenarios);
   // families: cli and ui sets (fixed words per failing scenario id); api sets keep their 1a result shape.
   const withFamilies = isCli || hasUi;
@@ -401,7 +411,31 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   const leftS = () => Math.ceil((deadline - s.now()) / 1000);
   const checkBudget = () => { if (leftS() <= 0) throw new Error('verification exceeded its time budget'); };
   // A cli set has no port: its after-phase checks are the survivor scan alone.
-  const listening = async () => !isCli && ((await s.portInUse(plan.port, '127.0.0.1')) || (await s.portInUse(plan.port, '::1')));
+  // app.processes (R8): every process port on both loopbacks; a live service's port on ::1 (its 127.0.0.1 listener is the recorded
+  // container's published port, exempt by container id: see strayContainers); a removed service's port on both.
+  const procPorts = {}; // process name -> port, allocated once per verification
+  let svc = null; let runId = null; let servicesDone = false; let svcPortsDown = []; let servicesLeft = null;
+  // Once a builder phase (migrate, seed, a process) has run against the services, a later service fault (template snapshot, the
+  // per-run reset) may be the builder's doing (a filled tmpfs, a killed server): it is the builder's outcome (blocked), never an
+  // InfraFault hold, unless a re-probe shows Docker itself unreachable (spec "Fault handling"). Its text stays driver-side.
+  let builderTouched = false; const serviceFaults = []; let unregisterExit = null;
+  const onEither = async (port) => (await s.portInUse(port, '127.0.0.1')) || (await s.portInUse(port, '::1'));
+  const listening = async () => {
+    if (isCli) return false;
+    if (!multi) return (await s.portInUse(plan.port, '127.0.0.1')) || (await s.portInUse(plan.port, '::1'));
+    for (const port of Object.values(procPorts)) if (await onEither(port)) return true;
+    for (const h of liveServices()) if (await s.portInUse(h.port, '::1')) return true;
+    for (const port of svcPortsDown) if (await onEither(port)) return true;
+    return false;
+  };
+  // The service handles, by name, as a list (never spread: adminUrl/adminPassword are non-enumerable and must stay with the driver).
+  const liveServices = () => (svc ? ['postgres', 'redis'].filter((n) => svc[n]).map((n) => svc[n]) : []);
+  // A container labeled with this run id that the driver did not record: fail closed (the only exemption is the recorded ids).
+  const strayContainers = async () => {
+    if (!svc) return false;
+    const known = new Set(liveServices().map((h) => String(h.containerId).slice(0, 12)));
+    return (await listLabeled({ docker: s.docker, runId })).some((cid) => !known.has(cid.slice(0, 12)));
+  };
 
   const avail = s.sandboxAvailable();
   if (!avail?.ok) throw new Error(`untrusted-code sandbox unavailable (${avail?.reason ?? 'unknown'}); refusing to verify: there is no unsandboxed fallback`);
@@ -417,7 +451,32 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
       if (typeof probed !== 'string' || uiTools.manifest?.sha256 !== probed) throw new Error('needs browser: the browser tools changed since factory browser --check (the saved probe is stale); refusing to verify ui scenarios');
     }
   }
-  if (await listening()) throw new Error(`port ${plan.port} is already in use (127.0.0.1 or ::1): refusing to verify while another process listens there`);
+  if (hasSvc) {
+    // R14: the run id goes into the lock before any container carries it (another driver's startup sweep spares exactly those).
+    if (typeof s.recordRunId !== 'function') throw new Error('verification with app.services needs the recordRunId seam (the lock records the run id before any container starts): refusing to verify');
+    // T4: the lock also records every app process group, so a later start sweep can kill what a killed driver left running.
+    for (const k of ['recordGroup', 'forgetGroup']) if (typeof s[k] !== 'function') throw new Error(`verification with app.services needs the ${k} seam (the lock records each app process group): refusing to verify`);
+    let v = null;
+    try { v = await s.docker(['version', '--format', '{{.Server.Version}}'], {}); } catch { v = null; }
+    if (v?.code !== 0) throw Object.assign(new Error('Docker is not reachable (docker version failed) and app.services needs it: refusing to verify; start Docker, then run again'), { code: DOCKER_UNREACHABLE });
+  }
+  // Ports from the OS's ephemeral range, each free on both loopbacks when picked and distinct from the other processes' and the
+  // services' ports; re-checked before every phase start (R8). Docker picks service ports from the same range and a Redis restart
+  // can move its port onto a process port that is not bound between runs: such a process gets a new port (placePorts per run).
+  const allocate = async (name) => {
+    const taken = new Set([...Object.entries(procPorts).filter(([n]) => n !== name).map(([, p]) => p), ...liveServices().map((h) => h.port)]);
+    for (let i = 0; i < 20; i++) {
+      const c = await s.allocatePort();
+      if (Number.isInteger(c) && c >= 1 && c <= 65535 && !taken.has(c) && !(await onEither(c))) { procPorts[name] = c; return; }
+    }
+    throw new Error(`no free loopback port could be allocated for process "${name}": refusing to verify`);
+  };
+  const placePorts = async () => {
+    const svcPorts = new Set(liveServices().map((h) => h.port));
+    for (const p of plan.processes) if (procPorts[p.name] === undefined || svcPorts.has(procPorts[p.name])) await allocate(p.name);
+  };
+  if (multi) await placePorts();
+  else if (await listening()) throw new Error(`port ${plan.port} is already in use (127.0.0.1 or ::1): refusing to verify while another process listens there`);
   if (git('rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`).code !== 0) throw new Error('base ref cannot be resolved in the factory clone');
   if (git('cat-file', '-e', `${sha}^{commit}`).code !== 0) throw new Error('sha is not a commit in the factory clone');
   const env = appEnv(git, baseRef, plan);
@@ -439,10 +498,49 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
   const afterPhase = async (phase) => {
     if (await listening() || (await s.survivors(markers())) > 0) {
       escaped = true;
-      throw new Error(isCli ? `a process from ${phase} is still running after it finished` : `a process from ${phase} is still running or listening on port ${plan.port} after it finished`);
+      throw new Error(isCli ? `a process from ${phase} is still running after it finished` : multi ? `a process from ${phase} is still running or listening on a run port after it finished` : `a process from ${phase} is still running or listening on port ${plan.port} after it finished`);
+    }
+    if (await strayContainers()) {
+      escaped = true;
+      throw new Error(`a container labeled with this verification's run id that the driver did not start exists after ${phase}`);
     }
   };
+  // app.processes: the running processes by name, in start order (a Map). Stopped in REVERSE start order; one that does not exit
+  // stays in the map (running stays set: the worktree is then left in place).
+  const procs = new Map();
+  const stopAll = async () => {
+    if (!procs.size) { running = null; return; }
+    if (plan.stop) {
+      try { await s.runSandboxed(plan.stop, { cwd: wt, env, timeoutS: STOP_TIMEOUT_S, profile: s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: phaseNetwork(Object.values(procPorts)) }), tmpDir: tmp }); } catch { /* the group kills below are the real stop */ }
+    }
+    for (const name of [...procs.keys()].reverse()) {
+      const h = procs.get(name);
+      try { await s.stopApp(h, { graceMs: STOP_GRACE_MS }); } catch { /* checked below */ }
+      if (!s.alive(h)) {
+        procs.delete(name);
+        if (typeof s.forgetGroup === 'function' && h?.pgid) { try { s.forgetGroup(h.pgid); } catch { /* kept: killed on the next start */ } }
+      }
+    }
+    running = procs.size ? procs : null;
+    if (procs.size) throw new Error(`the process group of ${[...procs.keys()].join(', ')} did not exit after stop`);
+  };
+  // Services go last, whatever happened: the recorded containers, then anything still labeled with this run id; then nothing may
+  // remain. Returns null, or a message (fail closed: the caller treats it like an escape).
+  const teardownServices = async () => {
+    if (!runId || servicesDone) return null;
+    servicesDone = true;
+    const problems = [];
+    svcPortsDown = liveServices().map((h) => h.port);
+    if (svc) { try { await svc.stop(); } catch (e) { problems.push(e?.message ?? String(e)); } }
+    svc = null;
+    try { await sweepContainers({ docker: s.docker, runId }); } catch (e) { problems.push(e?.message ?? String(e)); }
+    let left = null;
+    try { left = await listLabeled({ docker: s.docker, runId }); } catch (e) { problems.push(e?.message ?? String(e)); }
+    if (left && left.length === 0) { if (unregisterExit) { try { unregisterExit(); } catch { /* best effort */ } unregisterExit = null; } return null; }
+    return `service containers of this verification could not be removed (${left ? left.length : 'unknown number'} left)${problems.length ? `: ${problems.join('; ').slice(0, 500)}` : ''}`;
+  };
   const stopRunning = async (profile) => {
+    if (multi) return stopAll();
     if (!running) return;
     if (plan.stop) { try { await s.runSandboxed(plan.stop, { cwd: wt, env, timeoutS: STOP_TIMEOUT_S, profile, tmpDir: tmp }); } catch { /* the group kill below is the real stop */ } }
     try { await s.stopApp(running, { graceMs: STOP_GRACE_MS }); } catch { /* checked below */ }
@@ -454,8 +552,20 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     const add = git('worktree', 'add', '--detach', wt, sha);
     if (add.code !== 0) throw new Error('git worktree add failed for the verification worktree');
     tmp = s.makeRunTemp();
+    // Phase 1c: services first (a driver-side fault surfaces before any builder phase ran against them), then bootstrap (roles,
+    // database, extensions, Redis ACL). Every fault here is an InfraFault from services.mjs.
+    if (hasSvc) {
+      runId = `v-${crypto.randomBytes(10).toString('hex')}`;
+      s.recordRunId(runId);
+      // Final review m-5: as readiness does, an exit or signal removes this run's labeled containers (sync, best effort), so a
+      // killed verification does not leave them running until a later start sweep. Dropped once teardown confirms none is left.
+      unregisterExit = (s.registerExitCleanup || proc.registerCleanup)(labelCleanup(runId, s.syncSpawn));
+      svc = await s.provision(plan.services, { runId, docker: s.docker });
+      for (const h of liveServices()) await h.bootstrap();
+      await placePorts();
+    }
     const setupProfile = s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: 'registries' });
-    const runProfile = isCli ? null : s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: { localhostPort: plan.port } });
+    const runProfile = isCli || multi ? null : s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: { localhostPort: plan.port } });
     // A ./ element that a committed symlink points out of the worktree is refused before any phase runs.
     if (isCli) resolveCommand(plan.command, wt);
 
@@ -481,8 +591,8 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
           removeRunTemp: s.removeRunTemp, keepRunTemp: s.keepRunTemp,
           runSession: s.runSession, beforeSession: s.beforeSession, shouldAbort: s.shouldAbort, abortPollMs: s.abortPollMs,
           onSession: (e) => { uiSessions.push(e); s.onSession(e); },
-          serverArgv: s.serverArgv ?? (({ brun, origin, viewport, profileText }) => browserServerArgv({ tools, profileText, brun, origin, viewport })),
-          profileText: s.profileText ?? (({ brun, port }) => browserProfileText({ brun, port, tools })),
+          serverArgv: s.serverArgv ?? (({ brun, origin, viewport, profileText, origins }) => browserServerArgv({ tools, profileText, brun, origin, viewport, origins })),
+          profileText: s.profileText ?? (({ brun, port, ports }) => browserProfileText({ brun, port, ports, tools })),
           recordGroup: s.recordGroup, recordMarker: s.recordMarker, killGroup: s.killGroup, survivorPids: s.survivorPids, teardownGraceMs: s.teardownGraceMs,
           ...(s.holdLock ? { holdLock: s.holdLock } : {}), ...(s.registerCleanup ? { registerCleanup: s.registerCleanup } : {}),
           newRunToken: () => { const t = s.newRunToken(); runTokens.push(t); return t; },
@@ -490,14 +600,15 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
       };
     }
     const uiAttempts = new Map(); // scenario id -> sessions started (evidence r<n>)
-    const uiCall = async (sc) => {
+    // `run` (app.processes only): { origin, connectPorts, allowedOrigins } of this run's ports. A legacy run has none: the plan's fixed origin and port.
+    const uiCall = async (sc, run = null) => {
       // U29: at least 60 s left to start, and the session timeout clipped to what is left.
       const left = leftS();
       if (left < EVALUATOR_MIN_START_S) throw new Error('verification exceeded its time budget');
       const n = (uiAttempts.get(sc.id) ?? 0) + 1; uiAttempts.set(sc.id, n);
       const { evidenceDir, ...base } = uiCtxBase;
       const startPath = typeof sc.start === 'string' ? sc.start : plan.ui.entry;
-      return s.runUiScenario(sc, { ...base, startUrl: `${plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
+      return s.runUiScenario(sc, { ...base, ...(run ?? {}), startUrl: `${run?.origin ?? plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
     };
 
     // One run of an api or ui scenario: { status[, family][, steered] }.
@@ -533,11 +644,111 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
       if (uiErr) throw uiErr;
       return { status, ...extra };
     };
+    // app.processes, one run of an api scenario: { status }. Reset (R3: database re-cloned from the template and checked clean, Redis
+    // restarted), the R8 port check, seed, every process started in depends_on order (each with its own profile: bind its port,
+    // connect its list) and ready, the scenario against the entry process, stop in reverse order, the after-phase check. Ports,
+    // URLs, env and profiles are rebuilt per run (R12: a Redis restart moves its published port). Only service faults are
+    // InfraFaults; a seed failure, a readiness timeout or a dead process is `blocked`.
+    const phaseHandles = () => ({
+      ...(svc?.postgres ? { postgres: { owner_url: svc.postgres.ownerUrl, app_url: svc.postgres.appUrl } } : {}),
+      ...(svc?.redis ? { redis: { url: svc.redis.url } } : {}),
+    });
+    // A runtime process never sees the owner URL.
+    const runtimeHandles = () => ({
+      ...(svc?.postgres ? { postgres: { app_url: svc.postgres.appUrl } } : {}),
+      ...(svc?.redis ? { redis: { url: svc.redis.url } } : {}),
+    });
+    const runPorts = () => ({
+      processes: { ...procPorts },
+      services: { ...(svc?.postgres ? { postgres: svc.postgres.port } : {}), ...(svc?.redis ? { redis: svc.redis.port } : {}) },
+    });
+    const phaseNet = phaseNetwork;
+    // true: the fault is the builder's outcome (recorded driver-side in service_faults); false: it stays an InfraFault.
+    const builderOutcome = async (e) => {
+      if (!(e instanceof InfraFault) || !builderTouched) return false;
+      let v = null;
+      try { v = await s.docker(['version', '--format', '{{.Server.Version}}'], {}); } catch { v = null; }
+      if (v?.code !== 0) return false; // Docker itself is gone: a driver-side fault
+      serviceFaults.push(String(e.message).slice(0, 300)); // services.mjs messages are redacted
+      return true;
+    };
+    // The browser's reach (Task 9): the entry process's port plus the PROCESS ports the entry process lists in connects (connectPortsFor
+    // semantics: default all other processes), never a service port, so a `connects` that names postgres or redis adds nothing here.
+    // --allowed-origins is the entry origin plus those same processes' origins. The tap still navigates on the entry origin only.
+    const uiRunPorts = (ports) => {
+      const entry = plan.processes.find((x) => x.name === plan.entry);
+      const procPortSet = new Set(Object.values(ports.processes));
+      const peers = connectPortsFor(entry, { ports, plan }).connect.filter((p) => procPortSet.has(p));
+      const entryPort = ports.processes[plan.entry];
+      return {
+        origin: originOf(plan, ports), port: entryPort, connectPorts: [entryPort, ...peers],
+        allowedOrigins: [originOf(plan, ports), ...peers.map((p) => `http://127.0.0.1:${p}`)],
+      };
+    };
+    const oneRunMulti = async (sc) => {
+      checkBudget();
+      try {
+        if (svc?.postgres) { await svc.postgres.cloneFromTemplate(); await svc.postgres.assertClean(); }
+        if (svc?.redis) await svc.redis.restart();
+      } catch (e) {
+        if (await builderOutcome(e)) return { status: 'blocked' };
+        throw e;
+      }
+      await placePorts();
+      if (await listening()) { escaped = true; throw new Error('a run port is in use (127.0.0.1 or ::1) right before the seed and app start'); }
+      if (plan.seed) {
+        const ph = resolvePhase(plan.seed, { handles: phaseHandles() });
+        const profile = s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: phaseNet(liveServices().map((h) => h.port)) });
+        let r;
+        builderTouched = true;
+        try { r = await s.runSandboxed(ph.argv, { cwd: wt, env: { ...env, ...ph.env }, timeoutS: Math.min(SEED_TIMEOUT_S, leftS()), profile, tmpDir: tmp }); } finally { await afterPhase('app.seed'); }
+        if (r?.code !== 0 || r?.timedOut) return { status: 'blocked' };
+      }
+      const ports = runPorts();
+      const ctx = { ports, handles: runtimeHandles() };
+      let status = 'blocked'; let extra = {}; let uiErr = null;
+      try {
+        let up = true;
+        for (const name of startOrder(plan.processes)) {
+          const p = plan.processes.find((x) => x.name === name);
+          if (await onEither(procPorts[name])) { escaped = true; throw new Error(`port ${procPorts[name]} is in use (127.0.0.1 or ::1) right before process "${name}" starts`); }
+          const profile = s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: { localhostPorts: connectPortsFor(p, { ports, plan }) } });
+          const pEnv = { ...env, PORT: String(procPorts[name]), ...resolveProcessEnv(p, ctx) };
+          builderTouched = true;
+          const h = s.startSandboxed(resolveProcessStart(p, ctx), { cwd: wt, env: pEnv, profile, tmpDir: tmp });
+          procs.set(name, h); running = procs;
+          // T4: the lock records the group, so a fresh driver's start sweep kills it if this driver dies (SIGKILL) before the stop.
+          // A failed record (the lock lost to another driver, a write error) fails closed: the throw ends this run, and the finally
+          // below stops every started group, this one included. Required with app.services; otherwise recorded when wired.
+          if (typeof s.recordGroup === 'function' && h?.pgid) {
+            try { s.recordGroup(h.pgid); } catch { throw new Error(`the process group of "${name}" could not be recorded in the lock: refusing to continue`); }
+          }
+          if (!(await s.waitReady(resolveProcessReady(p, ctx), h) && s.alive(h))) { up = false; break; }
+        }
+        if (up && sc.kind === 'ui') {
+          try {
+            const r = await uiCall(sc, uiRunPorts(ports));
+            status = STATUSES.has(r?.status) ? r.status : 'blocked';
+            if (r?.steered === true && status === 'fail') extra = { steered: true };
+            else if (UI_FAMILIES.includes(r?.family) && status !== 'pass') extra = { family: r.family };
+          } catch (e) { uiErr = e; }
+          if (!uiErr && [...procs.values()].some((h) => !s.alive(h))) { status = 'blocked'; extra = {}; }
+        } else if (up) {
+          const r = await s.runApiScenario(sc, originOf(plan, ports));
+          status = STATUSES.has(r?.status) ? r.status : 'blocked';
+          if ([...procs.values()].some((h) => !s.alive(h))) status = 'blocked'; // a process died: whoever answered may not have been it
+        }
+      } finally { await stopRunning(); }
+      if (uiErr?.escaped) { escaped = true; throw uiErr; }
+      await afterPhase('the app');
+      if (uiErr) throw uiErr;
+      return { status, ...extra };
+    };
     // U21: a faulted ui run is retried once; a second fault in a row ends verification (EvaluatorFault). Interruptions propagate.
     const uiRun = async (sc) => {
       for (let attempt = 0; ; attempt++) {
         try {
-          const r = await oneRun(sc);
+          const r = await (multi ? oneRunMulti : oneRun)(sc);
           if (r.steered) steeredRuns++;
           return r;
         } catch (e) {
@@ -588,10 +799,39 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
 
     checkBudget();
     let setupOk = true;
+    let migrateRerunFailed = false;
     if (plan.setup) {
       let r;
       try { r = await s.runSandboxed(plan.setup, { cwd: wt, env, timeoutS: Math.min(SETUP_TIMEOUT_S, leftS()), profile: setupProfile, tmpDir: tmp }); } finally { await afterPhase('app.setup'); }
       setupOk = r?.code === 0 && !r?.timedOut;
+    }
+    // Phase 1c: app.migrate as the owner role (owner URL), connect to postgres only; a failure blocks every scenario (family setup),
+    // like a failed setup. Then the template is snapshotted ONCE (also without a migrate, so every run can be re-cloned).
+    if (multi && setupOk && plan.migrate) {
+      if (await listening()) { escaped = true; throw new Error('a run port is in use (127.0.0.1 or ::1) right before app.migrate'); }
+      const ph = resolvePhase(plan.migrate, { handles: phaseHandles() });
+      const profile = s.sandboxProfile({ writable: [wt], tmpDir: tmp, network: phaseNet(svc?.postgres ? [svc.postgres.port] : []) });
+      let r;
+      builderTouched = true;
+      try { r = await s.runSandboxed(ph.argv, { cwd: wt, env: { ...env, ...ph.env }, timeoutS: Math.min(SETUP_TIMEOUT_S, leftS()), profile, tmpDir: tmp }); } finally { await afterPhase('app.migrate'); }
+      setupOk = r?.code === 0 && !r?.timedOut;
+      // Migrate twice (ruling A1): the same command, sandbox and env again, on the migrated database, before the snapshot. A
+      // migration must be safe to run again; one that fails (or times out) the second time is a defect of the feature: the scenarios
+      // are not run (the database may be half changed) and the verdict is fail with one fixed brief line (MIGRATE_RERUN_SYMPTOM),
+      // never a setup block. One extra migrate per verification, not per scenario run.
+      if (setupOk) {
+        checkBudget();
+        if (await listening()) { escaped = true; throw new Error('a run port is in use (127.0.0.1 or ::1) right before the second app.migrate'); }
+        let r2;
+        try { r2 = await s.runSandboxed(ph.argv, { cwd: wt, env: { ...env, ...ph.env }, timeoutS: Math.min(SETUP_TIMEOUT_S, leftS()), profile, tmpDir: tmp }); } finally { await afterPhase('app.migrate'); }
+        if (!(r2?.code === 0 && !r2?.timedOut)) { setupOk = false; migrateRerunFailed = true; }
+      }
+    }
+    if (multi && setupOk && svc?.postgres) {
+      try { await svc.postgres.snapshotTemplate(); } catch (e) {
+        if (!(await builderOutcome(e))) throw e;
+        setupOk = false; // after migrate: the snapshot fault blocks the set like a failed setup
+      }
     }
     // Again after app.setup (which may have created or replaced the ./ targets, e.g. node_modules); the worktree is read-only from here.
     const command = isCli && setupOk ? resolveCommand(plan.command, wt) : null;
@@ -636,7 +876,7 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
             cpRuns.push({ id: sc.id, run: k + 1, status: r.status, ...(r.family && UI_FAMILIES.includes(r.family) ? { family: r.family } : {}), ...(r.steered === true ? { steered: true } : {}) });
             try { writeCheckpoint(repoKey, id, cpDoc(cpRuns)); } catch { /* a checkpoint only saves work: a failed write costs a repeat, never a wrong result */ }
           }
-        } else runs.push((await oneRun(sc)).status);
+        } else runs.push((await (multi ? oneRunMulti : oneRun)(sc)).status);
         if (ui && runs[0] !== 'pass') break; // U22: ui only, run 2 is skipped when run 1 did not pass
       }
       results[i] = { id: sc.id, covers: [...sc.covers], ...combine(runs) };
@@ -644,17 +884,26 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
       if (!ui && (results[i].status !== 'pass' || results[i].flaky)) apiBad = true;
     }
     checkBudget();
+    if (multi) { // services go before the last check, which then covers their ports on both loopbacks and their containers
+      const left = await teardownServices();
+      if (left) { escaped = true; servicesLeft = left; throw new Error(left); }
+    }
     await afterPhase('the run'); // before the verdict is written: an escape must never leave a stored (reusable) verdict
     const verdict = results.length > 0 && results.every((r) => r.status === 'pass' && !r.flaky) ? 'pass' : 'fail';
-    const doc = { feature: id, sha, scenarios_hash: scHash, criteria_hash: criteriaHash, results, verdict, at: new Date().toISOString() };
+    const doc = { feature: id, sha, scenarios_hash: scHash, criteria_hash: criteriaHash, results, verdict, at: new Date().toISOString(), ...(migrateRerunFailed ? { migrate_rerun: 'fail' } : {}) };
     writeVerdict(repoKey, doc);
     if (hasUi) removeCheckpoint(repoKey, id, sha);
-    const brief = verdict === 'pass' ? [] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r, i) => !skipped.has(i) && (r.status !== 'pass' || r.flaky)), scenarios, scenarios.canary, runTokens);
+    const brief = verdict === 'pass' ? [] : migrateRerunFailed ? [MIGRATE_RERUN_SYMPTOM] : symptomBrief(results.map((r, i) => ({ ...r, failed: families[i] })).filter((r, i) => !skipped.has(i) && (r.status !== 'pass' || r.flaky)), scenarios, scenarios.canary, runTokens);
     // cli and ui (the api result shape is unchanged): fixed family words per failing scenario id, for the driver's brief.
-    outcome = { verdict, doc, brief, reused: false, ...(withFamilies ? { families: familyMap(results, families, list) } : {}), ...uiExtra() };
+    outcome = { verdict, doc, brief, reused: false, ...(withFamilies ? { families: familyMap(results, families, list) } : {}), ...uiExtra(), ...(serviceFaults.length ? { service_faults: [...serviceFaults] } : {}) };
   } catch (e) {
     failure = e;
     if (running) { try { await stopRunning(); } catch { /* still alive: the worktree stays (below) */ } }
+  }
+  // Phase 1c: the services of this run are removed whatever happened (after the processes). Containers left: fail closed.
+  if (runId && !servicesDone) {
+    const left = await teardownServices();
+    if (left) { escaped = true; servicesLeft = left; if (!failure) failure = new Error(left); }
   }
 
   // Final sweep whatever happened (a phase may have thrown before its own check): no git call on the worktree while a
@@ -686,6 +935,8 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
     outcome = null;
   }
   if (escaped && !failure) failure = new Error('a process from the run is still running or listening after verification');
+  // Something was left behind: never an InfraFault (that would be retried and held as infra); a plain escape, the fault as its cause.
+  if (escaped && failure instanceof InfraFault) failure = new Error(servicesLeft ?? 'a process, listener or container from the run is still present after verification', { cause: failure });
   if (removal?.pruneFailed && !failure) { failure = new Error(removal.message); failure.result = outcome; }
   if (failure) {
     if (cleanupError && failure && typeof failure === 'object') failure.cleanupError = cleanupError;
@@ -700,6 +951,16 @@ export async function verifyFeature({ repoKey, id, sha, baseRef, config, scenari
 export const API_SYMPTOM = 'an endpoint returned an unexpected status or body';
 export const CLI_SYMPTOM = 'a command exited, printed or wrote something unexpected';
 export const UI_SYMPTOM = 'a page did not show or do what was expected';
+// Migrate twice (A1): the only line of a verdict whose second app.migrate failed. Fixed text: no output, no exit code, no time.
+export const MIGRATE_RERUN_SYMPTOM = 'app.migrate fails when it runs again on an already migrated database';
+// The brief of a stored verdict (the factory rebuilds it after a restart): the fixed migrate line, else symptomBrief over the results
+// that did not pass (or were flaky), with the cli failed-family words when known ({ 'S-n': word }).
+export function verdictBrief(doc, scenarios, families = null) {
+  if (!doc || typeof doc !== 'object') return [];
+  if (doc.migrate_rerun === 'fail') return [MIGRATE_RERUN_SYMPTOM];
+  const sc = Array.isArray(scenarios) ? { scenarios } : scenarios;
+  return symptomBrief((Array.isArray(doc.results) ? doc.results : []).filter((r) => r.status !== 'pass' || r.flaky).map((r) => (families && typeof families[r.id] === 'string' ? { ...r, failed: families[r.id] } : r)), sc, sc?.canary);
+}
 // The only words a cli brief line may add: clicheck's `failed` family. Anything else (never expected) is dropped, not printed.
 export const CLI_FAMILIES = Object.freeze(['exit', 'stdout', 'stderr', 'file', 'run', 'setup']);
 const FALLBACK = 'behaviour does not satisfy';

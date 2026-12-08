@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { logEvent, runId } from './lib/runlog.mjs';
 import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, discover, buildQueue, pickNext, runStop, slugify, touchesCi, summarize, overrideValid } from './lib/queue.mjs';
 import { parseConfig, CONFIG_PATH, isProtectedBranch, matchesAny, remoteHost, isHttps } from './lib/config.mjs';
+import { prepareImages, dockerCli, InfraFault } from './lib/services.mjs';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { readAuthorUsage } from './lib/usage.mjs';
@@ -20,8 +21,8 @@ import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/cri
 import { loadScenarios, scenariosHash, isCurrentApproved } from './lib/scenarios.mjs';
 import { checkDiff, classify, holdReason } from './lib/antigaming.mjs';
 import { gitSafeOpts, verifyGitConfig, checkRepoMetadata, checkNoReplaceRefs, checkNoHooks, GIT_SAFE_FLAGS } from './lib/gitsafe.mjs';
-import { runChecks, makeCtx, computeLevel, fixItem, needsFix, CHECKS } from './lib/readiness.mjs';
-import { inspect } from './lib/lock.mjs';
+import { runChecks, makeCtx, computeLevel, fixItem, needsFix, ALL_CHECKS } from './lib/readiness.mjs';
+import { inspect, acquire } from './lib/lock.mjs';
 import { runConfigCommand, SUBCOMMANDS } from './lib/configcmd.mjs';
 
 const BOOL = new Set(['merge', 'no-ci', 'merge-t3', 'dry-run', 'yes', 'json', 'write', 'list', 'docs', 'local']);
@@ -42,6 +43,7 @@ const HELP = `commands: init [--features-dir D] [--only IDS] [--limit N] [--base
   hold ID --reason R [--kind K [--sha S --ids G1,G4]]   (factory driver only: a queue under FACTORY_HOME; from building/fixing only --kind budget; --kind budget also from ci_passed)
   unhold ID --to building|fixing|ci_passed   (factory driver only: resumes a budget hold)
   readiness [--repeat N] [--json]   check the project against the factory readiness levels (writes $FACTORY_HOME/readiness/<repo>.json)
+  prepare   pull the service images named in the base config (app.services, by digest) so verification never pulls: the only command that pulls. Exit 2 without app.services or without a running Docker daemon
   config [--write]   show and validate the project policy (.product/delivery.json); --write creates it from the template   (all take --dir D)
   config explain <key> | explain --list | explain --docs [--local] [--json]   describe a config key
   config set <key> <json-value> [--local] | config unset <key> [--local]   change one key; a loosening needs a person to confirm at a terminal
@@ -273,7 +275,7 @@ C.config = async () => {
   if (errors.length) process.exitCode = 1;
 };
 
-const cliOnlyOf = (cfg) => ({ cliOnly: !!cfg?.app?.cli && !cfg?.app?.start });
+const levelOpts = (cfg) => ({ cliOnly: !!cfg?.app?.cli && !cfg?.app?.start, services: !!cfg?.app?.services, processes: !!cfg?.app?.processes });
 
 // Merging runs in an opted-in project need a fresh readiness result for the config now on origin/<base>.
 // The cheap checks (C1, C2, C4, C5) are re-run and merged over the stored results before the level is recomputed.
@@ -283,6 +285,7 @@ async function readinessGate(config, nameWithOwner, base) {
   const doc = readJson(where);
   const fixList = (r) => (r.length ? `\n${r.map((f) => `  - ${f.id}: ${flat(f.what, 160)} -> ${flat(f.help, 200)}`).join('\n')}` : '');
   if (!doc || !Array.isArray(doc.results) || !Number.isInteger(doc.level)) return { refuse: `readiness is required to merge (readiness.min_level ${min}) but there is no usable result for ${nameWithOwner}: run "deliver readiness" first` };
+  if (config.app.services && doc.helper_version !== HELPER_VERSION) return { refuse: `the readiness result was written by an older helper (${flat(doc.helper_version ?? 'unrecorded', 20)}) that did not check the services (C11 to C14): run "deliver readiness" again` };
   const at = Date.parse(doc.at);
   if (Number.isFinite(at) && at - Date.now() > 86400000) return { refuse: `the readiness result is dated in the future (${flat(doc.at, 40)}): clock skew or an edited file; run "deliver readiness" again` };
   if (!Number.isFinite(at) || Date.now() - at > maxAge * 86400000) return { refuse: `the readiness result is older than ${maxAge} days (or undated): run "deliver readiness" again` };
@@ -292,10 +295,10 @@ async function readinessGate(config, nameWithOwner, base) {
   const fresh = await runChecks(ctx, { only: ['C1', 'C2', 'C4', 'C5'] });
   const freshIds = new Set(fresh.map((r) => r.id));
   const merged = [...doc.results.filter((r) => !freshIds.has(r.id)), ...fresh];
-  const level = Math.min(computeLevel(merged, cliOnlyOf(config)), doc.level); // the re-run can only lower the stored level, never raise it
+  const level = Math.min(computeLevel(merged, levelOpts(config)), doc.level); // the re-run can only lower the stored level, never raise it
   if (level < min) {
     const st = new Map(merged.map((r) => [r.id, r]));
-    const fixes = CHECKS.filter((c) => needsFix(c, st)).map((c) => fixItem(c.id, st.get(c.id)));
+    const fixes = ALL_CHECKS.filter((c) => needsFix(c, st)).map((c) => fixItem(c.id, st.get(c.id)));
     return { refuse: `readiness level ${level} is below the required ${min}; fix these and run "deliver readiness" again:${fixList(fixes)}` };
   }
   return { level };
@@ -403,7 +406,7 @@ C.init = async () => {
 };
 
 
-const HELPER_VERSION = '0.1.0';
+const HELPER_VERSION = '0.2.0'; // 0.2.0: C11-C14 (app.services); a stored result from before is not accepted for a services config
 C.readiness = async () => {
   const top = git('rev-parse', '--show-toplevel');
   if (top.code !== 0) die('not a git repository');
@@ -444,14 +447,24 @@ C.readiness = async () => {
     accountError = useAccount(runConfig.github.account, runConfig.github.host, { soft: true });
   }
   const ctx = makeCtx({ root, config: runConfig, base, git, gh, repo: repo.nameWithOwner, accountError });
-  let results = await runChecks(ctx);
-  for (let i = 1; i < repeat; i++) {
-    const again = new Map((await runChecks(ctx)).map((r) => [r.id, r]));
-    results = results.map((r) => (again.get(r.id)?.status === r.status ? r : { ...r, status: 'unstable', reason: `status differed between repeated runs (${r.status} then ${again.get(r.id)?.status}): ${r.reason}` }));
+  // With app.services the scratch containers of C12 and C14 carry a run id. A lock of its own (`<repo key>-readiness`, never the
+  // repository's driver lock) records each id BEFORE its containers start (R14), so a factory driver's startup sweep spares them.
+  let rlock = null;
+  if (runConfig.app.services) {
+    try { rlock = acquire(`${repoKey(repo.nameWithOwner)}-readiness`, { home: factoryHome() }); } catch (e) { die(`cannot take the readiness lock (is another "deliver readiness" running for this repository?): ${flat(e.message, 160)}`); }
+    ctx.recordRunId = (id) => rlock.recordRunId(id);
   }
-  const level = computeLevel(results, cliOnlyOf(runConfig));
+  let results;
+  try {
+    results = await runChecks(ctx);
+    for (let i = 1; i < repeat; i++) {
+      const again = new Map((await runChecks(ctx)).map((r) => [r.id, r]));
+      results = results.map((r) => (again.get(r.id)?.status === r.status ? r : { ...r, status: 'unstable', reason: `status differed between repeated runs (${r.status} then ${again.get(r.id)?.status}): ${r.reason}` }));
+    }
+  } finally { rlock?.release(); }
+  const level = computeLevel(results, levelOpts(runConfig));
   const status = new Map(results.map((r) => [r.id, r]));
-  const fixes = CHECKS.filter((c) => needsFix(c, status)).map((c) => fixItem(c.id, status.get(c.id)));
+  const fixes = ALL_CHECKS.filter((c) => needsFix(c, status)).map((c) => fixItem(c.id, status.get(c.id)));
   const doc = { helper_version: HELPER_VERSION, base, base_sha: sha.out, config_hash: configHash, level, results, fixes, at: new Date().toISOString() };
   const where = path.join(factoryHome(), 'readiness', `${repoKey(repo.nameWithOwner)}.json`);
   writeJsonAtomic(where, doc);
@@ -464,6 +477,42 @@ C.readiness = async () => {
     console.log(`${fixes.length} fix item${fixes.length === 1 ? '' : 's'}; saved to ${where}`);
   }
   if (level < min) process.exitCode = 2;
+};
+
+// Pulls the images named in app.services of the config committed on origin/<base> (never the working copy: the policy in force
+// is the reviewed one), verifies each pulled digest, and prints what was pulled or already present. Not a read-only command, so
+// factoryGuard applies (refused while a factory run holds the repository); it takes no run lock and writes no state.
+C.prepare = async () => {
+  const top = git('rev-parse', '--show-toplevel');
+  if (top.code !== 0) die('not a git repository');
+  if (fs.realpathSync(top.out) !== fs.realpathSync(root)) die(`run from the repository root (${top.out}); --dir points at a subfolder`);
+  let raw;
+  const p = path.join(root, CONFIG_PATH);
+  if (fs.existsSync(p)) { try { raw = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { raw = undefined; } }
+  let boot = parseConfig(raw);
+  if (boot.errors.length) boot = parseConfig(undefined);
+  useAccount(boot.config.github.account, boot.config.github.host); // only picks credentials for the fetch; the policy comes from origin
+  const repo = ghJson(['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef'], 'gh repo view (is gh installed and logged in, and is there a GitHub remote?)');
+  factoryGuard(repo.nameWithOwner);
+  must(gitNet('fetch', 'origin'), 'git fetch');
+  const def = repo.defaultBranchRef?.name;
+  const defConfig = validRef(def) ? baseConfigNow(def) : null;
+  const base = opt.base || defConfig?.base || def;
+  if (!validRef(base)) die('could not determine a valid base branch; set "base" in the config on the default branch or pass --base');
+  const config = baseConfigNow(base);
+  if (!config) die(`${CONFIG_PATH} on origin/${base} is unreadable or invalid (run "deliver config" to see why)`);
+  if (!config.app.services) { console.error(`nothing to prepare: ${CONFIG_PATH} on origin/${base} has no app.services`); process.exitCode = 2; return; }
+  const ver = await dockerCli(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 20_000 });
+  if (ver.code !== 0) { console.error(`the Docker daemon is not reachable (${flat(ver.stderr || ver.stdout, 160)}); start Docker (Docker Desktop or the docker service) and run "deliver prepare" again`); process.exitCode = 2; return; }
+  try {
+    const r = await prepareImages({ config, docker: (a, o) => dockerCli(a, { timeoutMs: 15 * 60_000, ...o }) });
+    for (const i of r.present) console.log(`present ${i}`);
+    for (const i of r.pulled) console.log(`pulled  ${i}`);
+    extra.pulled = r.pulled.length;
+  } catch (e) {
+    if (!(e instanceof InfraFault)) throw e;
+    console.error(`prepare failed: ${flat(e.message, 400)}`); process.exitCode = 2;
+  }
 };
 
 C.next = () => {
@@ -918,13 +967,15 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
     const held = f.hold_sha || f.ci_sha;
     if (!SHA.test(String(held))) die(`${f.id} has no held commit recorded; an override cannot be bound to one`);
     if (v.headRefOid !== held) die(`${f.id}: the PR head moved since the hold (held ${held.slice(0, 8)}, now ${flat(v.headRefOid, 40).slice(0, 8)}): an override covers only the held commit; the new commits need CI, verification and the anti-gaming checks again`);
-    const ids = Array.isArray(f.hold_ids) ? f.hold_ids.filter((x) => /^G[1-6]$/.test(x)) : [];
+    const ids = Array.isArray(f.hold_ids) ? f.hold_ids.filter((x) => /^G[1-7]$/.test(x)) : [];
     console.error(`override for ${f.id}: commit ${held}, anti-gaming checks ${ids.length ? ids.join(', ') : '(none recorded: nothing will be waived)'}`);
     f.override_note = note; f.override_sha = held; f.override_ids = ids; f.hold_kind = null;
   }
   if (opt['no-ci']) q.no_ci = true;
   if (opt.checks) q.checks = parseList(opt.checks);
   q.stop = null;
+  // Phase 1c: releasing the refusal after the infra holds were used up gives the feature its infra holds back (a person fixed Docker).
+  if (f.hold_kind === 'infra_limit') f.infra_holds = 0;
   f.hold_kind = null; delete f.budget_hold;
   transition(f, 'pr_open', 'retry');
   save(q);
@@ -950,8 +1001,8 @@ C.hold = () => {
     f.budget_hold = { from: f.state }; f.budget_hit = true; // sticky: survives the unhold
   }
   if (kind === 'antigaming') {
-    const ids = parseList(opt.ids).filter((x) => /^G[1-6]$/.test(x));
-    if (!SHA.test(String(opt.sha || '')) || !ids.length) die('an anti-gaming hold needs --sha <40-hex> and --ids G1..G6');
+    const ids = parseList(opt.ids).filter((x) => /^G[1-7]$/.test(x));
+    if (!SHA.test(String(opt.sha || '')) || !ids.length) die('an anti-gaming hold needs --sha <40-hex> and --ids G1..G7');
     f.hold_sha = opt.sha; f.hold_ids = [...new Set(ids)].sort();
   }
   f.hold_kind = kind;

@@ -262,9 +262,136 @@ Started by the driver at `ci_passed`, for the commit CI passed (`ci_sha`), after
 
 A throw means the driver holds the feature (`hold_kind: verification`); no fix round is used.
 
+## Services, migrations and several processes (Phase 1c)
+
+Spec: `docs/factory/specs/phase-1c-infra-sandbox.md` (its "Deviations (implementation)" section lists where the code differs).
+Exit record: `docs/factory/spikes/infra-exit-2026-12-08.md`.
+
+### Config
+
+All of it is read from `.product/delivery.json` on `origin/<base>`, like every app command ([config.md](config.md)):
+- `app.services`: `postgres` and/or `redis`, each `{ image: "<name>@sha256:<64 hex>", version }` (`extensions` for postgres, from a
+  fixed allowlist). The digest is the pin. `version` is digits and dots only, such as `"17"` or `"7.2"`; a suffix such as
+  `-bookworm` is a config error. After start, the driver checks the server's version against it: postgres
+  `SHOW server_version`, redis `INFO server`. Every dotted component must match, so `"17"` matches 17.2. A mismatch is a
+  driver-side fault (hold `infra`).
+- `app.migrate`: `{ argv, env }`. `app.seed`: a list or `{ argv, env }`.
+- `app.processes`: 1-10 of `{ name, start, ready, env?, depends_on?, entry?, connects? }`, with exactly one `entry`.
+- `app.start` cannot be combined with `app.processes`, `app.services` or `app.migrate`: each combination is a config error.
+
+Placeholders, resolved per run by the driver:
+- `{port}`: the process's own port, only inside that process.
+- `{process.NAME.url}`: another process's URL.
+- `{postgres.owner_url}`: the database owner. Only `app.migrate` and `app.seed` get it; a runtime process never does.
+- `{postgres.app_url}` and `{redis.url}`: the non-owner app role and the Redis builder user.
+
+`{{` and `}}` are literal braces. Any other `{...}` is a config error. Every URL uses `127.0.0.1`.
+
+### Lifecycle (`verifyFeature`, multi-process path)
+
+1. Preflight: Docker reachable (otherwise hold `docker`). The lock seams must exist (`recordRunId`, `recordGroup`, `forgetGroup`);
+   without them verification refuses before anything starts.
+2. Worktree and run temp. The run temp is recorded in the lock as a marker before use (see "Crash cleanup" below).
+3. The run id `v-<hex>` is recorded in the lock, and an exit-time removal of its containers is registered. Then the services are
+   provisioned:
+   - one container each: `--pull never`, read-only, cap-drop ALL, tmpfs data, published on `127.0.0.1` only
+   - labels `factory.run=<run id>` and `factory.home=<hash of FACTORY_HOME>`
+   - then the version check, and bootstrap: roles `app_owner` and `app_user` (no superuser rights), the database, the allowed
+     extensions, and the Redis ACL user `app`
+
+   Provisioning happens before `app.setup`; setup's `registries` network denies every localhost port.
+4. `app.setup` in the sandbox, as before.
+5. `app.migrate`, as the owner, with network access to the Postgres port only.
+   - A failure or timeout makes every scenario `blocked` (family `setup`).
+   - If it succeeds, it runs a second time on the migrated database (same command, sandbox and env). A failure there is a `fail`
+     verdict: no scenario runs, the verdict carries `migrate_rerun: "fail"`, and the builder sees one fixed line, `app.migrate
+     fails when it runs again on an already migrated database`. Deploys run migrations again on every release, so a migration
+     must be safe to repeat.
+
+   This second run is one extra migrate per verification, outside the per-scenario-run overhead gate. Readiness C12 checks the
+   same on the base only.
+6. The template snapshot is taken once: superuser-owned, `datallowconn=false`, CONNECT revoked.
+7. Each scenario run (two per scenario):
+   1. Clone the database from the template and assert `pg_db_role_setting` is empty. Restart Redis: data, scripts and functions
+      are gone, and the ACL is re-applied.
+   2. Run `app.seed`.
+   3. Start each process in `depends_on` order, each in its own sandbox, and record its process group in the lock. Wait until it
+      is ready.
+   4. Run the scenario against the **entry** process: API scenarios and `ui` start URLs use the entry process's origin.
+   5. Stop the processes in reverse order and forget their groups. Run the after-phase check: no listener on any run port, on
+      either loopback, and no survivor.
+8. Teardown: the containers are removed (`rm -f -v`), then the run id's label is checked again. A container left behind is an
+   escape: no verdict is kept. Then the final checks and the verdict.
+
+### Sandbox per process
+
+| What | Binds | Connects to (localhost ports) |
+|---|---|---|
+| `app.setup` | nothing | none on localhost (`registries`: TCP 80/443 elsewhere) |
+| `app.migrate` | nothing | Postgres only |
+| `app.seed` | nothing | the configured services |
+| a process | its own `{port}` only | the processes and services in its `connects`; without `connects`, every other process and no service |
+
+The Docker daemon sockets, and ports 2375 and 2376, are always denied. Each sandboxed phase gets `TMPDIR` inside the run temp.
+
+### Faults and holds (what the operator sees)
+
+| Hold kind | When | What to do |
+|---|---|---|
+| `docker` | `app.services` is set and Docker cannot be reached | start Docker, then `deliver retry <ID>` |
+| `infra` | a driver-side service fault (a missing image, a container that never gets ready, a version mismatch, a failed admin query) on both attempts of one verification, before any builder phase touched the services | read the reason in the driver's run log (`<ID> infra fault: ...`, redacted), fix it (often `deliver prepare`), then `deliver retry <ID>` |
+| `infra_limit` | the feature already had 2 `infra` holds; the next verification does not run | fix the cause, then `deliver retry <ID>`: this resets the count |
+
+A service fault after a builder phase used the services (a clone or a restart that fails while the daemon still answers) is the
+builder's outcome: a `blocked` run, not a hold. Its reason is also logged driver-side (`<ID> service fault: ...`). No fault text
+ever reaches the builder's brief.
+
+### `deliver prepare`
+
+`docker run` never pulls. `deliver prepare` pulls the images named in the base config, by digest, and checks the digest of what it
+got. Run it once per image change. A missing image is an `infra` fault that names this command.
+
+### Crash cleanup and the startup Docker sweep
+
+- **The lock records:**
+  - each verification's run id, before any container starts
+  - each app process group, right after its spawn
+  - each run temp, as a marker
+- **At the next `factory run` start:**
+  - recorded groups are killed if their leader is still the same process
+  - every process whose `TMPDIR` or `HOME` is inside a recorded run temp is killed (markers under `<FACTORY_HOME>/tmp` only;
+    another marker is a leftover and stops the run)
+  - leftover work dirs are removed, or counted as leftovers when a process still uses them
+- **On exit or a signal,** a verification removes its own containers by run id.
+- **The startup Docker sweep** (`factory run`, after the lock, before any work) removes `factory.run` containers and dangling
+  volumes that meet all of these:
+  - their `factory.home` is this FACTORY_HOME's hash
+  - no live lock under this FACTORY_HOME records their run id (re-checked right before each removal)
+- **What the sweep never removes:**
+  - another FACTORY_HOME's objects
+  - unlabeled containers
+  - an object labeled `factory.run` without `factory.home` (an older version left it). The run refuses until a person removes it,
+    and the message gives the docker commands.
+
+  Limit: only the locks under this FACTORY_HOME are visible, so two drivers that share a FACTORY_HOME must not run their sweeps
+  across each other's repositories without their locks. That is the normal case, because the locks are per repository under the
+  same home.
+- **Probes, gated tests and soak.** Each removes only its own containers, by its own run ids. The crash soak (`infra-soak.mjs`)
+  and the fixture test use a private FACTORY_HOME. The threat probes (`infra-probes.test.mjs`) and the bench's migrate test
+  label their containers with the default FACTORY_HOME's hash (normally `~/.factory`). A `factory run` that starts meanwhile can
+  therefore sweep them, because no lock records their run ids. The soak refuses to start while any `factory.run` container exists.
+  Do not run any of them during a factory run, or two of them at once.
+
+### Readiness
+
+C11 to C14 apply when `app.services` is configured ([readiness.md](readiness.md)). A config with `app.processes` but no
+`app.services` cannot reach level 4 today: C6 needs `app.start`, and the C6-C8 waiver applies only with services and processes
+together. That fails closed (merge refused under `readiness.min_level: 4`); it is a known gap, recorded in the spec deviations.
+
 ## Verdict file
 
-`FACTORY_HOME/verdicts/<owner>__<repo>/<FEATURE-ID>.<sha>.json`, written only by the driver, exactly these 7 keys:
+`FACTORY_HOME/verdicts/<owner>__<repo>/<FEATURE-ID>.<sha>.json`, written only by the driver, exactly these 7 keys (plus the optional
+`migrate_rerun`, only `"fail"` and only on a `fail` verdict: the second `app.migrate` run failed):
 
 | Key | Value |
 |---|---|
@@ -280,13 +407,13 @@ Reading is fail-closed: a symlinked dir or file, over 256 KiB, unknown keys, a m
 
 ## Symptom brief (what the builder sees)
 
-Per failed or flaky scenario: `<covers IDs>: an endpoint returned an unexpected status or body` (`api`), or `<covers IDs>: a page did not show or do what was expected` (`ui`, with ` (<family>)` appended for a fixed family word only; see [UI scenarios](#outcomes-families-and-the-brief)). A line that would contain the canary or any scenario string (4+ characters, from setup, request, assertions, steps, expectations, or request body/header keys) becomes `behaviour does not satisfy <IDs>`, or is dropped. No scenario IDs, paths or data. Lines are deduplicated, sorted by IDs, capped at 50.
+Per failed or flaky scenario: `<covers IDs>: an endpoint returned an unexpected status or body` (`api`), or `<covers IDs>: a page did not show or do what was expected` (`ui`, with ` (<family>)` appended for a fixed family word only; see [UI scenarios](#outcomes-families-and-the-brief)). A line that would contain the canary or any scenario string (4+ characters, from setup, request, assertions, steps, expectations, or request body/header keys) becomes `behaviour does not satisfy <IDs>`, or is dropped. No scenario IDs, paths or data. Lines are deduplicated, sorted by IDs, capped at 50. A verdict with `migrate_rerun: "fail"` has exactly one line instead: `app.migrate fails when it runs again on an already migrated database`.
 
 ## `factory/verified`
 
 On a pass the driver re-reads the stored verdict, checks the PR head is still that sha, posts commit status `factory/verified` = `success` (description "Hidden verification scenarios passed on this commit"), confirms it is visible, and adds `Verified: N/N scenarios at <short sha>` to the PR body. Branch protection must require this status, so a merge by any other route is refused by GitHub. **A plain commit status can be posted by anyone with status write access**, the builder's shell included if it had a token; only a required check bound to an expected source (a GitHub App) prevents that. The verdict file, re-checked by `deliver merge`, is the real authority.
 
-## Anti-gaming checks (G1-G6)
+## Anti-gaming checks (G1-G7)
 
 Computed from `git diff` between the merge base of `origin/<base>` and the head (no code executed, added lines only): by the driver at built, on the built head, and again by `deliver merge` on the PR head, which must equal `ci_sha` (the commit CI and verification ran on).
 
@@ -298,8 +425,11 @@ Computed from `git diff` between the merge base of `origin/<base>` and the head 
 | G4 | protected files: test, build and workspace config; in `package.json`, the scripts the configured test commands can reach, lifecycle scripts, test-runner and workspace keys, non-registry dependency specifiers; CI config, `.product/delivery.json`, the Claude Code project folder `.claude`, `.mcp.json`, agent memory files (any case), `.gitattributes`, `.gitmodules`, git hook managers, `__mocks__/` and `patches/` folders, committed dependencies (`node_modules/`, `vendor/`), `go.mod` replaces | PR opened, then held | hold |
 | G5 | a spec's criteria, edge-case, failure or HTTP-contract text changed (any spec on the base, plus this one) | PR opened, then held | hold |
 | G6 | browser sniffing in non-test, non-doc code: `navigator.webdriver` (also bracket access), `HeadlessChrome`, `__playwright`, `__pwInitScripts`, `cdc_`, `userAgentData` with `brands` and `headless`, `headless` next to `userAgent` | PR opened, then held at `pr_open` | hold |
+| G7 | environment sniffing in non-test, non-doc app or migration code: a `FACTORY_*` variable read (`env`, `environ`, `getenv` and similar before `FACTORY_`, shell `$FACTORY_X`, destructuring from `process.env`), `CI` next to `NO_COLOR`, an ephemeral-port compare (`port` against 49151, 49152, 32767 or 32768) | PR opened, then held at `pr_open` | hold |
 
 G6 catches a feature that detects a headless browser to show the evaluator a different page. Legitimate uses are rare; a person releases the hold with `deliver retry --note`.
+
+G7 catches code that detects the verification sandbox to behave differently under it. A plain `process.env.CI`, `PORT` or `DATABASE_URL` read is clean, and so is a number in a comment; a comment that itself reads `port > 49151` still fires. A port validator that compares against 49151 is an accepted false positive. It is a name scan (other evasions, such as building the name from parts, are not covered), not a claim to catch a determined builder. A person releases the hold with `deliver retry --note`.
 
 Test files: `*.test.*`, `*.spec.*`, `test_*.py`, `*_test.go`, anything under `__tests__/` or `tests/`, plus `verification.test_globs`. A git failure or unparsable output throws, and a throw is a hold, never clean. A held feature is released only by a person at an interactive terminal (stdin and stdout must be TTYs): `deliver retry ID --note "<why>"`, bound to the held sha and G-ids ([states.md](states.md)). Out of scope (the hidden scenarios are the backstop): semantic stubs, dynamically built skips, lockfiles, dependency files other than `package.json`; the full list is at the top of `antigaming.mjs`.
 

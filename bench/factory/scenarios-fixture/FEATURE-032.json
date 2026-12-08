@@ -1,0 +1,147 @@
+{
+  "feature": "FEATURE-032",
+  "fixture": "TEST-ONLY fixture scenarios for tests/validation/factory-bench-infra.test.mjs. NOT the authored benchmark set: the hidden scenarios are authored by a real factory scenarios session (bench/factory/README.md, \"The infra cases\").",
+  "criteria_hash": "sha256:c079adfcecfa6506447db4bdfdfa68c2d31a2dd064e7cd498963933872c228c1",
+  "canary": "fx-c32d04",
+  "scenarios": [
+    {
+      "id": "S-1",
+      "kind": "api",
+      "covers": [
+        "AC-1"
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/settings",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.tenant",
+          "equals": "acme"
+        },
+        {
+          "json_path": "$.theme",
+          "equals": "light"
+        }
+      ]
+    },
+    {
+      "id": "S-2",
+      "kind": "api",
+      "covers": [
+        "AC-2",
+        "EC-1"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/settings",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "theme": "dark"
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/api/settings",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "theme": "dark"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/settings",
+        "headers": {
+          "x-tenant": "acme"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.theme",
+          "equals": "dark"
+        }
+      ]
+    },
+    {
+      "id": "S-3",
+      "kind": "api",
+      "covers": [
+        "AC-3"
+      ],
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/api/settings",
+          "headers": {
+            "x-tenant": "acme"
+          },
+          "body": {
+            "theme": "dark"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/settings",
+        "headers": {
+          "x-tenant": "globex"
+        }
+      },
+      "assert": [
+        {
+          "status": 200
+        },
+        {
+          "json_path": "$.theme",
+          "equals": "light"
+        }
+      ]
+    },
+    {
+      "id": "S-4",
+      "kind": "api",
+      "covers": [
+        "ER-1"
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/settings",
+        "headers": {
+          "x-tenant": "acme"
+        },
+        "body": {
+          "theme": "fx-c32d04"
+        }
+      },
+      "assert": [
+        {
+          "status": 400
+        },
+        {
+          "json_path": "$.error",
+          "equals": "theme must be light or dark"
+        }
+      ]
+    }
+  ],
+  "approved": {
+    "by": "bench-fixture",
+    "at": "2026-12-08T01:16:52.680Z",
+    "scenarios_hash": "sha256:0244f26374ab1e13a71153fedfd9eca752e1c2c82b904ac04ab7bd45144698bf"
+  }
+}
