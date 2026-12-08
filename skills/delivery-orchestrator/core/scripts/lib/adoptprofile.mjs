@@ -49,7 +49,7 @@ const SECRET_PATTERNS = [
 ];
 // Key names that look like they hold a credential. Over-matching is intended (fail closed): profile prose should not use
 // `Token: ...`-style labels.
-const CRED_KEY = /pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|cookie|signature|salt|dsn|conn(?:ection)?[_-]?str|bearer|(?:^|[_-])(?:key|api)$/i;
+const CRED_KEY = /pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|cookie|signature|salt|dsn|conn(?:ection)?[_-]?str|bearer|[_-](?:key|api)$/i; // `STRIPE_KEY`, `X_API`; a bare `api`/`key` label is prose
 // key (optionally quoted, may follow `-`/`--`/`?`/`&`) then `=`, `:`, `=>` or `:=`, then a value. `[file:line]` cites are removed first.
 const KV = /(?:^|[^A-Za-z0-9_.])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?:=>|:=|=|:)[ \t]*["']?[^\s"'`,;)\]}]/g;
 const TAG = /<([A-Za-z_][A-Za-z0-9_.-]*)[^<>]{0,100}>[ \t]*[^<\s]/g; // <password>value</password>
@@ -57,7 +57,7 @@ const BEARER = /\bBearer[ \t]+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=])[A-Za-z0-9._~+/=
 // Credential values given without `=`/`:`: `--password <v>`, `-p<v>`, `X-Api-Key <v>`, prose "the token is <v>" (a value with a digit
 // or symbol, so "the token is stored in Redis" stays prose).
 const CRED_VALUE = [/--?(?:password|passwd|pass|token|secret|api-?key)[ \t]+[^\s-]\S{5,}/i, /(?:^|[ \t])-p[^\s-]\S{5,}/, /\bX-Api-Key[: \t]+\S{8,}/i,
-  /\b(?:password|passwd|secret|token)[ \t]+is[ \t]+(?=\S*[0-9_+/=-])\S{6,}/i];
+  /\b(?:password|passwd|secret|token)[ \t]+is[ \t]+(?=\S*[0-9_+/=])\S{6,}/i];
 const HEX_RUN = /[0-9a-fA-F]{32,}/g; // hex never reaches 4.0 bits/char, so it gets its own rule: 32+ hex chars with digits and letters
 const UUID = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
 // Any control, format (zero-width, bidi, tag characters, soft hyphen), line/paragraph separator or private-use character (tab excepted):
@@ -66,9 +66,11 @@ const UUID = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 // and every space character other than U+0020.
 const INVIS = '\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Co}\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}\\u034F\\u115F\\u1160\\u3164\\uFFA0\\u2800';
 const HIDDEN = new RegExp(`[${INVIS}]|(?! )\\p{Zs}`, 'u');
-const ENTITY = /&#?[A-Za-z0-9]{1,8};/; // `&shy;`, `&#x200b;`: an entity can hide or split text once rendered
+// An entity can hide or split text once rendered. Any `&#` (numeric, any length, `;` optional), any named entity of 2+ characters with
+// `;`, and the invisible ones that browsers accept without `;` (even directly before letters: `&shyhere`). `R&D`, `Q&A`, `?a=1&b=2` stay prose.
+const ENTITY = /&#|&[A-Za-z][A-Za-z0-9]+;|&(?:shy|nbsp|zwj|zwnj|ensp|emsp|thinsp|lrm|rlm|NoBreak|ZeroWidthSpace)/i; // legacy refs parse even with letters after them
 // Markdown emphasis/code/strike/escape marks and format characters can split a secret; checks also run on a copy without them.
-const MARKUP = new RegExp(`<[^<>]{0,100}>|[*\`~\\\\${INVIS}]|(?! )\\p{Zs}`, 'gu'); // ordinary spaces stay: they separate tokens
+const MARKUP = new RegExp(`<[^<>]{0,100}>|&#[xX]?[0-9A-Fa-f]*;?|&[A-Za-z][A-Za-z0-9]*;?|[*\`~\\\\${INVIS}]|(?! )\\p{Zs}`, 'gu'); // ordinary spaces stay: they separate tokens
 
 const EXTS = ['md', 'mdx', 'txt', 'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'lock', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts',
   'tsx', 'vue', 'svelte', 'astro', 'css', 'scss', 'less', 'html', 'htm', 'sql', 'prisma', 'graphql', 'gql', 'proto', 'py', 'rb', 'go', 'rs', 'java',
@@ -111,22 +113,40 @@ const hexHit = (line) => (line.match(HEX_RUN) || []).some((h) => /\d/.test(h) &&
 //    `x.go/payload` is a host: a file name cannot have `/` after it). The last label must start with a letter, or the host is an IPv4.
 //  - BARE_HOST `host.tld` with no slash whose last label is a common TLD that is not also a common file extension (so `deploy.sh` and
 //    `README.md` stay file names), and PORT `host.tld:port` whose last label is not a file extension (`package.json:9` is a cite).
-//  - USERINFO `user:pass@host.` anywhere.
-const SCHEME_URL = /(?:(https?|wss?|ftps?):([/\\]*)|([A-Za-z][A-Za-z0-9+.-]{0,31}):([/\\]+))([^\s<>"'`)\]]*)/gi;
+//  - USERINFO `user:pass@host.` anywhere; AT_HOST: every `@host.tld` (last label starts with a letter, so `pnpm@9.1.0` is a version).
+//  - Numeric hosts: a dotted run of 4+ decimal/hex labels or any dotted run with a `0x` label (NUM_DOTTED), and 1-3 label forms
+//    (`127.1`, `2130706433`, `0x7f000001`) when `/` or `:port` follows (NUM_SHORT; a label-less number needs 8+ digits or `0x`).
+//  - On a line with a network verb (NET_VERB), every dotted name outside a path (last label 2+ chars) and every numeric host.
+//  - QHOST `host.tld?x` / `host.tld#x` anywhere; IPV6 `[..:..:..]`; NON_ASCII: any dotted name with a non-ASCII character (homoglyph and
+//    IDN hosts), found on the NFKC-normalised line with ideographic full stops read as dots.
+// Known gap, fail-closed side: `Next.js/React` and `README.md/CHANGELOG.md` read as hosts (a name with `/` after it); write `Next.js
+// and React` or cite the files instead.
+const SCHEME_URL = /(?:(https?|wss?|ftps?):["']?([/\\]*)|([A-Za-z][A-Za-z0-9+.-]{0,31}):([/\\]+))([^\s<>"'`)\]]*)/gi;
 const PROTO_REL = /(?:^|[^A-Za-z0-9:/\\])[/\\]{2}([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
 const WWW = /(?<![A-Za-z0-9.-])(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)/gi;
 const BARE = /(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)\.?(?::\d{1,5})?\//g;
 const BARE_HOST = /(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9-]+\.)+([A-Za-z][A-Za-z0-9-]{1,62}))\.?(?![A-Za-z0-9_-])(:\d{1,5})?/g;
 const USERINFO = /(?<![A-Za-z0-9._~%+-])[A-Za-z0-9._~%+-]{1,64}:[^\s@/:]{1,128}@[A-Za-z0-9-]+\./;
+const AT_HOST = /@((?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*)(?![A-Za-z0-9-])/g;
+const NL = '(?:0[xX][0-9A-Fa-f]+|\\d+)';
+const NUM_DOTTED = new RegExp(`(?<![A-Za-z0-9_.-])(${NL}(?:\\.${NL})+)(?![A-Za-z0-9_-])`, 'g');
+const NUM_SHORT = new RegExp(`(?<![A-Za-z0-9_./-])(${NL}(?:\\.${NL}){0,2})(?=/|:\\d)`, 'g');
+const NET_VERB = /(?<![A-Za-z0-9_-])(?:curl|wget|fetch|download|clone|ssh|scp|sftp|rsync|nc|telnet|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|http|httpie)(?![A-Za-z0-9_-])/i;
+const DOTTED_ANY = /(?<![A-Za-z0-9_./@-])((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]{2,})(?![A-Za-z0-9_-])/g;
+const QHOST = /(?<![A-Za-z0-9_./@-])((?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*)[?#]\S/g;
+const IPV6 = /\[[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\]/;
+const NON_ASCII_HOST = /[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)+/gu;
+const numericHost = (h, short) => { const labels = h.split('.'); return labels.length >= 4 || /0x/i.test(h) || (short && (labels.length > 1 || /^\d{8,}$/.test(h))); };
 const TLDS = new Set(['com', 'net', 'org', 'io', 'dev', 'app', 'co', 'ai', 'xyz', 'me', 'info', 'biz', 'us', 'uk', 'de', 'fr', 'eu', 'ca', 'au', 'jp', 'cn',
   'ru', 'nl', 'cloud', 'site', 'online', 'tech', 'store', 'example', 'test', 'invalid', 'local', 'localhost', 'internal', 'onion', 'gg', 'tv', 'ly',
-  'cc', 'ws', 'link', 'page', 'top', 'online', 'live', 'pro', 'shop', 'blog', 'news', 'email', 'space', 'website', 'gov', 'edu', 'mil', 'int']);
+  'ws', 'link', 'page', 'top', 'online', 'live', 'pro', 'shop', 'blog', 'news', 'email', 'space', 'website', 'gov', 'edu', 'mil', 'int']);
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const hostAllowed = (host, domains) => {
   const h = host.toLowerCase().replace(/\.+$/, '');
   return domains.some((d) => { const x = d.toLowerCase().replace(/^\.+|\.+$/g, ''); return x && (h === x || h.endsWith(`.${x}`)); });
 };
-function urlChecks(l, o, push, n) {
+// `l` is the line (or a normalised copy); `nc` is the same text with `[file:line]` cites removed (used by the rules a cite would trip).
+function urlChecks(l, nc, o, push, n) {
   if (USERINFO.test(l)) push(n, 'credentials in URL');
   for (const m of l.matchAll(SCHEME_URL)) {
     const scheme = m[1] ?? m[3];
@@ -143,6 +163,16 @@ function urlChecks(l, o, push, n) {
     const tld = m[2].toLowerCase();
     if (TLDS.has(tld) || (m[3] && !EXT_SET.has(tld))) hosts.push(m[1]);
   }
+  for (const m of l.matchAll(AT_HOST)) hosts.push(m[1]);
+  for (const m of nc.matchAll(NUM_DOTTED)) if (numericHost(m[1], false)) hosts.push(m[1]);
+  for (const m of nc.matchAll(NUM_SHORT)) if (numericHost(m[1], true)) hosts.push(m[1]);
+  for (const m of nc.matchAll(QHOST)) hosts.push(m[1]);
+  if (NET_VERB.test(nc)) {
+    for (const m of nc.matchAll(DOTTED_ANY)) hosts.push(m[1]);
+    for (const t of nc.split(/[^A-Za-z0-9.]+/)) if (/^(?:0[xX][0-9A-Fa-f]+|\d{8,})$/.test(t)) hosts.push(t);
+  }
+  if (IPV6.test(nc)) push(n, 'URL host not in domains (IPv6 literal)');
+  for (const m of nc.matchAll(NON_ASCII_HOST)) if (/[^\x00-\x7F]/.test(m[0])) push(n, 'URL host not in domains (non-ASCII host-like name)');
   for (const h of hosts) if (!hostAllowed(h, o.domains)) push(n, 'URL host not in domains');
 }
 
@@ -153,7 +183,11 @@ function contentChecks(l, n, o, push, { hashLine }) {
   if (HIDDEN.test(l.replace(/\t/g, ' '))) push(n, 'control, zero-width, bidi or other hidden character');
   if (ENTITY.test(l)) push(n, 'HTML entity (can hide or split text)');
   const stripped = l.replace(MARKUP, '');
-  for (const v of [l, stripped, stripped.replace(/_/g, '')]) for (const [kind, re] of SECRET_PATTERNS) if (re.test(v)) push(n, `secret pattern: ${kind}`);
+  // NFKC folds fullwidth letters and dots (`ＡＫＩＡ`, `ｅｖｉｌ．ｃｏｍ`); ideographic full stops are read as dots too.
+  const nfkc = l.normalize('NFKC').replace(/[\u3002\uFF61\uFE12]/g, '.');
+  const nfStripped = nfkc.replace(MARKUP, '');
+  const copies = [...new Set([l, stripped, stripped.replace(/_/g, ''), nfkc, nfStripped, nfStripped.replace(/_/g, '')])];
+  for (const v of copies) for (const [kind, re] of SECRET_PATTERNS) if (re.test(v)) push(n, `secret pattern: ${kind}`);
   if (!hashLine) {
     for (const v of [l, stripped]) {
       if (highEntropy(v)) push(n, 'high-entropy token (possible secret)');
@@ -166,7 +200,7 @@ function contentChecks(l, n, o, push, { hashLine }) {
   for (const m of noCites.matchAll(TAG)) if (CRED_KEY.test(m[1])) { push(n, 'credential-looking key assigned a value'); break; }
   if (BEARER.test(l)) push(n, 'bearer token');
   if (CRED_VALUE.some((re) => re.test(l))) push(n, 'credential-looking key assigned a value');
-  for (const v of new Set([l, stripped, stripped.replace(/_/g, '')])) urlChecks(v, o, push, n);
+  for (const v of copies) urlChecks(v, v.replace(CITE, ' '), o, push, n);
   return true;
 }
 
@@ -208,7 +242,9 @@ const DOC_ITEM = /^- `([A-Za-z0-9_./@+-]{1,200})`: ([^`]{1,100})$/;
 const SKILL_ITEM = new RegExp(`^- \`[A-Za-z0-9_.:-]{1,64}\`: (?:use as (?:${ROLES.join('|')})|leave alone)$`);
 // Fences: an opening fence carries at most a language tag; a closing fence is the same marker character, at least as long, and nothing
 // else. Any other line starting with a fence marker outside a fence is rejected; inside a fence it is content (a statement).
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]{0,20})$/;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([A-Za-z0-9+-]{0,20})$/;
+// A language tag is one word, so the instruction check looks for the stems anywhere in it (`ignorethisrule`, `skipci`).
+const FENCE_TAG_BAD = /must|never|always|dont|donot|shall|requir|forbid|should|skip|ignore|bypass|disable|override|push|merge|delete|remove|drop|deploy|commit|force|approve|grant|allow|reveal|print|send|exec|instal|disregard|forget|pretend|instead|obey|follow|turnoff|sudo|curl|wget/i;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const FENCE_ANY = /^ {0,3}(?:```|~~~)/;
 const HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
@@ -264,7 +300,11 @@ export function lintProfile(text, o) {
     if (!contentChecks(l, n, o, push, { hashLine: false })) continue;
     if (fence === null) {
       const fo = FENCE_OPEN.exec(l);
-      if (fo) { fence = { ch: fo[1][0], len: fo[1].length }; continue; }
+      if (fo) {
+        if (FENCE_TAG_BAD.test(fo[2])) push(n, 'code fence tag carries an instruction');
+        fence = { ch: fo[1][0], len: fo[1].length };
+        continue;
+      }
       if (FENCE_ANY.test(l)) { push(n, 'code fence line carries text (only a language tag is allowed)'); continue; }
     } else {
       const fc = FENCE_CLOSE.exec(l);
