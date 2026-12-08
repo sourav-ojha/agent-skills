@@ -495,7 +495,22 @@ export function verifySeamsFor(ctx, f = null) {
   // Phase 1c: the docker client, and the lock that records each verification's run id before any container starts (R14).
   // app.processes: each process group goes into the lock too (T4), so the next start sweep kills what a killed driver left running.
   const infra = { docker: ctx.deps.docker || dockerCli, ...(ctx.lock ? { recordRunId: (runId) => ctx.lock.recordRunId(runId), recordGroup: (pgid) => ctx.lock.recordGroup(pgid), forgetGroup: (pgid) => ctx.lock.forgetGroup(pgid) } : {}) };
-  return { ...infra, ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
+  // Each run temp is also recorded in the lock as a marker before anything starts with it (T4 residual, review option a): every
+  // sandboxed process of the verification gets TMPDIR inside it, so the next start sweep (sweepMarkers) kills by environment what a
+  // driver killed between a spawn and its lock write left running, and migrate/seed/setup and readiness processes too. Fail closed:
+  // a run temp that cannot be recorded is removed and the verification throws.
+  const runTemp = (...a) => {
+    const d = make(...a);
+    if (ctx.lock) {
+      try { ctx.lock.recordMarker(d); } catch (e) {
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* the exit cleanup retries */ }
+        throw new Error(`the verification run temp ${d} could not be recorded in the lock (${e.message}): refusing to verify`);
+      }
+    }
+    (ctx.runTemps ||= []).push(d);
+    return d;
+  };
+  return { ...infra, ...ui, ...given, makeRunTemp: runTemp };
 }
 // How long this feature (or author spec) already waited for a usage limit, and how many rate retries it used. Per feature: a new
 // feature starts at zero, and a session that ends normally resets it.

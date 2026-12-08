@@ -551,3 +551,55 @@ test('T4: the factory wires recordGroup and forgetGroup to the lock for every ve
   assert.deepEqual(calls, [['rec', 11], ['fgt', 11], ['run', 'v-x']]);
   assert.equal(F.verifySeamsFor({ deps: {} }).recordGroup, undefined, 'no lock, no seam');
 });
+
+// Residual of T4 (review option a): a driver killed between spawning an app process group and recording it leaves that group
+// unrecorded. Every sandboxed process of a verification gets TMPDIR inside its run temp, so the run temp is recorded in the lock as
+// a marker when it is made, and the next start sweep kills whatever carries it (attribution by environment, no pid reuse risk).
+test('T4 residual: each verification run temp is recorded in the lock as a marker before it is returned; a failed record removes it and throws', async () => {
+  const F = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'factory.mjs'));
+  const root = tmpDir('t4m-');
+  const calls = [];
+  let n = 0;
+  const make = () => { const d = path.join(root, `rt${n++}`); fs.mkdirSync(d); calls.push(['make', d]); return d; };
+  const lock = { recordMarker: (d) => calls.push(['marker', d]) };
+  const ctx = { deps: { verifySeams: { makeRunTemp: make } }, lock };
+  const d = F.verifySeamsFor(ctx).makeRunTemp();
+  assert.deepEqual(calls, [['make', d], ['marker', d]]);
+  assert.deepEqual(ctx.runTemps, [d]);
+  const bad = { deps: { verifySeams: { makeRunTemp: make } }, lock: { recordMarker: () => { throw new Error('LOCK_LOST'); } } };
+  assert.throws(() => F.verifySeamsFor(bad).makeRunTemp(), /run temp .* could not be recorded in the lock/);
+  assert.equal(fs.existsSync(path.join(root, 'rt1')), false, 'the unrecorded run temp is removed');
+  assert.equal(bad.runTemps, undefined);
+  const free = { deps: { verifySeams: { makeRunTemp: make } } };
+  assert.ok(F.verifySeamsFor(free).makeRunTemp(), 'no lock (tests, one-off verify): no marker');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('T4 residual: after a driver dies, the start sweep kills an unrecorded process whose TMPDIR is inside its recorded run temp and removes the temp', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const F = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'factory.mjs'));
+  const L = await lib('lock.mjs');
+  const fh = fs.realpathSync(tmpDir('t4s-'));
+  t.after(() => fs.rmSync(fh, { recursive: true, force: true }));
+  const h = L.acquire('o__r', { home: fh, register: () => () => {} });
+  const ctx = { fh, key: 'o__r', deps: {}, lock: h };
+  const SB = await lib('sandbox.mjs');
+  const rt = F.verifySeamsFor({ ...ctx, deps: { verifySeams: { makeRunTemp: () => SB.makeRunTemp(fh) } } }).makeRunTemp();
+  // the app process the driver spawned but never recorded as a group: its own session, TMPDIR in the run temp
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { detached: true, stdio: 'ignore', env: { ...process.env, TMPDIR: path.join(rt, 't') } });
+  t.after(() => { try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ } });
+  const gone = new Promise((r) => child.on('exit', r));
+  // the driver dies: its pid is gone, so the next acquire takes the lock over and inherits the marker
+  const doc = JSON.parse(fs.readFileSync(h.file, 'utf8'));
+  assert.deepEqual(doc.markers, [rt]);
+  fs.writeFileSync(h.file, JSON.stringify({ ...doc, pid: 999999 }));
+  const sys = { ...L.SYSTEM, startOf: (pid) => (pid === 999999 ? null : L.SYSTEM.startOf(pid)) };
+  const h2 = L.acquire('o__r', { home: fh, sys, register: () => () => {} });
+  const ctx2 = { fh, key: 'o__r', deps: {}, lock: h2, git: () => ({ code: 0 }) };
+  F.sweep(ctx2);
+  await Promise.race([gone, new Promise((_, j) => setTimeout(() => j(new Error('the unrecorded process survived the sweep')), 10000))]);
+  assert.equal(ctx2.leftovers, 0);
+  assert.equal(fs.existsSync(rt), false, 'the run temp is removed');
+  assert.deepEqual(h2.orphanMarkers(), []);
+  h2.release();
+});
