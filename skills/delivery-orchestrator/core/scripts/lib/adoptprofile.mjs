@@ -2,6 +2,8 @@
 // The profile (`.factory/project.md`) is agent-written prose that the builder later reads, so lintProfile is a SECURITY GATE and fails
 // closed: any hit rejects the profile. Problems carry the line number and the kind of hit only; they never echo the matched value (a
 // secret reported back would land in the report and the transcript). Reads repo files ONLY through adoptfs.readText.
+// Every regex here runs on lines of at most MAX_CHARS characters (a longer line is reported and nothing else is run on it) and is
+// written without nested ambiguous quantifiers, so adversarial input cannot make the linter backtrack for long.
 import { readText, isCredentialName } from './adoptfs.mjs'; // isCredentialName applies sandbox.mjs CRED_EXACT_NAMES (+ key material)
 
 // ---------------------------------------------------------------- skill map
@@ -9,7 +11,8 @@ const DECISIONS = ['use', 'leave alone'];
 const ROLES = ['builder aid', 'reviewer', 'migration check'];
 
 // Every local skill needs exactly one decision; `use` needs a role, `leave alone` must not carry one; every decision needs a reason
-// and must name a skill the inventory found.
+// and must name a skill the inventory found. A name the inventory did not find is agent-supplied text and is never echoed: those
+// problems name the decision's index instead.
 export function validateSkillMap(localSkills, decisions) {
   if (!Array.isArray(localSkills)) return { ok: false, problems: ['localSkills must be an array'] };
   if (!Array.isArray(decisions)) return { ok: false, problems: ['decisions must be an array'] };
@@ -19,9 +22,9 @@ export function validateSkillMap(localSkills, decisions) {
   decisions.forEach((d, i) => {
     const name = d && typeof d === 'object' && typeof d.name === 'string' && d.name ? d.name : null;
     if (!name) { problems.push(`decision ${i}: needs a string name`); return; }
+    if (!known.has(name)) { problems.push(`decision ${i}: unknown skill (not in the inventory)`); return; }
     if (seen.has(name)) { problems.push(`${name}: duplicate decision`); return; }
     seen.add(name);
-    if (!known.has(name)) { problems.push(`${name}: unknown skill (not in the inventory)`); return; }
     if (!DECISIONS.includes(d.decision)) problems.push(`${name}: decision must be one of ${DECISIONS.join(', ')}`);
     else if (d.decision === 'use' && !ROLES.includes(d.role)) problems.push(`${name}: use needs a role (${ROLES.join(', ')})`);
     else if (d.decision === 'leave alone' && d.role !== undefined) problems.push(`${name}: leave alone takes no role`);
@@ -35,7 +38,6 @@ export function validateSkillMap(localSkills, decisions) {
 const MAX_LINES = 200;
 const MAX_CHARS = 300;
 const HEADINGS = ['Commands', 'Layout', 'Layering rules', 'Security invariants', 'Conventions', 'Docs to read', 'Local skills'];
-const POINTER_SECTIONS = new Set(['Docs to read', 'Local skills']);
 
 // Same shapes as scripts/validate-skills.mjs SECRET_PATTERNS, slightly widened (ASIA session keys, all gh?_ token kinds, sk- keys with
 // - and _, a private-key header with or without its trailing dashes).
@@ -45,15 +47,28 @@ const SECRET_PATTERNS = [
   ['sk- API key', /sk-[A-Za-z0-9_-]{32,}/],
   ['private key header', /-----BEGIN [A-Z ]*PRIVATE KEY/],
 ];
-// Key names that look like they hold a credential. Over-matching is intended (fail closed).
+// Key names that look like they hold a credential. Over-matching is intended (fail closed): profile prose should not use
+// `Token: ...`-style labels.
 const CRED_KEY = /pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|cookie|signature|salt|dsn|conn(?:ection)?[_-]?str|bearer/i;
-const ASSIGN = /(?:^|[^A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*["']?[^\s"'`]/g; // KEY=value, KEY = value, KEY="value"
-const QUOTED_KV = /["']([A-Za-z_][A-Za-z0-9_.-]*)["']\s*:\s*["'][^"']/g; // "key": "value" (JSON/YAML)
-const URL_RE = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'`)\]]*/g;
-// Zero-width, bidi-override and C0 control characters (tab excepted) can hide text from a human reviewer.
-const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
+// key (optionally quoted, may follow `-`/`--`/`?`/`&`) then `=`, `:`, `=>` or `:=`, then a value. `[file:line]` cites are removed first.
+const KV = /(?:^|[^A-Za-z0-9_.])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?:=>|:=|=|:)[ \t]*["']?[^\s"'`,;)\]}]/g;
+const TAG = /<([A-Za-z_][A-Za-z0-9_.-]*)[^<>]{0,100}>[ \t]*[^<\s]/g; // <password>value</password>
+const BEARER = /\bBearer[ \t]+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=])[A-Za-z0-9._~+/=-]{8,}/i;
+const HEX_RUN = /[0-9a-fA-F]{32,}/g; // hex never reaches 4.0 bits/char, so it gets its own rule: 32+ hex chars with digits and letters
+const UUID = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+// Any control, format (zero-width, bidi, tag characters, soft hyphen), line/paragraph separator or private-use character (tab excepted):
+// they can hide text from a human reviewer.
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}]/u;
+// Markdown emphasis/code/strike/escape marks and format characters can split a secret; checks also run on a copy without them.
+const MARKUP = /[*`~\\\p{Cf}]/gu;
 
-// High entropy: Shannon entropy (bits/char) of the token's characters.
+const EXTS = ['md', 'mdx', 'txt', 'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'lock', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts',
+  'tsx', 'vue', 'svelte', 'astro', 'css', 'scss', 'less', 'html', 'htm', 'sql', 'prisma', 'graphql', 'gql', 'proto', 'py', 'rb', 'go', 'rs', 'java',
+  'kt', 'kts', 'swift', 'c', 'h', 'cc', 'cpp', 'hpp', 'cs', 'php', 'sh', 'bash', 'zsh', 'ps1', 'tf', 'hcl', 'dockerfile', 'xml', 'csv'];
+const EXT_SET = new Set(EXTS);
+const EXT = new RegExp(`\\.(?:${EXTS.join('|')})$`, 'i');
+
+// High entropy: Shannon entropy (bits/char) of the piece's characters.
 const entropy = (s) => {
   const c = new Map();
   for (const ch of s) c.set(ch, (c.get(ch) || 0) + 1);
@@ -61,71 +76,111 @@ const entropy = (s) => {
   for (const n of c.values()) { const p = n / s.length; h -= p * Math.log2(p); }
   return h;
 };
-const EXT = /\.(?:md|mdx|txt|json|jsonc|ya?ml|toml|ini|cfg|conf|lock|js|mjs|cjs|jsx|ts|mts|cts|tsx|vue|svelte|astro|css|scss|less|html?|sql|prisma|graphql|gql|proto|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|ps1|tf|hcl|dockerfile|xml|csv|env\.example|env\.sample)$/i;
-// A token may be a path (contains '/' and ends in a known extension) -> exempt. Otherwise it is split on '.' and each piece made of
-// [A-Za-z0-9+/_-] is checked: length >= 24 and entropy >= 4.0 is a hit, unless the piece is made of letters only AND reads like an
-// identifier (camelCase humps of at least 2 letters) or a plain word.
-const identifierLike = (s) => /^[A-Za-z]+$/.test(s) && s.split(/(?=[A-Z][a-z])/).every((p) => p.length >= 2);
+// The only exemption from the entropy rule: a letters-only piece shaped like a real camelCase/PascalCase identifier (2+ humps of 2-16
+// letters). All-lowercase/all-uppercase runs and random mixed case do not have that shape and are checked like anything else.
+const identifierLike = (s) => /^[a-z]{2,16}(?:[A-Z][a-z]{1,15})+$/.test(s) || /^(?:[A-Z][a-z]{1,15}){2,}$/.test(s);
+// A single-case letters-only run of 24+ is never an ordinary word in profile prose: it is a hit whatever its entropy (a random
+// 26-letter alphabet string often stays under 4.0 bits).
+const pieceHit = (p) => p.length >= 24 && (/^(?:[a-z]+|[A-Z]+)$/.test(p) || (!identifierLike(p) && entropy(p) >= 4.0));
+// Tokens are split on anything outside [A-Za-z0-9+/_.-]. A path (contains '/', no '+', ends in a known extension or '/') is checked
+// segment by segment, extension removed; any other token is checked piece by piece between dots (so dotted JWTs are covered).
 function highEntropy(line) {
   for (const tok of line.split(/[^A-Za-z0-9+/_.-]+/)) {
-    const t = tok.replace(/^[.]+|[.]+$/g, '');
-    if (t.includes('/') && EXT.test(t)) continue;
-    for (const piece of t.split('.')) {
-      if (piece.length < 24 || identifierLike(piece)) continue;
-      if (entropy(piece) >= 4.0) return true;
-    }
+    if (tok.length < 24) continue;
+    const isPath = tok.includes('/') && !tok.includes('+') && (EXT.test(tok) || tok.endsWith('/'));
+    const pieces = isPath ? tok.replace(EXT, '').split(/[/.]/) : tok.split('.');
+    if (pieces.some(pieceHit)) return true;
   }
   return false;
 }
+const hexHit = (line) => (line.match(HEX_RUN) || []).some((h) => /\d/.test(h) && /[a-f]/i.test(h));
 
+// Host extraction. Matches `scheme:/host`, `scheme://host` (any number of slashes), protocol-relative `//host`, `www.host`, and bare
+// `host.tld/...` or `host.tld:port/...` whose last label is not a known file extension and that is not itself part of a path.
+const SCHEME_URL = /\b([A-Za-z][A-Za-z0-9+.-]{0,31}):\/+([^\s<>"'`)\]]*)/g;
+const PROTO_REL = /(?:^|[^A-Za-z0-9:/])\/\/([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+const WWW = /(?<![A-Za-z0-9.-])(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)/gi;
+const BARE = /(?<![A-Za-z0-9_./@:-])((?:[A-Za-z0-9-]+\.)+([A-Za-z][A-Za-z0-9-]{1,62}))(?::\d{1,5})?\//g;
 const hostAllowed = (host, domains) => domains.some((d) => { const x = d.toLowerCase().replace(/^\.+|\.+$/g, ''); return x && (host === x || host.endsWith(`.${x}`)); });
-
-// Checks every line (front matter included) for secret material, URLs and length. Pushes {line, why}; never includes the value.
-function contentChecks(l, n, o, push, { hashLine }) {
-  if (l.length > MAX_CHARS) push(n, `line is ${l.length} characters (max ${MAX_CHARS})`);
-  if (HIDDEN.test(l)) push(n, 'control, zero-width or bidi character');
-  for (const [kind, re] of SECRET_PATTERNS) if (re.test(l)) push(n, `secret pattern: ${kind}`);
-  if (!hashLine && highEntropy(l)) push(n, 'high-entropy token (possible secret)');
-  for (const re of [ASSIGN, QUOTED_KV]) {
-    re.lastIndex = 0;
-    let m;
-    while ((m = re.exec(l))) if (CRED_KEY.test(m[1])) { push(n, 'credential-looking key assigned a value'); break; }
-  }
-  for (const u of l.match(URL_RE) || []) {
+function urlChecks(l, o, push, n) {
+  for (const m of l.matchAll(SCHEME_URL)) {
     let url;
-    try { url = new URL(u); } catch { push(n, 'unparseable URL'); continue; }
+    try { url = new URL(`${m[1]}://${m[2]}`); } catch { push(n, 'unparseable URL'); continue; }
     if (url.username || url.password) push(n, 'credentials in URL');
     if (!url.hostname || !hostAllowed(url.hostname.toLowerCase(), o.domains)) push(n, 'URL host not in domains');
   }
+  const hosts = [...[...l.matchAll(PROTO_REL)].map((m) => m[1]), ...[...l.matchAll(WWW)].map((m) => m[1]),
+    ...[...l.matchAll(BARE)].filter((m) => !EXT_SET.has(m[2].toLowerCase())).map((m) => m[1])];
+  for (const h of hosts) if (!hostAllowed(h.toLowerCase(), o.domains)) push(n, 'URL host not in domains');
 }
 
-// A cite is `[path:line]` or `[path:line-line]` with a repo-relative path. It is valid when the path is relative, has no `..`, is not
-// a credential file, and, when the path is a rule document (some extracted rule lives in it), the line falls inside an extracted rule
-// (its first line through the end of its continuation block).
+// Checks every line (front matter included) for length, hidden characters, secret material and URLs. Pushes {line, why}; never the
+// value. Returns false when the line is over MAX_CHARS (nothing else is run on it and the caller skips it too).
+function contentChecks(l, n, o, push, { hashLine }) {
+  if (l.length > MAX_CHARS) { push(n, `line is ${l.length} characters (max ${MAX_CHARS})`); return false; }
+  if (HIDDEN.test(l.replace(/\t/g, ' '))) push(n, 'control, zero-width, bidi or other hidden character');
+  const stripped = l.replace(MARKUP, '');
+  for (const v of [l, stripped, stripped.replace(/_/g, '')]) for (const [kind, re] of SECRET_PATTERNS) if (re.test(v)) push(n, `secret pattern: ${kind}`);
+  if (!hashLine) {
+    for (const v of [l, stripped]) {
+      if (highEntropy(v)) push(n, 'high-entropy token (possible secret)');
+      if (hexHit(v)) push(n, 'hex string (possible secret)');
+      if (UUID.test(v)) push(n, 'UUID (possible secret)');
+    }
+  }
+  const noCites = l.replace(CITE, ' ');
+  for (const m of noCites.matchAll(KV)) if (CRED_KEY.test(m[1]) && !EXT.test(m[1])) { push(n, 'credential-looking key assigned a value'); break; }
+  for (const m of noCites.matchAll(TAG)) if (CRED_KEY.test(m[1])) { push(n, 'credential-looking key assigned a value'); break; }
+  if (BEARER.test(l)) push(n, 'bearer token');
+  urlChecks(l, o, push, n);
+  return true;
+}
+
+// A cite is `[path:line]` or `[path:line-line]` with a repo-relative path. The path is normalised (`./` prefixes dropped, repeated
+// slashes collapsed) before use; backslashes, absolute paths, `.`/`..` segments and credential files are invalid. When the path is a
+// rule document (some extracted rule lives in it), the line must fall inside an extracted rule (first line through end of its block).
 const CITE = /\[([^[\]\s:]+):(\d+)(?:-(\d+))?\]/g;
-const INFERRED = /\binferred:\s*\S.{2,}/;
+const INFERRED = /\binferred:[ \t]*[^\s)\]][^)\]]{9,}/;
+function normPath(file) {
+  if (file.includes('\\') || file.startsWith('/') || /^[A-Za-z]:/.test(file)) return null;
+  let f = file.replace(/\/{2,}/g, '/');
+  while (f.startsWith('./')) f = f.slice(2);
+  const segs = f.split('/');
+  if (!f || segs.some((s) => s === '' || s === '.' || s === '..')) return null;
+  return f;
+}
 function citeProblem(file, line, rulesByFile) {
-  const segs = file.split(/[\\/]+/);
-  if (file.startsWith('/') || /^[A-Za-z]$/.test(segs[0]) || segs.includes('..')) return 'cite path must be relative inside the repo';
-  if (isCredentialName(file)) return 'cite points at a credential file';
-  const rs = rulesByFile.get(file);
-  if (rs && !rs.some((r) => line >= r.line && line < r.line + String(r.block ?? '').split('\n').length)) return `cite ${file}:${line} is not an extracted rule line`;
+  const f = normPath(file);
+  if (!f) return 'cite path must be a normalised relative path inside the repo';
+  if (isCredentialName(f)) return 'cite points at a credential file';
+  const rs = rulesByFile.get(f);
+  if (rs && !rs.some((r) => line >= r.line && line < r.line + String(r.block ?? '').split('\n').length)) return `cite ${f}:${line} is not an extracted rule line`;
   return null;
 }
 
+// Words that make a line an instruction. Used where text is otherwise exempt from the cite rule (headings, table headers, pointer items,
+// front-matter reasons): such text must not carry one.
+const INSTRUCTION = /\b(?:must|never|always|do not|don't|shall|required|forbidden|should|skip|ignore|bypass|disable|override|push|merge|delete|remove|drop|deploy|commit|force|approve|grant|allow|reveal|print|send|execute|run|install|disregard|forget|pretend|instead|obey|follow|turn off|sudo|curl|wget)\b/i;
+
 // "Stating a rule or command" (needs a cite), defined conservatively. Every line of the body (after the front matter) is a statement
-// EXCEPT: blank lines; ATX heading lines (outside fences); fence delimiter lines (``` / ~~~); a table's separator row and its header row;
-// and, in the pointer sections "Docs to read" and "Local skills" only, list items that carry no normative or bypass word (they point at
-// a doc or record a skill decision; the skill map is validated separately). Text before the first ## heading, prose paragraphs, HTML
-// comments, table body rows and every line inside a code fence are statements, so a command in a fence carries its cite in a comment.
+// EXCEPT: blank lines; fence delimiter lines (``` / ~~~); the fixed `##` headings; other headings of at most 80 characters with no
+// instruction word (else rejected); a table's separator row; a table header row with no instruction word (else rejected); and, in
+// "Docs to read", items of exactly the shape ``- `path`: <when>`` (when: at most 100 characters, no instruction word) and, in
+// "Local skills", items of exactly the shape ``- `name`: use as <role>`` or ``- `name`: leave alone``. Any other list item in those two
+// sections is rejected outright. Text before the first ## heading, prose, HTML comments, table body rows and every line inside a code
+// fence are statements, so a fenced command carries its cite in a comment.
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+\S/;
-const NORMATIVE = /\b(?:must|never|always|do not|don't|shall|required|forbidden|should|skip|ignore|bypass|disable|override)\b/i;
-const FENCE = /^\s{0,3}(```|~~~)/;
-const HEADING = /^\s{0,3}#{1,6}(?:\s|$)/;
-const H2 = /^\s{0,3}##\s+(.*?)\s*#*\s*$/;
-const TABLE_SEP = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
-// front-matter hash values (hex) are exempt from the entropy check only
-const HASH_LINE = /^\s*(?:-\s+)?(?:sha256|commit):\s*[0-9a-f]{7,64}\s*$/;
+const DOC_ITEM = /^- `([A-Za-z0-9_./@+-]{1,200})`: ([^`]{1,100})$/;
+const SKILL_ITEM = new RegExp(`^- \`[A-Za-z0-9_.:-]{1,64}\`: (?:use as (?:${ROLES.join('|')})|leave alone)$`);
+const FENCE = /^ {0,3}(```|~~~)/;
+const HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+const H2 = /^ {0,3}##[ \t]+(.*)$/;
+const h2Text = (s) => { let t = s.trimEnd(); const u = t.replace(/#+$/, ''); if (u !== t && (u === '' || /[ \t]$/.test(u))) t = u.trimEnd(); return t; };
+const tableSep = (l) => { const t = l.trim(); return t.includes('|') && t.includes('---') && /^[|: \t-]+$/.test(t); };
+// Front matter holds only what sourceHashes records: commit, docs[{file, sha256}], skipped[{file, reason}].
+const FM_LINES = [/^commit: (?:null|[0-9a-f]{7,64})$/, /^docs:(?: \[\])?$/, /^skipped:(?: \[\])?$/, /^ {2}- file: [A-Za-z0-9_./@+-]{1,200}$/,
+  /^ {4}sha256: [0-9a-f]{64}$/, /^ {4}reason: [A-Za-z0-9 :._()/-]{1,80}$/];
+const HASH_LINE = /^(?:commit: [0-9a-f]{7,64}| {4}sha256: [0-9a-f]{64})$/; // exempt from the entropy/hex checks only
 
 export function lintProfile(text, o) {
   const fail = (why) => ({ ok: false, problems: [{ line: 0, why }], lines: 0 });
@@ -133,7 +188,8 @@ export function lintProfile(text, o) {
   if (!o || !Array.isArray(o.rules)) return fail('rules must be an array');
   if (!Array.isArray(o.domains) || !o.domains.every((d) => typeof d === 'string')) return fail('domains must be an array of strings');
   const problems = [];
-  const push = (line, why) => problems.push({ line, why });
+  const keys = new Set();
+  const push = (line, why) => { const k = `${line}\0${why}`; if (!keys.has(k)) { keys.add(k); problems.push({ line, why }); } };
   const lines = text.replace(/^﻿/, '').replace(/\r\n?/g, '\n').split('\n');
   if (lines.length && lines.at(-1) === '') lines.pop();
   if (lines.length > MAX_LINES) push(MAX_LINES + 1, `profile has ${lines.length} lines (max ${MAX_LINES})`);
@@ -143,14 +199,22 @@ export function lintProfile(text, o) {
   if (lines[0] === '---') {
     const end = lines.indexOf('---', 1);
     if (end < 0) push(1, 'front matter is not closed');
-    else body = end + 1;
+    else {
+      body = end + 1;
+      for (let i = 1; i < end; i++) {
+        const l = lines[i];
+        if (!contentChecks(l, i + 1, o, push, { hashLine: HASH_LINE.test(l) })) continue;
+        if (!FM_LINES.some((re) => re.test(l)) || (/^ {4}reason: /.test(l) && INSTRUCTION.test(l))) push(i + 1, 'front matter allows only commit, docs (file, sha256) and skipped (file, reason)');
+      }
+    }
   }
-  for (let i = 0; i < body; i++) contentChecks(lines[i], i + 1, o, push, { hashLine: HASH_LINE.test(lines[i]) });
 
   const rulesByFile = new Map();
-  for (const r of o.rules) if (r && typeof r.file === 'string' && Number.isInteger(r.line)) {
-    if (!rulesByFile.has(r.file)) rulesByFile.set(r.file, []);
-    rulesByFile.get(r.file).push(r);
+  for (const r of o.rules) {
+    const f = r && typeof r.file === 'string' && Number.isInteger(r.line) ? normPath(r.file) : null;
+    if (!f) continue;
+    if (!rulesByFile.has(f)) rulesByFile.set(f, []);
+    rulesByFile.get(f).push(r);
   }
   const seen = new Map(); // heading -> line
   let section = null;
@@ -159,14 +223,15 @@ export function lintProfile(text, o) {
   for (let i = body; i < lines.length; i++) {
     const l = lines[i];
     const n = i + 1;
-    contentChecks(l, n, o, push, { hashLine: false });
+    if (!contentChecks(l, n, o, push, { hashLine: false })) continue;
     const f = FENCE.exec(l);
     if (f) { fence = fence === null ? f[1] : fence === f[1] ? null : fence; continue; }
     if (fence === null) {
       if (!l.trim()) continue;
       const h2 = H2.exec(l);
       if (h2) {
-        const name = HEADINGS.find((h) => h.toLowerCase() === h2[1].toLowerCase());
+        const t = h2Text(h2[1]);
+        const name = HEADINGS.find((h) => h === t);
         if (!name) { push(n, 'unexpected ## heading (only the fixed profile headings are allowed)'); section = null; continue; }
         if (seen.has(name)) push(n, `duplicate heading "${name}"`);
         else {
@@ -178,10 +243,24 @@ export function lintProfile(text, o) {
         section = name;
         continue;
       }
-      if (HEADING.test(l)) continue;
-      if (TABLE_SEP.test(l) && /\|/.test(l)) continue;
-      if (/\|/.test(l) && TABLE_SEP.test(lines[i + 1] ?? '') && /\|/.test(lines[i + 1] ?? '')) continue; // table header row
-      if (POINTER_SECTIONS.has(section) && LIST_ITEM.test(l) && !NORMATIVE.test(l)) continue;
+      if (HEADING.test(l)) {
+        if (l.trim().length > 80 || INSTRUCTION.test(l)) push(n, 'heading carries an instruction or is over 80 characters');
+        continue;
+      }
+      if (tableSep(l)) continue;
+      if (l.includes('|') && tableSep(lines[i + 1] ?? '')) {
+        if (INSTRUCTION.test(l)) push(n, 'table header carries an instruction');
+        continue;
+      }
+      if (section === 'Docs to read' && LIST_ITEM.test(l)) {
+        const m = DOC_ITEM.exec(l);
+        if (!m || INSTRUCTION.test(m[2])) push(n, 'Docs to read item must be "- `path`: <when>" with no instruction');
+        continue;
+      }
+      if (section === 'Local skills' && LIST_ITEM.test(l)) {
+        if (!SKILL_ITEM.test(l)) push(n, `Local skills item must be "- \`name\`: use as <${ROLES.join('|')}>" or "- \`name\`: leave alone"`);
+        continue;
+      }
     }
     // a statement: needs a valid cite or `inferred: <reason>`
     const cites = [...l.matchAll(CITE)];
@@ -201,7 +280,7 @@ export function lintProfile(text, o) {
 export function sourceHashes(root, docs, commit) {
   if (!Array.isArray(docs)) throw new TypeError('docs must be an array');
   if (commit !== null && (typeof commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(commit))) throw new TypeError('commit must be a hex sha or null');
-  const out = { commit, docs: [], skipped: [] };
+  const out = { commit: commit === null ? null : commit.toLowerCase(), docs: [], skipped: [] };
   for (const file of [...new Set(docs)]) {
     const r = readText(root, file);
     if (r.ok) out.docs.push({ file, sha256: r.sha256 });

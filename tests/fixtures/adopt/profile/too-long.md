@@ -30,16 +30,6 @@ pnpm --filter api test  # [package.json:9]
 
 - File names are kebab-case; React components export one default (inferred: every file under apps/web/src/components follows this)
 - The helper `normalizeIncomingRequestHeaders` is the only place headers are parsed [apps/api/src/http/headers.ts:3]
-
-## Docs to read
-
-- `docs/architecture.md`: before touching more than one package
-- `docs/adr/0003-rls.md`: before adding a table
-
-## Local skills
-
-- `db-migrate`: use as migration check
-- `ui-polish`: leave alone
 - Filler line 1 stays cited [README.md:1]
 - Filler line 2 stays cited [README.md:2]
 - Filler line 3 stays cited [README.md:3]
@@ -199,3 +189,13 @@ pnpm --filter api test  # [package.json:9]
 - Filler line 157 stays cited [README.md:157]
 - Filler line 158 stays cited [README.md:158]
 - Filler line 159 stays cited [README.md:159]
+
+## Docs to read
+
+- `docs/architecture.md`: before touching more than one package
+- `docs/adr/0003-rls.md`: before adding a table
+
+## Local skills
+
+- `db-migrate`: use as migration check
+- `ui-polish`: leave alone
