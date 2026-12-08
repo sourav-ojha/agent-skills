@@ -156,16 +156,16 @@ test('signal path: the driver pid and run ids are known while it runs; SIGINT ki
   while (state.runIds.size === 0) { if (Date.now() - t0 > 10000) throw new Error('no run id while the driver runs'); await new Promise((r) => setTimeout(r, 20)); }
   assert.ok(Number.isInteger(state.current) && state.current > 1, 'the driver pid is set while it runs');
   const cleaned = []; const codes = [];
-  const handler = S.makeSignalCleanup({ state, clean: async (ids) => { cleaned.push(ids); }, exit: (c) => codes.push(c), err: () => {} });
+  const handler = S.makeSignalCleanup({ state, clean: async (ids) => { cleaned.push(ids); }, exit: (c) => codes.push(c), err: () => {}, pauseMs: 1 });
   const onInt = handler('SIGINT');
   await Promise.all([onInt(), onInt()]); // a second Ctrl-C while cleaning does nothing
   const d = await run;
   assert.equal(d.outcome, 'exit:SIGKILL', 'the driver was killed by the signal path');
-  assert.deepEqual(cleaned, [['v-soak1']]);
+  assert.deepEqual(cleaned, [['v-soak1'], ['v-soak1']], 'two passes (the second after a pause)');
   assert.deepEqual(codes, [130]);
   assert.equal(state.current, null, 'cleared when the driver exits');
   assert.deepEqual(d.info.filter((x) => x.port).map((x) => x.port), [41234]);
-  const term = S.makeSignalCleanup({ state: S.soakState(), clean: async () => {}, exit: (c) => codes.push(c), err: () => {} });
+  const term = S.makeSignalCleanup({ state: S.soakState(), clean: async () => {}, exit: (c) => codes.push(c), err: () => {}, pauseMs: 1 });
   await term('SIGTERM')();
   assert.deepEqual(codes, [130, 143]);
 });
@@ -190,4 +190,29 @@ test('leftover probes: a failed docker ps, docker volume ls, ps or late docker p
   const L2 = { containers: ['abc123 v-soak1 Up'] };
   S.lateContainers(L2, () => ({ code: 0, out: ['abc123', 'def456'], err: '' }));
   assert.deepEqual(L2.containers, ['abc123 v-soak1 Up', 'def456 (appeared after the sweep)']);
+});
+
+// Final review m-1: the signal path raises a stop flag the main loop checks before each driver and each sweep, and its second
+// cleanup pass re-reads the run ids and the live driver (one that appeared during the first pass is killed and cleaned too).
+test('signal path m-1: stop flag set first; the second pass re-reads run ids and re-kills a new driver; finalize once; loop guard', async () => {
+  const state = S.soakState();
+  state.current = 4242; state.runIds.add('v-a');
+  const killed = []; const cleaned = []; const order = [];
+  const h = S.makeSignalCleanup({
+    state, err: () => {}, pauseMs: 1,
+    kill: (pid) => killed.push(pid),
+    clean: async (ids) => {
+      order.push(`clean ${state.stopping}`);
+      cleaned.push(ids);
+      if (cleaned.length === 1) { state.current = 4343; state.runIds.add('v-b'); } // the loop raced one more driver in
+    },
+    finalize: async () => order.push('finalize'),
+    exit: (c) => order.push(`exit ${c}`),
+  });
+  await h('SIGINT')();
+  assert.deepEqual(killed, [4242, 4343]);
+  assert.deepEqual(cleaned, [['v-a'], ['v-a', 'v-b']]);
+  assert.deepEqual(order, ['clean true', 'clean true', 'finalize', 'exit 130']);
+  assert.equal(S.shouldContinue(state), false);
+  assert.equal(S.shouldContinue(S.soakState()), true);
 });

@@ -261,25 +261,36 @@ function makeWorld(fixture) {
 const ipcsCount = (run = spawnSync) => { const r = run('/usr/bin/ipcs', ['-a'], { encoding: 'utf8' }); return (r.stdout || '').split('\n').filter((l) => /^[mqs]\s/.test(l)).length; };
 const lsDir = (d) => { try { return fs.readdirSync(d); } catch (e) { if (e.code === 'ENOENT') return []; throw e; } };
 
-// What the signal path must know while an iteration runs: the live driver's pid and every run id it has announced so far.
-export const soakState = () => ({ current: null, runIds: new Set() });
+// What the signal path must know while an iteration runs: the live driver's pid, every run id it has announced so far, and the
+// stop flag the main loop checks before it starts a driver or a sweep.
+export const soakState = () => ({ current: null, runIds: new Set(), stopping: false });
+export const shouldContinue = (state) => !state.stopping;
 // driveOnce hooks that keep a soakState current: the pid from the spawn (cleared at exit), each run id as its INFO line arrives.
 export const trackDriver = (state) => ({
   onStart: (pid) => { state.current = pid; },
   onExit: () => { state.current = null; },
   onRunId: (id) => { state.runIds.add(id); },
 });
-// SIGINT / SIGTERM: SIGKILL the live driver (otherwise it keeps creating containers, or spins in its kill-point block, against a
-// FACTORY_HOME that is being removed), then clean every run id seen so far, the running iteration's included. Runs once (a second
-// Ctrl-C while cleaning is ignored); exits 130 (SIGINT) or 143 (SIGTERM).
-export function makeSignalCleanup({ state, clean, exit = (c) => process.exit(c), kill = (pid, sg) => process.kill(pid, sg), err = (m) => process.stderr.write(m) }) {
+// SIGINT / SIGTERM: raise the stop flag (the loop starts no new driver or sweep), SIGKILL the live driver (otherwise it keeps
+// creating containers, or spins in its kill-point block, against a FACTORY_HOME that is being removed) and clean every run id seen
+// so far, the running iteration's included. Then, after a pause (a docker client the killed driver had in flight may still create
+// a container, and the loop may have raced one more driver in), a second pass that re-reads the live driver and the run ids. Then
+// finalize (remove the soak's home). Runs once (a second Ctrl-C while cleaning is ignored); exits 130 (SIGINT) or 143 (SIGTERM).
+export function makeSignalCleanup({ state, clean, finalize = async () => {}, pauseMs = 1500, exit = (c) => process.exit(c), kill = (pid, sg) => process.kill(pid, sg), err = (m) => process.stderr.write(m) }) {
   let busy = false;
+  const pass = async () => {
+    if (state.current) { try { kill(state.current, 'SIGKILL'); } catch { /* gone */ } }
+    try { await clean([...state.runIds]); } catch (e) { err(`infra-soak: cleanup: ${e.message}\n`); }
+  };
   return (sg) => async () => {
     if (busy) return;
     busy = true;
+    state.stopping = true;
     err(`infra-soak: ${sg}: cleaning up\n`);
-    if (state.current) { try { kill(state.current, 'SIGKILL'); } catch { /* gone */ } }
-    try { await clean([...state.runIds]); } catch (e) { err(`infra-soak: cleanup: ${e.message}\n`); }
+    await pass();
+    await new Promise((r) => setTimeout(r, pauseMs));
+    await pass();
+    try { await finalize(); } catch (e) { err(`infra-soak: cleanup: ${e.message}\n`); }
     exit(sg === 'SIGTERM' ? 143 : 130);
   };
 }
@@ -423,24 +434,21 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
   const state = soakState(); // every run id announced so far (all iterations) and the live driver's pid
   const onSignal = makeSignalCleanup({
     state, err,
-    clean: async (ids) => {
-      await forceClean({ w, runIds: ids, VF });
-      // a docker client the killed driver had in flight may still create a container: one more pass after a pause
-      await new Promise((r) => setTimeout(r, 1500));
-      await forceClean({ w, runIds: ids, VF });
-      fs.rmSync(w.root, { recursive: true, force: true });
-    },
+    clean: async (ids) => { await forceClean({ w, runIds: ids, VF }); },
+    finalize: async () => { fs.rmSync(w.root, { recursive: true, force: true }); },
   });
   const handlers = ['SIGINT', 'SIGTERM'].map((sg) => [sg, onSignal(sg)]);
   for (const [sg, h] of handlers) process.on(sg, h);
   log(`infra-soak: ${args.runs} runs, FACTORY_HOME ${w.fh} (${Buffer.byteLength(w.fh)} bytes)\n${HEADER}\n`);
   try {
     for (let i = args.from - 1; i < args.from - 1 + args.runs; i++) {
+      if (!shouldContinue(state)) break; // a signal: the cleanup owns the home now
       const target = killPlan(i);
       const spec = { fixture, fh: w.fh, clone: w.clone, sha: w.sha, feature: `FEATURE-${i + 1}`, target };
       const d = await driveOnce(spec, env, trackDriver(state));
       const runIds = d.info.filter((x) => x.runId).map((x) => x.runId);
       const ports = [...new Set(d.info.filter((x) => Number.isInteger(x.port) && x.port > 0).map((x) => x.port))];
+      if (!shouldContinue(state)) break;
       const sw = sweepOnce({ fixture, fh: w.fh, clone: w.clone }, env);
       const leftovers = await inspectLeftovers({ w, ports, runIds, before, VF, PROC, inspectLock });
       if (!sw.ok) leftovers.sweep_refusal.push(`sweep failed: ${sw.error}`);
@@ -467,6 +475,7 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
   log(`leftovers by class (iterations): ${CLASSES.map((c) => `${c} ${s.leftovers[c]}`).join(', ')}\n`);
   log(`kill coverage (enter/mid/exit): ${PHASES.map((p) => `${p} ${POINTS.map((x) => s.coverage[p][x]).join('/')}`).join(', ')}\n`);
   if (args.out) fs.writeFileSync(args.out, `${JSON.stringify({ summary: s, rows }, null, 2)}\n`);
+  if (!shouldContinue(state)) { log('result: INTERRUPTED (the signal cleanup removes this soak\'s objects)\n'); return 1; }
   log(s.clean ? 'result: CLEAN (0 leftovers)\n' : 'result: LEFTOVERS OR UNDELIVERED KILLS (see above)\n');
   return s.clean ? 0 : 1;
 }
