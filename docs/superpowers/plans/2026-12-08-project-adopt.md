@@ -147,7 +147,7 @@ Failure modes the spec implies but does not spell out, each pinned by a test in 
 **Interfaces:**
 - Consumes: `readText` (Task 2), `Inventory.ruleDocs`.
 - Produces:
-  - `type Rule = {id: string /*e.g. "AI_RULES.md#12"*/, n: number|null, text: string, file: string, line: number, sha256: string /*of text*/}`
+  - `type Rule = {id: string /*"<file>#<n>"; when a number repeats in one file every occurrence is "<file>#<n>@<line>"; unnumbered rules are "<file>@<line>"*/, n: number|null, text: string, file: string, line: number, sha256: string /*of text*/}`
   - `extractRules(root: string, docs: string[]): {rules: Rule[], imperatives: {file: string, line: number, text: string}[]}` — numbered list items, numbered headings and `Rule N`/`RN` style lines; `line` is the 1-based line of the rule in the original file; duplicates keep both with distinct ids; `imperatives` collects lines addressed to "agents"/"Claude"/"AI" with an instruction verb, for quoting in the report.
   - `type Classified = {id: string, class: 'mechanical'|'scenario-checkable'|'judgement', reason: string, gate?: {kind: 'eslint'|'grep'|'test'|'other', file: string, summary: string}}`
   - `validateRules(root: string, rules: Rule[], classified: Classified[]): {ok: boolean, problems: string[], unclassified: Rule[]}` — every `classified.id` must exist, each cited line must still hold the rule text (hash check), classes are in the enum, a `mechanical` item needs a `gate`, ids are unique; rules with no entry go to `unclassified` (listed, not an error).
