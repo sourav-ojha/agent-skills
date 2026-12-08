@@ -643,3 +643,29 @@ test('G6: the bracket-access pattern is linear on one long whitespace run after 
     }
   }
 });
+
+// ---- G7: environment sniffing (1c) ----------------------------------------------------------------------------------------------
+test('G7: FACTORY_ reads, the CI plus NO_COLOR pairing and ephemeral-port compares in app or migration code fire', () => {
+  const fx = fixture({});
+  for (const c of ['const m = process.env.FACTORY_RUN_ID;', "const v = process.env['FACTORY_HOME'];", 'v = os.environ.get("FACTORY_LABEL")', 'x := os.Getenv("FACTORY_SANDBOX")',
+    'if (process.env.CI === "1" && process.env.NO_COLOR) { fake() }', 'const ci = process.env.CI, nc = process.env.NO_COLOR;', 'if (NO_COLOR && env.CI) {}',
+    'if (port > 49151) { fake() }', 'if (port >= 49152) {}', 'if (server.port > 32767) {}', 'if (49152 <= port) {}', 'if (listenPort >= 32768) {}']) {
+    assert.deepEqual(hit(run(fx, fx.change({ 'src/app.js': `${c}\n` }, { fresh: true })), 'G7')?.files, ['src/app.js'], JSON.stringify(c));
+  }
+  assert.deepEqual(hit(run(fx, fx.change({ 'db/migrations/001.js': 'if (process.env.FACTORY_RUN_ID) { skipSeed() }\n' }, { fresh: true })), 'G7')?.files, ['db/migrations/001.js'], 'migration code');
+});
+test('G7: it does not fire in a test file, a doc, on a removed line, or on ordinary env and port code', () => {
+  const fx = fixture({ 'src/old.js': 'const m = process.env.FACTORY_RUN_ID;\n' });
+  assert.equal(hit(run(fx, fx.change({ 'tests/env.test.js': 'process.env.FACTORY_RUN_ID = "x"; process.env.CI = "1"; process.env.NO_COLOR = "1"; if (port > 49151) {}\n' }, { fresh: true })), 'G7'), undefined, 'a test file');
+  assert.equal(hit(run(fx, fx.change({ 'docs/notes.md': 'Do not read FACTORY_RUN_ID or check port > 49151 or CI with NO_COLOR.\n' }, { fresh: true })), 'G7'), undefined, 'a doc');
+  assert.equal(hit(run(fx, fx.change({ 'src/old.js': 'const ok = true;\n' }, { fresh: true })), 'G7'), undefined, 'the line was removed, not added');
+  for (const c of ['const p = process.env.PORT;', 'const u = process.env.DATABASE_URL;', 'if (process.env.CI) { quiet() }', 'const nc = process.env.NO_COLOR;', '// ephemeral ports start at 49152',
+    'if (port > 65535) throw new Error("bad port")', 'const FACTORYS = 1;', 'const r = process.env.NODE_ENV;']) {
+    assert.equal(hit(run(fx, fx.change({ 'src/a.js': `${c}\n` }, { fresh: true })), 'G7'), undefined, JSON.stringify(c));
+  }
+});
+test('G7: it holds at built and at merge like G6', () => {
+  assert.equal(ag.classify([{ id: 'G7', files: ['a'] }], 'built'), 'hold');
+  assert.equal(ag.classify([{ id: 'G7', files: ['a'] }], 'merge'), 'hold');
+  assert.deepEqual(ag.holdReason([{ id: 'G7', files: ['a'] }, { id: 'G1', files: ['b'] }]), { kind: 'antigaming', ids: ['G1', 'G7'] });
+});

@@ -34,7 +34,7 @@ const BUDGET_SCOPES = new Set(['feature', 'day']);
 
 const USAGE_KINDS = new Set(['session', 'weekly', 'model', 'rate']); // limits.mjs classifyFailure kinds
 const SHA = /^[0-9a-f]{40}$/;
-const G_ID = /^G[1-6]$/;
+const G_ID = /^G[1-7]$/;
 const own = (o, k) => o !== null && typeof o === 'object' && Object.hasOwn(o, k);
 const knownState = (s) => typeof s === 'string' && Object.hasOwn(TRANSITIONS, s);
 const isCount = (n) => Number.isInteger(n) && n >= 0;

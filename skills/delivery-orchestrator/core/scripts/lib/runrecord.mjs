@@ -88,7 +88,7 @@ const scrub = (s) => (s == null ? null : String(s).split(':')[0].replace(/https?
 const count = (v) => (Number.isInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER ? v : 0);
 const SHA = /^[0-9a-f]{40}$/;
 const CRIT = /^(AC|EC|ER)-[1-9]\d{0,3}$/;
-const GID = /^G[1-6]$/;
+const GID = /^G[1-7]$/;
 const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
 const ROLES = ['builder', 'author', 'evaluator'];
 const idList = (v, re, max) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && re.test(x)))].sort().slice(0, max) : []);

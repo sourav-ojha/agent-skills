@@ -286,7 +286,7 @@ Per failed or flaky scenario: `<covers IDs>: an endpoint returned an unexpected 
 
 On a pass the driver re-reads the stored verdict, checks the PR head is still that sha, posts commit status `factory/verified` = `success` (description "Hidden verification scenarios passed on this commit"), confirms it is visible, and adds `Verified: N/N scenarios at <short sha>` to the PR body. Branch protection must require this status, so a merge by any other route is refused by GitHub. **A plain commit status can be posted by anyone with status write access**, the builder's shell included if it had a token; only a required check bound to an expected source (a GitHub App) prevents that. The verdict file, re-checked by `deliver merge`, is the real authority.
 
-## Anti-gaming checks (G1-G6)
+## Anti-gaming checks (G1-G7)
 
 Computed from `git diff` between the merge base of `origin/<base>` and the head (no code executed, added lines only): by the driver at built, on the built head, and again by `deliver merge` on the PR head, which must equal `ci_sha` (the commit CI and verification ran on).
 
@@ -298,6 +298,10 @@ Computed from `git diff` between the merge base of `origin/<base>` and the head 
 | G4 | protected files: test, build and workspace config; in `package.json`, the scripts the configured test commands can reach, lifecycle scripts, test-runner and workspace keys, non-registry dependency specifiers; CI config, `.product/delivery.json`, the Claude Code project folder `.claude`, `.mcp.json`, agent memory files (any case), `.gitattributes`, `.gitmodules`, git hook managers, `__mocks__/` and `patches/` folders, committed dependencies (`node_modules/`, `vendor/`), `go.mod` replaces | PR opened, then held | hold |
 | G5 | a spec's criteria, edge-case, failure or HTTP-contract text changed (any spec on the base, plus this one) | PR opened, then held | hold |
 | G6 | browser sniffing in non-test, non-doc code: `navigator.webdriver` (also bracket access), `HeadlessChrome`, `__playwright`, `__pwInitScripts`, `cdc_`, `userAgentData` with `brands` and `headless`, `headless` next to `userAgent` | PR opened, then held at `pr_open` | hold |
+
+| G7 | environment sniffing in non-test, non-doc app or migration code: a `FACTORY_*` variable read (`env`, `environ`, `getenv` and similar before `FACTORY_`), `CI` next to `NO_COLOR`, an ephemeral-port compare (`port` against 49151, 49152, 32767 or 32768) | PR opened, then held at `pr_open` | hold |
+
+G7 catches code that detects the verification sandbox to behave differently under it. A plain `process.env.CI`, `PORT` or `DATABASE_URL` read is clean, and so is a number in a comment; a comment that itself reads `port > 49151` still fires. It is a name scan, not a claim to catch a determined builder. A person releases the hold with `deliver retry --note`.
 
 G6 catches a feature that detects a headless browser to show the evaluator a different page. Legitimate uses are rare; a person releases the hold with `deliver retry --note`.
 
