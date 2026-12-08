@@ -1585,7 +1585,7 @@ export async function dockerSweep(ctx) {
   }
   // I-4: a labeled object without the factory.home label cannot be attributed to this FACTORY_HOME, so it is never removed; the run
   // refuses until a person removes it (an older factory version left it, or something else uses the label).
-  if (r.legacy?.length) refuse(`${r.legacy.length} Docker object(s) labeled ${RUN_LABEL} have no factory.home label (${r.legacy.slice(0, 5).join(', ')}): an older factory version or another tool left them, and they are never removed automatically`, `check them with "docker ps -a --filter label=${RUN_LABEL}" (and "docker volume ls --filter label=${RUN_LABEL}"), remove the ones that are leftovers by hand ("docker rm -f -v <id>"), then run again`);
+  if (r.legacy?.length) refuse(`${r.legacy.length} Docker object(s) labeled ${RUN_LABEL} have no factory.home label, or a factory.run value that is not a run id (${r.legacy.slice(0, 5).join(', ')}): an older factory version or another tool left them, and they are never removed automatically`, `check them with "docker ps -a --filter label=${RUN_LABEL}" (and "docker volume ls --filter label=${RUN_LABEL}"), remove the ones that are leftovers by hand ("docker rm -f -v <id>"), then run again`);
 }
 
 export async function cmdRun(ctx) {

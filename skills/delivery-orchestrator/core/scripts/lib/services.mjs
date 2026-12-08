@@ -345,9 +345,9 @@ export async function missingImages({ config, docker } = {}) {
 // ---- startup sweep (spec "Per-run lifecycle" step 1) ----------------------------------------------------------------------------
 // Removes what a dead run left behind: containers (and dangling volumes) carrying the factory.run label whose run is not live per
 // isLive(runId). Only labeled objects are ever listed or touched: other people's containers on this machine are never named to docker.
-// removed: container ids (12 hex) and `volume:<name>`; skipped: live ones, another FACTORY_HOME's (factory.home differs) and label
-// values that are not run ids (left alone); legacy: objects with no factory.home label (an older version, or not made by a driver):
-// never removed, the caller refuses to start until a person removes them.
+// removed: container ids (12 hex) and `volume:<name>`; skipped: live ones, another FACTORY_HOME's (factory.home differs) and
+// unparseable lines (left alone); legacy: objects with no factory.home label, or whose factory.run is not a run id (an older
+// version, or not made by a driver): never removed, the caller refuses to start until a person removes them.
 export async function startupSweep({ docker, isLive, home } = {}) {
   if (typeof docker !== 'function' || typeof isLive !== 'function') throw new Error('startupSweep: docker and isLive required');
   if (typeof home !== 'string' || !HOME_TAG.test(home)) throw new Error('startupSweep: home tag required');
@@ -356,23 +356,29 @@ export async function startupSweep({ docker, isLive, home } = {}) {
   const list = async (argv, what) => {
     const r = await call(docker, argv, {}, { redact, service: null, what });
     if (r.code !== 0) throw new InfraFault(`docker ${what} failed (code ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
-    return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const cols = l.split(' '); return cols.length > 3 ? [cols[0], null, null] : [cols[0], cols[1] ?? '', cols[2] ?? '']; /* single spaces in the format keep an empty label's column; a label value with a space is unattributable (null: skipped) */ });
+    // Each line is a JSON array [name, factory.run, factory.home] (the format quotes every field), so a label value holding spaces,
+    // tabs or quotes cannot shift a column. A line that does not parse to exactly three strings is unattributable: null (skipped).
+    return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+      let v; try { v = JSON.parse(l); } catch { v = null; }
+      return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'string') ? v : [String(l).slice(0, 64), null, null];
+    });
   };
   const removed = []; const skipped = []; const failed = []; const legacy = [];
   const judge = (name, runId, okName, tag) => {
     if (!okName.test(name) || runId === null) { skipped.push(name); return false; }
-    if (!tag) { legacy.push(name); return false; } // no home label: never removed; the caller refuses
-    if (tag !== home) { skipped.push(name); return false; } // another FACTORY_HOME's
-    if (!RUN_ID.test(runId)) { skipped.push(name); return false; } // not something this driver created: leave it
+    if (tag && tag !== home) { skipped.push(name); return false; } // another FACTORY_HOME's
+    // No home label, or a factory.run value this driver never writes (spaces, extra tokens): treated as unlabeled. Never removed;
+    // the caller refuses to start until a person looks at it.
+    if (!tag || !RUN_ID.test(runId)) { legacy.push(name); return false; }
     if (isLive(runId)) { skipped.push(name); return false; }
     return true;
   };
-  for (const [id, runId, tag] of await list(['ps', '-a', '--filter', `label=${LABEL}`, '--format', `{{.ID}} {{.Label "${LABEL}"}} {{.Label "${HOME_LABEL}"}}`], 'ps')) {
+  for (const [id, runId, tag] of await list(['ps', '-a', '--filter', `label=${LABEL}`, '--format', `[{{json .ID}},{{json (.Label "${LABEL}")}},{{json (.Label "${HOME_LABEL}")}}]`], 'ps')) {
     if (!judge(id, runId, CONTAINER_ID, tag)) continue;
     const r = await call(docker, ['rm', '-f', '-v', id], {}, { redact, service: null, what: 'rm' });
     if (r.code === 0 || /No such container/i.test(r.stderr)) removed.push(id); else failed.push(`${short(id)}: ${r.stderr.trim().slice(0, 200)}`);
   }
-  for (const [name, runId, tag] of await list(['volume', 'ls', '--filter', `label=${LABEL}`, '--filter', 'dangling=true', '--format', `{{.Name}} {{.Label "${LABEL}"}} {{.Label "${HOME_LABEL}"}}`], 'volume ls')) {
+  for (const [name, runId, tag] of await list(['volume', 'ls', '--filter', `label=${LABEL}`, '--filter', 'dangling=true', '--format', `[{{json .Name}},{{json (.Label "${LABEL}")}},{{json (.Label "${HOME_LABEL}")}}]`], 'volume ls')) {
     if (!judge(name, runId, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/, tag)) continue;
     const r = await call(docker, ['volume', 'rm', name], {}, { redact, service: null, what: 'volume rm' });
     if (r.code === 0 || /no such volume/i.test(r.stderr)) removed.push(`volume:${name}`); else failed.push(`volume ${name}: ${r.stderr.trim().slice(0, 200)}`);

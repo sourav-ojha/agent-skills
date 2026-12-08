@@ -59,7 +59,11 @@ export function createFakeDocker(inject = {}) {
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
   const fail = (stderr, code = 1) => ({ code, stdout: '', stderr });
   // a Go template subset: {{.ID}} / {{.Name}} and {{.Label "k"}} (empty when absent)
-  const render = (fmt, fields, labels) => String(fmt).replace(/\{\{\.Label "([^"]+)"\}\}/g, (_, k) => labels[k] ?? '').replace(/\{\{\.(\w+)\}\}/g, (_, k) => fields[k] ?? '');
+  // Go-template subset: {{.Field}}, {{.Label "k"}}, and their JSON-quoted forms {{json .Field}} / {{json (.Label "k")}}.
+  const render = (fmt, fields, labels) => String(fmt)
+    .replace(/\{\{json \(\.Label "([^"]+)"\)\}\}/g, (_, k) => JSON.stringify(labels[k] ?? ''))
+    .replace(/\{\{json \.(\w+)\}\}/g, (_, k) => JSON.stringify(fields[k] ?? ''))
+    .replace(/\{\{\.Label "([^"]+)"\}\}/g, (_, k) => labels[k] ?? '').replace(/\{\{\.(\w+)\}\}/g, (_, k) => fields[k] ?? '');
   const find = (ref) => containers.get(ref) || [...containers.values()].find((c) => c.id.startsWith(ref));
 
   const state = () => ({ psql: [], redisCmds: [], pgRoleSettings: 0, pgIsTemplate: false, pgDbExists: false, pgDbOpen: false, pgRolePasswords: {}, aclUsers: new Set() });

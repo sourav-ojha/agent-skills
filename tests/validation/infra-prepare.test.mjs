@@ -80,17 +80,28 @@ test('sweep: a daemon failure is an InfraFault; a removal failure is reported af
   await assert.rejects(svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false }), svc.InfraFault);
   assert.ok(!f.containers.has(b));
 });
-test('sweep: a label value that is not a run id is skipped, never removed', async () => {
+test('sweep: a label value that is not a run id is never removed (listed as legacy, so the run refuses)', async () => {
   const f = createFakeDocker();
   const odd = f.add({ labels: own('../x y') });
   const r = await svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false });
-  assert.deepEqual(r, { removed: [], skipped: [odd.slice(0, 12)], legacy: [] });
-  // a label value with a space cannot shift the columns into this home's tag: skipped
+  assert.deepEqual(r, { removed: [], skipped: [], legacy: [odd.slice(0, 12)] });
+  // a label value with a space cannot shift the columns into this home's tag: another home's, skipped
   const g = createFakeDocker();
   const shifted = g.add({ labels: { 'factory.run': `run-x ${TAG}`, 'factory.home': 'zz' } });
   const r2 = await svc.startupSweep({ home: TAG, docker: g.docker, isLive: () => false });
   assert.deepEqual(r2, { removed: [], skipped: [shifted.slice(0, 12)], legacy: [] });
   assert.ok(f.containers.has(odd));
+});
+
+test('sweep (N-1): a factory.run value with a space and no factory.home is never removed, even if it embeds this home\'s tag', async () => {
+  const f = createFakeDocker();
+  const crafted = f.add({ labels: { 'factory.run': `run-x ${TAG}` } }); // renders like "<id> run-x <tag>" in a space-split format
+  const tabbed = f.add({ labels: { 'factory.run': `run-y\t${TAG}` } });
+  f.volumes.set('v-crafted', { 'factory.run': `run-z ${TAG}` });
+  const r = await svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false });
+  assert.deepEqual(r.removed, []);
+  assert.deepEqual(r.legacy.sort(), [crafted.slice(0, 12), tabbed.slice(0, 12), 'v-crafted'].sort());
+  assert.ok(f.containers.has(crafted) && f.containers.has(tabbed) && f.volumes.has('v-crafted'));
 });
 
 test('sweep (I-4): another FACTORY_HOME\'s objects are skipped; objects without factory.home are listed as legacy and never removed', async () => {
