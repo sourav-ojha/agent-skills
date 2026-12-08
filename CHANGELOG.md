@@ -4,6 +4,10 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added (project-adopt 0.1.0)
+- New skill `project-adopt`: onboards an existing repo onto the delivery factory through delivery-orchestrator's `adopt.mjs` helper. The helper inventories the repo and drafts `.product/delivery.json` under `.factory-adopt/`; the agent classifies the repo's written rules (mechanical with a proposed gate, scenario-checkable, judgement), decides each repo-local skill (`use` with a role, or `leave alone`) and writes a cited builder-only project profile; `adopt finish` validates all three and writes the report with the accept commands. A person runs them; the skill never writes application code or merges the draft. Spec: `docs/factory/specs/phase-1d-project-adopt.md`.
+- `SKILL.md`, references (procedure, rule classification, profile template), Claude Code adapter, `docs/guides/project-adopt.md`, `npm run package:project-adopt`. Phase 1d exit criteria are pending.
+
 ### Added (delivery-orchestrator: UI evaluator, Phase 1b Slice 1; built against fakes, not yet runnable for real)
 - A `ui` scenario kind (`start?`, `viewport?`, `setup?`, `steps`, `expect` with presence strings and `{ "absent": ... }`), a `## UI contract` spec section (also read by feature-intake), the `app.ui` config key, and the keys `verification.session_timeout_s.evaluator`, `verification.max_turns.evaluator`, `verification.model.evaluator` and `budgets.feature.verify_tokens`. `verifiable()` no longer refuses `ui`; the reasons are `needs app.ui` and `needs browser`, and `mixed contracts` covers a CLI contract with an HTTP or UI contract.
 - `evaluator` session role: `claude -p` with built-ins off, one stdio MCP server (`browser`), the prompt on stdin, a tool surface checked from the init event and enforced by killing the session at once, and `core/settings/evaluator.json`. A driver-owned MCP tap (`mcptap.mjs`) sits in front of the browser server: two-way method allowlist, tool allowlist, argument rules (exact origin, screenshot filenames), size caps and a call log written before each response is forwarded.

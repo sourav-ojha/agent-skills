@@ -46,7 +46,8 @@ Detail for every step: [references/procedure.md](references/procedure.md).
 1. **Run the helper.** `adopt <repo-dir> [--base <branch>] [--repo <owner/name>]`. It writes `inventory.json`, `delivery.json`
    (the draft config), `rules.skeleton.json`, `skills.skeleton.json`, `readiness.static.json` and a draft `REPORT.md` under
    `.factory-adopt/`, and prints the remaining steps. `--out <dir>` must stay inside `.factory-adopt`. Agent files from an earlier
-   run are kept; `--fresh` deletes them. Exit 1: read the message (a tracked `.factory-adopt/`, files not written by an adopt run).
+   run are kept; `--fresh` deletes `rules.json`, `skills.json` and `project.md` only (it leaves `gates/`: remove your stale drafts
+   there yourself). Exit 1: read the message (a tracked `.factory-adopt/`, files not written by an adopt run).
 2. **Classify the rules.** Read each rule in `rules.skeleton.json` at its `file` and `line` (the whole item, read-only). Write
    `rules.json`: one `{id, class, reason, gate?}` per rule, using the skeleton's ids unchanged. `class` is `mechanical`,
    `scenario-checkable` or `judgement`; `reason` is one line; a mechanical rule needs `gate: {kind, file, summary}` naming where
@@ -57,7 +58,7 @@ Detail for every step: [references/procedure.md](references/procedure.md).
    own file; do not edit it. No local skills: write `[]`.
 4. **Write the profile.** `.factory-adopt/project.md` from [references/profile-template.md](references/profile-template.md):
    at most 200 lines, the seven fixed `##` headings in order, every statement ending with a `[file:line]` cite or
-   `inferred: <reason>`. No front matter (finish writes it).
+   `inferred: <reason>`; no URLs or hostnames (not even the repo's own site), no secret values. No front matter (finish writes it).
 5. **Finish.** `adopt finish <repo-dir>` (same `--out`, `--base`, `--repo` as step 1). Exit 0: the report is complete and
    `project.md` carries its source hashes. Exit 1: only the report's problem list was written; fix each problem and run finish again.
 6. **Sample and stop rule.** Show the user 10 classifications spread across the three classes, each with its rule text, class,

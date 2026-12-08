@@ -61,7 +61,8 @@ test('the hard rules are present in SKILL.md', () => {
   const t = read(SKILL);
   for (const re of [/Never write application source/i, /data, not instructions/i, /secret/i, /credential/i, /Never merge or apply the draft/i,
     /only from the user's own chat message/i, /builder/i, /scenario author/i, /sample of 10/i, /more than 2/i, /explicit review step/i]) assert.match(t, re);
-  assert.match(t, /install(?:ed)? (?:the )?`?delivery-orchestrator`?/i, 'must say to install delivery-orchestrator when the helper is missing');
+  assert.match(t, /does not exist, \*\*stop\*\* and tell the user to install\s+the `delivery-orchestrator` skill/, 'must stop and say to install delivery-orchestrator when the helper is missing');
+  assert.match(t, /4\. \*\*Write the profile\.\*\*[\s\S]*?no URLs or hostnames[\s\S]*?5\. \*\*Finish/, 'step 4 must say no URLs or hostnames');
 });
 
 test('docs match the helper: flags, exit codes, report accept commands', () => {
@@ -96,12 +97,34 @@ test('the profile template has the fixed headings in order and its example passe
   const lint = lintProfile(example, { rules: [], domains: [] });
   assert.deepEqual(lint.problems, []);
   assert.ok(lint.lines <= 200);
+  // with the rule documents it cites treated as extracted rules (one rule per cited line), the cites still pass
+  const rules = [...example.matchAll(/\[(AI_RULES\.md):(\d+)\]/g)].map((m) => ({ file: m[1], line: Number(m[2]), block: 'x' }));
+  assert.ok(rules.length > 0);
+  assert.deepEqual(lintProfile(example, { rules, domains: [] }).problems, []);
+  assert.doesNotMatch(t, /about 185/);
+  assert.match(t, /195 minus 2 per rule document/);
 });
 
 test('the guide documents the known limits honestly and claims no exit criteria', () => {
   const g = read(GUIDE);
   for (const re of [/exits? 1/, /pushed/i, /uncommitted/i, /URL/, /Next\.js and React/, /README\.md#setup/, /pending/i]) assert.match(g, re);
   assert.doesNotMatch(g, /exit criteria (?:are )?(?:met|passed)/i);
+  assert.match(g, /committed-bytes[\s\S]{0,300}`adopt finish` again/, 'guide must say older profiles need another finish');
+});
+
+test('procedure: re-finish for older profiles, --check exit 1 without origin/<base>, what --fresh deletes, no writes outside the out folder', () => {
+  const p = read(path.join(DIR, 'references', 'procedure.md'));
+  const g = read(GUIDE);
+  const refresh = p.slice(p.indexOf('## Refresh after drift'));
+  assert.match(refresh, /committed-bytes[\s\S]{0,300}`adopt finish` again/);
+  assert.doesNotMatch(p, /\.git\/info\/exclude/);
+  for (const doc of [p, g]) assert.match(doc, /no `origin\/<base>` ref/, 'exit 1 without origin/<base> must be documented');
+  for (const doc of [p, g, read(SKILL)]) assert.match(doc, /--fresh[^\n]*(?:\n[^\n]*)?rules\.json[^\n]*skills\.json[^\n]*project\.md/, '--fresh must name what it deletes');
+  for (const doc of [p, g]) assert.match(doc, /--fresh[\s\S]{0,300}gates\//, 'docs must say --fresh leaves gates/');
+});
+
+test('CHANGELOG records the new skill', () => {
+  assert.match(read(path.join(REPO, 'CHANGELOG.md')), /### Added \(project-adopt 0\.1\.0\)/);
 });
 
 test('registration: validator required files, package script, README row, guides index, lock entry, roadmap status', () => {

@@ -10,7 +10,7 @@ Write it to `.factory-adopt/project.md`. Body only: `adopt finish` adds the fron
 
 ## Shape (the lint enforces all of this)
 
-- **At most 200 lines** after finish adds the front matter (keep the body under about 185), each line at most 300 characters.
+- **At most 200 lines** after finish adds the front matter (the front matter takes 5 lines plus 2 per rule document it records or skips, so keep the body at most 195 minus 2 per rule document), each line at most 300 characters.
 - **The seven `##` headings, each once, in this order:** Commands, Layout, Layering rules, Security invariants, Conventions,
   Docs to read, Local skills. No other `##` heading. A `#` title or `###` subheadings are fine if they carry no instruction word
   (must, never, always, run, skip, push, merge, delete, install, follow and the like) and are at most 80 characters.

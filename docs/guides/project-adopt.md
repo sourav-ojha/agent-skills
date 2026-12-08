@@ -38,9 +38,9 @@ Or in plain words: "adopt this repo for the factory", "draft the delivery config
 |---|---|---|
 | `adopt <repo> [--out D] [--base B] [--repo O/N] [--fresh] [--json]` | inventory, draft, skeletons, static readiness, draft report | 0 ok, 1 error, 2 usage |
 | `adopt finish <repo> [--out D] [--base B] [--repo O/N] [--json]` | validate the agent's files, write the hashed profile and full report | 0 passed, 1 problems, 2 usage |
-| `adopt <repo> --check [--base B] [--json]` | drift of the committed profile on `origin/<base>`; writes nothing | 0 none (or no profile), 1 incomplete, 2 drift |
+| `adopt <repo> --check [--base B] [--json]` | drift of the committed profile on `origin/<base>`; writes nothing | 0 none (or no profile on `origin/<base>`), 1 incomplete (also: no `origin/<base>` ref, no git), 2 drift |
 
-`adopt` is `node <delivery-orchestrator folder>/core/scripts/adopt.mjs`. `--out` must stay inside `.factory-adopt`. `--fresh` deletes earlier agent files. Rule ids are `<file>#<n>`, `<file>#<n>@<line>` for a repeated number, `<file>@<line>` for an unnumbered MUST/NEVER bullet.
+`adopt` is `node <delivery-orchestrator folder>/core/scripts/adopt.mjs`. `--out` must stay inside `.factory-adopt`. `--fresh` deletes the earlier `rules.json`, `skills.json` and `project.md` and nothing else; proposed gate drafts in `.factory-adopt/gates/` stay until the agent (or you) removes them. Rule ids are `<file>#<n>`, `<file>#<n>@<line>` for a repeated number, `<file>@<line>` for an unnumbered MUST/NEVER bullet.
 
 ## After you accept
 - The factory gives the profile to **builder** sessions only, read from `origin/<base>` (never from the feature branch), re-linted, inside a block that says it never overrides the task, the spec or the gates. The scenario author and the evaluator never see it.
@@ -56,6 +56,8 @@ Or in plain words: "adopt this repo for the factory", "draft the delivery config
 ## Limits
 These are known and deliberate (the lint fails closed), or need care from you:
 - **No baseline outside git.** A profile finished outside a git work tree records `commit: null`; `adopt --check` can then never compare scripts and CI jobs and always exits 1 (check incomplete).
+- **No `origin/<base>` ref, no check.** `adopt --check` reads the profile from `origin/<base>`; with no remote, or a remote never fetched, it cannot read it and exits 1 (`ref_missing`), not 0. Fetch first.
+- **Older profiles need one more finish.** A profile finished before the committed-bytes hashing change hashed the working-tree copy of each rule document, so a document with CRLF line endings or non-UTF-8 text shows as `doc-changed` forever. Run `adopt`, then `adopt finish` again, and commit the new `.factory/project.md`.
 - **The recorded commit must be pushed.** finish records `HEAD`. If that commit never reaches `origin`, every other clone reports the drift check as incomplete (exit 1). Finish on a pushed commit, normally the base branch tip.
 - **Uncommitted rule documents are skipped.** finish hashes each rule document as committed at `HEAD`; one with uncommitted edits, or not committed at all, is listed under `skipped` in the front matter and its later changes never show as drift. Commit rule documents before finishing.
 - **No URLs in `project.md`.** The lint runs with no allowed domains, so any URL or hostname fails finish, the repo's own included. Name files instead.
