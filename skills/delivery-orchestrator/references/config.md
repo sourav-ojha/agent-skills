@@ -166,6 +166,8 @@ Environment for the factory driver: `FACTORY_HOME` (default `~/.factory`) holds 
 
 The queue file can be moved with the `DELIVER_QUEUE` environment variable (an absolute path; the folder is created with mode 0700 and a symlinked file or folder is refused). PR body files still live in `.delivery/`.
 
+To draft this file for an existing repo instead of answering the wizard, run `project-adopt` (helper `core/scripts/adopt.mjs`; guide: `docs/guides/project-adopt.md`). It writes a draft with a source for every key under `.factory-adopt/` and changes nothing else; you review it and accept it with `deliver config init --from-draft`.
+
 ## Safety of the file itself
 - It must be **committed and identical to the copy on `origin/<base>`** when a run starts, so the rules in force are the ones that were reviewed and merged. A local edit, or a copy that only exists on a feature branch, is refused.
 - A feature that changes it is held for a person, and the run keeps using the policy it started with.
