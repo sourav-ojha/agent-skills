@@ -192,6 +192,12 @@ export async function provisionServices(specs, { runId, docker, now = Date.now, 
       if (port === null) throw new StepFailure(`published port is not a single 127.0.0.1 binding (docker port said: ${redact((pr.stdout + pr.stderr).trim()).slice(0, 200)})`);
 
       await waitReady({ docker, name, id, check: svc.ready(id, secret), now, sleep, readyTimeoutMs, pollMs, redact });
+      // The configured version (app.services.<name>.version) must match the running server (final review I-1): a digest of
+      // another major would otherwise verify silently. A mismatch is a driver-side fault (InfraFault, held as infra).
+      if (specs[name].version !== undefined) {
+        const got = await serverVersion(docker, name, id, secret, redact);
+        if (!versionMatches(specs[name].version, got)) throw new StepFailure(`the server reports version ${got ?? '(unreadable)'}, but app.services.${name}.version is ${JSON.stringify(specs[name].version)}: the image digest and the version must agree (fix the config or the digest, then run \`deliver prepare\`)`);
+      }
 
       const h = name === 'postgres' ? { port, ownerUrl: null, appUrl: null, containerId: id } : { port, url: null, containerId: id };
       // Readable by the driver, but not enumerable: a spread, JSON.stringify or console.log of a handle does not carry them.
@@ -209,6 +215,23 @@ export async function provisionServices(specs, { runId, docker, now = Date.now, 
   }
   Object.defineProperty(handles, 'stop', { value: stop, enumerable: false });
   return handles;
+}
+
+// True when every dotted component of the configured version equals the server's ("17" matches 17.2; "7.2" matches 7.2.5, not 7.4).
+export function versionMatches(want, actual) {
+  const v = typeof actual === 'string' ? actual.match(/^\d+(?:\.\d+)*/)?.[0] : null;
+  if (!v || typeof want !== 'string' || !/^\d+(?:\.\d+)*$/.test(want)) return false;
+  const a = v.split('.');
+  return want.split('.').every((x, i) => a[i] !== undefined && Number(a[i]) === Number(x));
+}
+// The running server's version: postgres `SHOW server_version` (admin psql), redis `INFO server` -> redis_version. null if unreadable.
+async function serverVersion(docker, name, id, secret, redact) {
+  if (name === 'postgres') {
+    const r = await call(docker, PSQL_ARGV(id), { env: { PGPASSWORD: secret }, input: 'SHOW server_version;\n' }, { redact, service: name, what: 'version check' });
+    return r.code === 0 ? (r.stdout.trim().match(/^\d+(?:\.\d+)*/)?.[0] ?? null) : null;
+  }
+  const r = await call(docker, REDIS_CLI_ARGV(id), { env: { REDISCLI_AUTH: secret }, input: 'INFO server\n' }, { redact, service: name, what: 'version check' });
+  return r.code === 0 ? (r.stdout.match(/^redis_version:(\d+(?:\.\d+)*)/m)?.[1] ?? null) : null;
 }
 
 async function waitReady({ docker, name, id, check, now, sleep, readyTimeoutMs, pollMs, redact }) {

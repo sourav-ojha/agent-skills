@@ -24,6 +24,7 @@
 //   pgCountOutput:   string; replaces the stdout of the pg_db_role_setting count query (garbage output).
 //   resetIneffective: the reset DO block runs but leaves pg_db_role_setting as it was.
 //   redisReply:      string; every redis-cli stdin command gets this reply instead of OK.
+//   serverVersion:   { postgres?, redis? }: what `SHOW server_version` / `INFO server` report (default 17.2 and 7.4.1).
 //   restartFails:    `docker restart` fails.
 // Images, volumes and the daemon (Task 6): `images` is the set of image refs (name@sha256:...) present locally; `docker image inspect
 // --format '{{json .RepoDigests}}' <ref>` answers from it, `docker pull <ref>` adds the ref (a pull never happens for a present image
@@ -46,6 +47,7 @@ export function createFakeDocker(inject = {}) {
     runGarbage: new Set(inject.runGarbage || []),
     images: new Set(inject.images || []), pullFails: new Set(inject.pullFails || []), pullDigest: inject.pullDigest || null, daemonDown: !!inject.daemonDown,
     pgFail: null, pgFailAt: null, pgCountOutput: null, resetIneffective: false, redisReply: null, restartFails: false,
+    serverVersion: { postgres: '17.2 (Debian 17.2-1.pgdg120+1)', redis: '7.4.1', ...(inject.serverVersion || {}) },
   };
   const containers = new Map();
   const volumes = new Map(Object.entries(inject.volumes || {}));
@@ -118,6 +120,7 @@ export function createFakeDocker(inject = {}) {
   function psql(c, cmd, env, input) {
     if (input === null) return fail('psql: no input (exec without -i)', 2);
     if (env.PGPASSWORD !== c.env.POSTGRES_PASSWORD) return fail('psql: error: FATAL:  password authentication failed for user "postgres"\n', 2);
+    if (input === 'SHOW server_version;\n') return ok(`${cfg.serverVersion.postgres}\n`); // the version check (not recorded)
     c.psql.push({ argv: cmd, input });
     if (cfg.pgFail && cfg.pgFail.test(input)) return fail(`psql:<stdin>:1: ERROR:  simulated failure\nLINE 1: ${input.split('\n')[0]}\n`, 3);
     // pgFailAt: the statements before the first match take effect (ON_ERROR_STOP), the matching one fails
@@ -143,6 +146,7 @@ export function createFakeDocker(inject = {}) {
 
   function redisCli(c, env, input) {
     if (env.REDISCLI_AUTH !== c.cmd[c.cmd.indexOf('--requirepass') + 1]) return ok('NOAUTH Authentication required.\n');
+    if (input === 'INFO server\n') return ok(`# Server\r\nredis_version:${cfg.serverVersion.redis}\r\nredis_mode:standalone\r\n`); // version check
     const out = [];
     for (const line of input.split('\n').filter(Boolean)) {
       const words = line.split(' ');

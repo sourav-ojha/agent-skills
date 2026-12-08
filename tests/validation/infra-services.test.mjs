@@ -110,7 +110,7 @@ test('provisionServices: starts both, reads the loopback port back, waits ready,
   const argvs = fake.calls.map((c) => c.argv);
   assert.ok(argvs.some((a) => a.join(' ') === `port ${pg.containerId} 5432/tcp`));
   assert.ok(argvs.some((a) => a.join(' ') === `exec ${pg.containerId} pg_isready -U postgres -h 127.0.0.1`));
-  const rexec = fake.calls.filter((c) => c.argv[0] === 'exec' && c.argv.includes('redis-cli'));
+  const rexec = fake.calls.filter((c) => c.argv[0] === 'exec' && c.argv.includes('redis-cli') && c.opts.input === undefined); // not the version check
   assert.ok(rexec.length >= 2, 'redis readiness polled');
   for (const c of rexec) {
     assert.deepEqual(c.argv, ['exec', '-e', 'REDISCLI_AUTH', rd.containerId, 'redis-cli', 'ping']);
@@ -321,4 +321,33 @@ if (mode === 'exit') { process.stderr.write('bad'); process.exit(3); }
   const hang = await S.dockerCli([script, 'hang'], { bin: process.execPath, timeoutMs: 300 });
   assert.equal(hang.code, 124); assert.match(hang.stderr, /timed out/);
   assert.ok(Date.now() - t0 < 5000);
+});
+
+// Final review I-1: app.services.*.version is enforced against the running server after it is ready.
+test('version: the configured version must match the server (postgres SHOW server_version, redis INFO server); a mismatch is an InfraFault and nothing is left', async () => {
+  assert.equal(S.versionMatches('17', '17.2'), true);
+  assert.equal(S.versionMatches('17', '16.4'), false);
+  assert.equal(S.versionMatches('17', '170'), false);
+  assert.equal(S.versionMatches('7.2', '7.2.5'), true);
+  assert.equal(S.versionMatches('7.2', '7.4.1'), false);
+  assert.equal(S.versionMatches('17.2', '17'), false, 'a more specific pin needs that component');
+  assert.equal(S.versionMatches('17', null), false, 'unreadable: no match');
+  // matching versions: provisioned, and the checks ran against the real admin channels
+  const good = createFakeDocker();
+  const h = await provision(good);
+  await h.stop();
+  for (const [svc, want] of [['postgres', 'SHOW server_version;\n'], ['redis', 'INFO server\n']]) {
+    assert.ok(good.calls.some((c) => c.argv.includes(svc === 'postgres' ? 'psql' : 'redis-cli') && c.opts.input === want), `${svc} version asked`);
+  }
+  // postgres 16 behind a digest configured as 17
+  const pg16 = createFakeDocker({ serverVersion: { postgres: '16.4 (Debian 16.4-1.pgdg120+2)' } });
+  const e1 = await rejectsInfra(provision(pg16), /postgres: the server reports version 16\.4, but app\.services\.postgres\.version is "17"/);
+  assert.equal(e1.service, 'postgres');
+  assert.equal([...pg16.containers.values()].length, 0, 'every container removed');
+  // redis 6 configured as 7: postgres was started first and is removed too
+  const rd6 = createFakeDocker({ serverVersion: { redis: '6.2.14' } });
+  await rejectsInfra(provision(rd6), /redis: the server reports version 6\.2\.14, but app\.services\.redis\.version is "7"/);
+  assert.equal([...rd6.containers.values()].length, 0);
+  // no secret in the message
+  for (const c of rd6.calls) for (const v of Object.values(c.opts?.env || {})) assert.ok(!String(e1.message).includes(v));
 });

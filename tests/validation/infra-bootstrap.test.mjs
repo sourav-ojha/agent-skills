@@ -200,7 +200,7 @@ test('redisAclCommands: one ACL SETUSER with an explicit allowlist; forbidden co
 // ---- handle methods against the fake docker ------------------------------------------------------------------------------
 
 const psqlCalls = (fake) => fake.calls.filter((c) => c.argv[0] === 'exec' && c.argv.includes('psql'));
-const redisCliCalls = (fake) => fake.calls.filter((c) => c.argv[0] === 'exec' && c.argv.includes('redis-cli') && c.opts.input !== undefined);
+const redisCliCalls = (fake) => fake.calls.filter((c) => c.argv[0] === 'exec' && c.argv.includes('redis-cli') && c.opts.input !== undefined && c.opts.input !== 'INFO server\n'); // not the version check
 
 test('postgres.bootstrap: roles, database, extensions; ownerUrl and appUrl are 127.0.0.1 URLs with per-run passwords; SQL only on stdin', async () => {
   const fake = createFakeDocker();
