@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ready, good, builderRuns, deliverI, verifyCalls, fhLines } from './factory-world.mjs';
+import { ready, good, builderRuns, deliverI, verifyCalls, fhLines, SCRIPTS as SCRIPTS_DIR } from './factory-world.mjs';
 
 const ciAgain = (w, n) => w.setGh((s) => { s.checkQueue = [[{ name: 'ci', bucket: 'pass', link: `http://ci/${n}`, state: 'SUCCESS' }]]; });
 const infraWorld = (t, text) => ready(t, { specs: { 'FEATURE-001': 'Items one' }, fake: { plan: { 'FEATURE-001': [{ ...good('FEATURE-001'), files: { 'src/FEATURE-001.txt': `${text}\n` } }] } } });
@@ -19,6 +19,8 @@ test('factory run: an InfraFault holds (kind infra, counted, no fix round); afte
   assert.equal(f.state, 'awaiting_human'); assert.equal(f.hold_kind, 'infra');
   assert.equal(f.infra_holds, 1); assert.equal(f.fix_rounds, 0); assert.equal(f.verdict, undefined);
   assert.equal(builderRuns(w, 'FEATURE-001').length, 1, 'no fix round');
+  // final review I-5: the redacted fault reason reaches the driver's run log (never the brief)
+  assert.match(r.out, /FEATURE-001 infra fault: postgres: docker run failed \(stub\)/);
   // the seams: the run id reached the lock before the (stub) provisioning; the docker client is wired
   const seen = fhLines(w, 'verify-seams.log').map((l) => JSON.parse(l));
   assert.equal(seen.length, 1); assert.equal(seen[0].lockHas, true); assert.equal(seen[0].docker, 'function');
@@ -56,4 +58,15 @@ test('factory run: Docker unreachable holds with its own text (kind docker), no 
   assert.match(f.reason, /Docker is not reachable/);
   assert.equal(f.infra_holds, undefined); assert.equal(f.fix_rounds, 0);
   assert.ok(!fs.existsSync(path.join(w.fhome, 'verify-seams.log')));
+});
+
+test('stepVerify logs the redacted service faults a verification reports (service_faults), driver-side only', async () => {
+  const F = await import(path.join(SCRIPTS_DIR, 'factory.mjs'));
+  const lines = [];
+  F.logVerifyFaults({ out: (m) => lines.push(m) }, 'FEATURE-001', null, { service_faults: ['redis: restart failed (code 1): see /Users/x/secret/path', 'postgres: clone timed out password=hunter2'] });
+  assert.deepEqual(lines, ['FEATURE-001 service fault: redis: restart failed (code 1): see <path>', 'FEATURE-001 service fault: postgres: clone timed out <secret>']);
+  const more = [];
+  F.logVerifyFaults({ out: (m) => more.push(m) }, 'FEATURE-002', Object.assign(new Error('a\nb'), {}), { service_faults: Array.from({ length: 20 }, (_, i) => `f${i}`) });
+  assert.equal(more.length, 10, 'capped');
+  assert.ok(more.every((l) => !l.includes('\n')), 'one line each');
 });

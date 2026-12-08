@@ -29,7 +29,7 @@ import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNul
 import { acquire, inspect, LockError } from './lib/lock.mjs';
 import { startupSweep, dockerCli, InfraFault } from './lib/services.mjs';
 import { verifyFeature, scanSurvivors, survivorPids, verdictBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
-import { portOf, portInUse } from './lib/proc.mjs';
+import { portOf, portInUse, redact as redactText } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
 import { checkDiff, classify, holdReason } from './lib/antigaming.mjs';
@@ -1347,6 +1347,13 @@ function interruptedResult(e) {
   if (e.kind === 'budget') return { step: 'session', kind: 'budget', scope: e.scope, dim: e.dim, used: e.used, cap: e.cap };
   return null;
 }
+// Final review I-5: the reason of a driver-side service fault goes to the driver's run log, redacted (paths, URLs, secrets, long
+// tokens) and one line each, at most 10 lines: an InfraFault (held as infra) and the service faults a verification charged to the
+// builder (outcome.service_faults). Never the builder's brief.
+export function logVerifyFaults(ctx, id, err, result) {
+  const msgs = [...(err instanceof InfraFault ? [['infra fault', err.message]] : []), ...(Array.isArray(result?.service_faults) ? result.service_faults.map((m) => ['service fault', m]) : [])];
+  for (const [what, m] of msgs.slice(0, 10)) ctx.out(`${id} ${what}: ${redactText(String(m)).replace(/\s+/g, ' ').trim().slice(0, 300)}`);
+}
 async function stepVerify(ctx, f) {
   noLiveBuilder(ctx); // spec P1.2: no builder process may still run when verification starts
   const spec = baseSpecs(ctx.git, ctx.base, ctx.policy.features_dir).find((s) => s.id === f.id);
@@ -1378,6 +1385,7 @@ async function stepVerify(ctx, f) {
     }
     if (ok) x.flaky_count = nOk(x.flaky_count) + (r.doc?.results || []).filter((y) => y.flaky === true).length;
   });
+  logVerifyFaults(ctx, f.id, err, ux);
   if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
   if (err instanceof EvaluatorFault) return { step: 'verify', kind: 'evaluator_fault' };
   if (err instanceof InfraFault) return { step: 'verify', kind: 'infra_fault' };
