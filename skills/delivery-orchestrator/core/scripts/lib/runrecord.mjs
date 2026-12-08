@@ -103,7 +103,7 @@ export function verificationFields(f, author = null) {
     verify_runs: count(f.verify_runs), verify_ms: count(f.verify_ms),
     verdict: f.verdict === 'pass' || f.verdict === 'fail' ? f.verdict : null,
     verdict_sha: typeof f.verdict_sha === 'string' && SHA.test(f.verdict_sha) ? f.verdict_sha : null,
-    gap_criteria: idList(f.gap_criteria, CRIT, 200), antigaming: idList(f.antigaming, GID, 6),
+    gap_criteria: idList(f.gap_criteria, CRIT, 200), antigaming: idList(f.antigaming, GID, 7),
     override_note: typeof f.override_note === 'string' && f.override_note.length > 0,
     sessions: (Array.isArray(f.sessions) ? f.sessions.slice(0, MAX_SESSIONS) : []).map(session).filter(Boolean),
     ...uiFields(f, author),

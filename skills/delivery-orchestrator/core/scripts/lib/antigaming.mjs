@@ -164,8 +164,10 @@ const ENV_SNIFF = [
   /\b(?:env|environ|getenv|Getenv|lookupEnv|LookupEnv|current_setting)\b[^;]{0,60}?\bFACTORY_[A-Z0-9]/,
   /\bCI\b[^;]{0,120}?\bNO_COLOR\b/,
   /\bNO_COLOR\b[^;]{0,120}?\bCI\b/,
-  /(?:\b[Pp][Oo][Rr][Tt]|[a-z]Port|_port|_PORT)\w{0,20}[ \t]*\)?[ \t]*(?:>=?|<=?|[!=]==?)[ \t]*(?:49151|49152|32767|32768)\b/,
-  /\b(?:49151|49152|32767|32768)[ \t]*(?:>=?|<=?|[!=]==?)[ \t]*\(?[ \t]*\w{0,20}port/i,
+  /(?:\b[Pp][Oo][Rr][Tt]|[a-z]Port|_port|_PORT)\w{0,20}[ \t]{0,8}\)?[ \t]{0,8}(?:>=?|<=?|[!=]==?)[ \t]{0,8}(?:49151|49152|32767|32768)\b/, // whitespace runs bounded: adjacent unbounded runs are quadratic
+  /\b(?:49151|49152|32767|32768)[ \t]{0,8}(?:>=?|<=?|[!=]==?)[ \t]{0,8}\(?[ \t]{0,8}\w{0,20}port/i,
+  /\$\{?FACTORY_[A-Z]/, // shell: $FACTORY_X, ${FACTORY_X}
+  /\bFACTORY_[A-Z][^;}]{0,80}\}[ \t]{0,8}=[ \t]{0,8}(?:process\.)?env\b/, // destructuring: const { FACTORY_X } = process.env
 ];
 
 // Every whitespace character other than space and tab (\n, \r, \v, \f, NBSP, U+2028, ... exactly JS \s) becomes a space, in

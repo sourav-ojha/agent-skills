@@ -997,6 +997,7 @@ test('run record: verification fields and session usage are IDs and counts only;
   assert.equal(r.override_note, true, 'override_note is a boolean only');
   assert.deepEqual(r.sessions, [{ role: 'builder', id: '00000000-0000-4000-8000-000000000001', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5 }, { role: 'author', id: null, in: 0, out: 0, cache_create: 0, cache_read: 0, turns: 0 }]);
   assert.ok(!JSON.stringify(r).includes('refactor') && !JSON.stringify(r).includes('secret'));
+  assert.deepEqual(RR.buildRecord({ q: {}, f: { id: 'FEATURE-003', state: 'merged', antigaming: ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7'] }, run: 'r', project: 'p', skills: {} }).antigaming, ['G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7'], 'all seven ids kept');
   const empty = RR.buildRecord({ q: {}, f: { id: 'FEATURE-002', state: 'blocked', verdict: 'maybe', verdict_sha: 'zz', verify_runs: -3, sessions: 'x' }, run: 'r', project: 'p', skills: {} });
   assert.deepEqual([empty.verify_runs, empty.verify_ms, empty.verdict, empty.verdict_sha, empty.gap_criteria, empty.antigaming, empty.override_note, empty.sessions], [0, 0, null, null, [], [], false, []]);
 });

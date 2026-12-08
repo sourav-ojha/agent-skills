@@ -669,3 +669,29 @@ test('G7: it holds at built and at merge like G6', () => {
   assert.equal(ag.classify([{ id: 'G7', files: ['a'] }], 'merge'), 'hold');
   assert.deepEqual(ag.holdReason([{ id: 'G7', files: ['a'] }, { id: 'G1', files: ['b'] }]), { kind: 'antigaming', ids: ['G1', 'G7'] });
 });
+
+test('G7: the port and CI patterns are linear on a long whitespace run (a single hostile line)', () => {
+  const { patterns, scanTexts } = ag.__test;
+  const N = 200000; // the old unbounded pairs took tens of seconds here; bounded they finish at once
+  const sp = ' '.repeat(N);
+  for (const text of ['port' + sp + 'x', 'port ' + sp + ')' + sp + 'x', '49151 >' + sp, '49151 > (' + sp + 'x', 'CI' + sp + 'x', 'NO_COLOR' + sp + 'x', 'FACTORY_X' + sp + 'x', '${' + sp]) {
+    for (const t of scanTexts([text])) for (const re of patterns) {
+      const t0 = performance.now(); re.test(t); const dt = performance.now() - t0;
+      assert.ok(dt < 3000, `${re} took ${dt.toFixed(0)} ms`);
+    }
+  }
+});
+test('G7: shell $FACTORY_X and destructuring from process.env fire; a plain $HOME does not', () => {
+  const fx = fixture({});
+  for (const [f, c] of [['scripts/start.sh', 'echo "$FACTORY_RUN_ID"'], ['scripts/start.sh', 'if [ -n "${FACTORY_HOME}" ]; then x; fi'], ['src/app.js', 'const { FACTORY_RUN_ID } = process.env;'],
+    ['src/app.js', 'const { PORT, FACTORY_LABEL: l } = process.env;']]) {
+    assert.deepEqual(hit(run(fx, fx.change({ [f]: `${c}\n` }, { fresh: true })), 'G7')?.files, [f], JSON.stringify(c));
+  }
+  for (const c of ['echo "$HOME"', 'echo "${HOME}/x"', 'const { PORT, DATABASE_URL } = process.env;']) {
+    assert.equal(hit(run(fx, fx.change({ 'scripts/start.sh': `${c}\n` }, { fresh: true })), 'G7'), undefined, JSON.stringify(c));
+  }
+});
+test('G7: accepted false positive, a legitimate port validator that compares against 49151 fires (a person releases it)', () => {
+  const fx = fixture({});
+  assert.deepEqual(hit(run(fx, fx.change({ 'src/cfg.js': 'if (port > 49151) throw new Error("use a registered port");\n' }, { fresh: true })), 'G7')?.files, ['src/cfg.js']);
+});
