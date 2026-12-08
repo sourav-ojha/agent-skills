@@ -62,7 +62,11 @@ export function listFiles(root, opts = {}) {
     cand = cand.filter((f) => {
       const segs = f.split('/');
       if (segs.length > maxDepth || segs.slice(0, -1).some((s) => SKIP_DIRS.has(s)) || SKIP_DIRS.has(segs[0])) return false;
-      try { return fs.lstatSync(path.join(root, f)).isFile(); } catch { return false; }
+      try {
+        let cur = root;
+        for (const seg of segs.slice(0, -1)) { cur = path.join(cur, seg); if (!fs.lstatSync(cur).isDirectory()) return false; } // lstat: a symlinked parent is not a directory
+        return fs.lstatSync(path.join(cur, segs.at(-1))).isFile();
+      } catch { return false; }
     });
   } else cand = walk(root, maxDepth);
   cand.sort();

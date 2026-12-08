@@ -95,3 +95,13 @@ test('writeOut is atomic and confined to a name', () => {
   assert.deepEqual(fs.readdirSync(out), ['a.txt']);
   for (const n of ['../a', 'a/b', '', '..', '.']) assert.throws(() => writeOut(out, n, 'x'), n);
 });
+
+test('listFiles: git entries under a symlinked parent are skipped', () => {
+  const root = fixture();
+  const g = (...a) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: root });
+  g('init', '-q'); g('add', 'README.md', 'src/a.js'); g('commit', '-q', '-m', 'i');
+  const outside = tmpDir('adopt-outside-'); put(outside, 'a.js', 'leak');
+  fs.rmSync(path.join(root, 'src'), { recursive: true });
+  fs.symlinkSync(outside, path.join(root, 'src'));
+  assert.deepEqual(listFiles(root).files, ['README.md']);
+});
