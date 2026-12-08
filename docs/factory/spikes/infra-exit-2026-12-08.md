@@ -4,7 +4,7 @@ Status of the six exit criteria in `docs/factory/specs/phase-1c-infra-sandbox.md
 `feat/1c-infra-sandbox` after the final whole-branch review fix wave. Machine: Apple M4, macOS (darwin 25.6.0), Docker Desktop
 engine 29.8.2, images `postgres@sha256:f4c66b82...` (17) and `redis@sha256:71da9275...` (7).
 
-**Verdict: exit is OPEN.** Criteria 1, 3 and 4 (fixture part) are met. Criteria 2 and 6 are met only for what can run without a
+**Verdict: exit is OPEN.** Criteria 3 and 4 (fixture part) are met, and criterion 1 for the manual probe runs. Criteria 2 and 6 are met only for what can run without a
 model. Criterion 5 and the OffenFlow part of criterion 4 have not run. Two runs are missing:
 
 1. The model-backed bench: held-out api scenarios authored by a model, and the ui bench (Stage B).
@@ -14,7 +14,7 @@ Both need the user's go-ahead: the first spends model tokens, the second needs a
 
 | # | Criterion (short) | Status | Evidence |
 |---|---|---|---|
-| 1 | Every threat-table probe denied, results saved | **Met** | See criterion 1 below |
+| 1 | Every threat-table probe denied, results saved, on every Slice A and D build | **Met for the manual runs only.** The probes run by hand, not on every build | See criterion 1 below |
 | 2 | Fixture bench: old catch rate held, all infra defects caught | **Partly met.** Infra defects: met. Old kinds with model-authored scenarios: **NOT RUN** | See criterion 2 below |
 | 3 | 50 runs, driver SIGKILLed at each phase in rotation: nothing remains after the next sweep | **Met** | See criterion 3 below |
 | 4 | Per-scenario-run overhead: fixture median at most 10 s and p95 at most 15 s; OffenFlow at most 30 s | **Fixture: met. OffenFlow: NOT RUN** | See criterion 4 below |

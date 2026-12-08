@@ -60,7 +60,7 @@ Exit: the spec's 1a and 1b criteria (1a requires every held-out API bad case cau
 
 ### Phase 1c — Services and several processes
 
-Status: built on `feat/1c-infra-sandbox` (Docker provider; the native fallback, Slice E, is not built). **Exit still open:** criteria 1, 3 and 4 (fixture) are met, but two runs are pending. The model-backed bench (held-out api scenarios authored by a model, and the ui bench within its Wilson interval) has not run, and neither has the OffenFlow `dev` dry run. Both need the user's go-ahead (model spend; OffenFlow config). Record: [spikes/infra-exit-2026-12-08.md](spikes/infra-exit-2026-12-08.md).
+Status: built on `feat/1c-infra-sandbox` (Docker provider; the native fallback, Slice E, is not built). **Exit still open:** criteria 3 and 4 (fixture) are met, 1 for the manual probe runs, but two runs are pending. The model-backed bench (held-out api scenarios authored by a model, and the ui bench within its Wilson interval) has not run, and neither has the OffenFlow `dev` dry run. Both need the user's go-ahead (model spend; OffenFlow config). Record: [spikes/infra-exit-2026-12-08.md](spikes/infra-exit-2026-12-08.md).
 
 Spec: [specs/phase-1c-infra-sandbox.md](specs/phase-1c-infra-sandbox.md) (its "Deviations (implementation)" section lists where the code differs).
 

@@ -271,7 +271,8 @@ Exit record: `docs/factory/spikes/infra-exit-2026-12-08.md`.
 
 All of it is read from `.product/delivery.json` on `origin/<base>`, like every app command ([config.md](config.md)):
 - `app.services`: `postgres` and/or `redis`, each `{ image: "<name>@sha256:<64 hex>", version }` (`extensions` for postgres, from a
-  fixed allowlist). The digest is the pin. After start, the driver checks the server's version against `version`: postgres
+  fixed allowlist). The digest is the pin. `version` is digits and dots only, such as `"17"` or `"7.2"`; a suffix such as
+  `-bookworm` is a config error. After start, the driver checks the server's version against it: postgres
   `SHOW server_version`, redis `INFO server`. Every dotted component must match, so `"17"` matches 17.2. A mismatch is a
   driver-side fault (hold `infra`).
 - `app.migrate`: `{ argv, env }`. `app.seed`: a list or `{ argv, env }`.
@@ -375,8 +376,11 @@ got. Run it once per image change. A missing image is an `infra` fault that name
   Limit: only the locks under this FACTORY_HOME are visible, so two drivers that share a FACTORY_HOME must not run their sweeps
   across each other's repositories without their locks. That is the normal case, because the locks are per repository under the
   same home.
-- **Probes and soak.** The threat probes, the gated real-Docker tests and the crash soak (`infra-soak.mjs`) each use their own
-  FACTORY_HOME and remove only their own containers. The soak refuses to start while any `factory.run` container exists.
+- **Probes, gated tests and soak.** Each removes only its own containers, by its own run ids. The crash soak (`infra-soak.mjs`)
+  and the fixture test use a private FACTORY_HOME. The threat probes (`infra-probes.test.mjs`) and the bench's migrate test
+  label their containers with the default FACTORY_HOME's hash (normally `~/.factory`). A `factory run` that starts meanwhile can
+  therefore sweep them, because no lock records their run ids. The soak refuses to start while any `factory.run` container exists.
+  Do not run any of them during a factory run, or two of them at once.
 
 ### Readiness
 
