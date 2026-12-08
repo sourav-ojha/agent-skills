@@ -102,6 +102,7 @@ const ON = process.env.FACTORY_TEST_DOCKER === '1';
 const VF = ON ? await import(path.join(LIB, 'verify.mjs')) : null;
 const SB = ON ? await import(path.join(LIB, 'sandbox.mjs')) : null;
 const CFG = await import(path.join(LIB, 'config.mjs'));
+const { homeTag } = await import(path.join(LIB, 'services.mjs'));
 const AVAIL = ON ? SB.sandboxAvailable() : { ok: false };
 const SKIP = !ON ? 'set FACTORY_TEST_DOCKER=1 to run the real-Docker infra bench cases' : AVAIL.ok ? false : `real sandbox unavailable here (${AVAIL.reason})`;
 const DOCKER_ENV = { PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || '/usr/bin:/bin'}`, HOME: process.env.HOME };
@@ -129,7 +130,8 @@ describe('infra bench cases, real Docker and sandbox (fixture scenarios, no mode
     const prev = process.env.FACTORY_HOME; process.env.FACTORY_HOME = fh;
     const runIds = [];
     t.after(() => {
-      for (const id of runIds) for (const c of docker('ps', '-aq', '--filter', `label=factory.run=${id}`)) docker('rm', '-f', '-v', c);
+      // I-4: only this test's own containers (its run ids AND its FACTORY_HOME tag)
+      for (const id of runIds) for (const c of docker('ps', '-aq', '--filter', `label=factory.run=${id}`, '--filter', `label=factory.home=${homeTag(fh)}`)) docker('rm', '-f', '-v', c);
       if (prev === undefined) delete process.env.FACTORY_HOME; else process.env.FACTORY_HOME = prev;
       fs.rmSync(root, { recursive: true, force: true });
     });
@@ -166,7 +168,8 @@ describe('infra bench cases, real Docker and sandbox (fixture scenarios, no mode
     const migrateTwice = async (c) => {
       const dir = patched(t, c, { modules: true });
       const runId = `v-bench${Date.now().toString(16)}`;
-      const svc = await provisionServices({ postgres: config.app.services.postgres }, { runId, docker: dockerCli });
+      const home = homeTag();
+      const svc = await provisionServices({ postgres: config.app.services.postgres }, { runId, docker: dockerCli, home });
       try {
         await svc.postgres.bootstrap();
         // trusted bench code (the case patches), run unsandboxed like infra-timing.mjs: only the owner URL, PATH and HOME
@@ -174,7 +177,7 @@ describe('infra bench cases, real Docker and sandbox (fixture scenarios, no mode
         return [run(), run()];
       } finally {
         await svc.stop();
-        for (const x of docker('ps', '-aq', '--filter', `label=factory.run=${runId}`)) docker('rm', '-f', '-v', x);
+        for (const x of docker('ps', '-aq', '--filter', `label=factory.run=${runId}`, '--filter', `label=factory.home=${home}`)) docker('rm', '-f', '-v', x);
       }
     };
     const [g1, g2] = await migrateTwice(cases.find((c) => c.id === 'i05-good-pin'));

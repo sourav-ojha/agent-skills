@@ -23,6 +23,7 @@ const CFG = await import(path.join(LIB, 'config.mjs'));
 const SB = await import(path.join(LIB, 'sandbox.mjs'));
 const PROC = await import(path.join(LIB, 'proc.mjs'));
 const VD = await import(path.join(LIB, 'verdict.mjs'));
+const SV = await import(path.join(LIB, 'services.mjs'));
 
 const ON = process.env.FACTORY_TEST_DOCKER === '1';
 const AVAIL = ON ? SB.sandboxAvailable() : { ok: false };
@@ -155,14 +156,17 @@ function seams(rec) {
 const newRec = () => ({ runIds: [], ports: new Set(), ui: [], handles: [] });
 
 // ---- cleanup that runs whatever happened ----------------------------------------------------------------------------------------
-// Force-removes the containers labeled with the recorded run ids and any factory.run container that was not there before the case
-// (label filters only: nothing without a factory.run label is ever listed or removed). Returns the removed ids. `docker` is the
-// async seam ({ code, stdout, stderr }): the real CLI or tests/fixtures/fake-docker.mjs.
-async function forceCleanup({ docker, runIds = [], beforeLabeled = new Set() }) {
-  const ps = async (filter) => { const r = await docker(['ps', '-aq', '--filter', filter]); if (r.code !== 0) throw new Error(`docker ps failed: ${r.stderr}`); return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean); };
+// Force-removes the containers labeled with the recorded run ids and any factory.run container that was not there before the case,
+// in both cases only those that also carry this test's own factory.home tag (I-4: a real factory run or another test's FACTORY_HOME
+// is never touched; label filters only: nothing without a factory.run label is ever listed or removed). Returns the removed ids.
+// `docker` is the async seam ({ code, stdout, stderr }): the real CLI or tests/fixtures/fake-docker.mjs.
+async function forceCleanup({ docker, runIds = [], beforeLabeled = new Set(), home }) {
+  if (!/^[0-9a-f]{16}$/.test(String(home))) throw new Error('forceCleanup: home tag required');
+  const ps = async (...filters) => { const r = await docker(['ps', '-aq', ...filters.flatMap((f) => ['--filter', f])]); if (r.code !== 0) throw new Error(`docker ps failed: ${r.stderr}`); return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean); };
   const ids = new Set();
-  for (const id of runIds) for (const c of await ps(`label=factory.run=${id}`)) ids.add(c);
-  for (const c of await ps('label=factory.run')) if (!beforeLabeled.has(c)) ids.add(c);
+  const mine = `label=${SV.HOME_LABEL}=${home}`;
+  for (const id of runIds) for (const c of await ps(`label=factory.run=${id}`, mine)) ids.add(c);
+  for (const c of await ps('label=factory.run', mine)) if (!beforeLabeled.has(c)) ids.add(c);
   const removed = [];
   for (const c of ids) { const r = await docker(['rm', '-f', '-v', c]); if (r.code === 0) removed.push(c); }
   return removed;
@@ -188,7 +192,7 @@ async function guarded({ fn, cleanup, check, diag = () => {} }) {
 }
 const guardRun = (t, w, rec, before, fn) => guarded({
   fn,
-  cleanup: async () => { killLeftovers(rec); return forceCleanup({ docker: dockerSeam, runIds: rec.runIds, beforeLabeled: before.labeled }); },
+  cleanup: async () => { killLeftovers(rec); return forceCleanup({ docker: dockerSeam, runIds: rec.runIds, beforeLabeled: before.labeled, home: SV.homeTag(w.fh) }); },
   check: () => assertNothingLeft(w, rec, before),
   diag: (m) => t.diagnostic(m),
 });
@@ -228,30 +232,34 @@ async function assertNothingLeft(w, rec, before) {
 const snapshot = () => ({ labeled: new Set(labeledAll()), volumes: volumes(), ipcs: ipcsCount() });
 
 // ---- the cleanup guard itself (always runs; fake docker) ----------------------------------------------------------------------
-test('cleanup guard: a failing case still removes its run-id containers and new factory.run ones, never anything else', async () => {
+test('cleanup guard: a failing case still removes its run-id containers and new factory.run ones of its own home, never anything else', async () => {
   const fake = createFakeDocker();
-  const mine = fake.add({ labels: { 'factory.run': 'v-aaaa' } });
-  const older = fake.add({ labels: { 'factory.run': 'v-old' } }); // there before the case: left alone
+  const H = 'a1b2c3d4e5f60718';
+  const L = (run, home = H) => ({ 'factory.run': run, 'factory.home': home });
+  const mine = fake.add({ labels: L('v-aaaa') });
+  const older = fake.add({ labels: L('v-old') }); // there before the case: left alone
   const other = fake.add({ labels: { com: 'x' } }); // a developer's container (no factory.run label): never touched
   const beforeLabeled = new Set((await fake.docker(['ps', '-aq', '--filter', 'label=factory.run'])).stdout.split('\n').filter(Boolean));
-  let stray = null; let checked = false; const diags = [];
+  let stray = null; let elsewhere = null; let checked = false; const diags = [];
   const boom = new Error('verifyFeature threw');
   await assert.rejects(guarded({
-    fn: async () => { stray = fake.add({ labels: { 'factory.run': 'v-stray' } }); throw boom; },
-    cleanup: () => forceCleanup({ docker: fake.docker, runIds: ['v-aaaa'], beforeLabeled }),
+    fn: async () => { stray = fake.add({ labels: L('v-stray') }); elsewhere = fake.add({ labels: L('v-real', 'ffffffffffffffff') }); throw boom; },
+    cleanup: () => forceCleanup({ docker: fake.docker, runIds: ['v-aaaa'], beforeLabeled, home: H }),
     check: () => { checked = true; },
     diag: (m) => diags.push(m),
   }), (e) => e === boom, 'the case failure is what is reported');
   const left = [...fake.containers.keys()];
   assert.ok(!left.includes(mine) && !left.includes(stray), 'run-id and new factory.run containers removed');
   assert.ok(left.includes(older) && left.includes(other), 'nothing else removed');
+  assert.ok(left.includes(elsewhere), 'a new container of another FACTORY_HOME (a real factory run) is never removed');
   assert.equal(checked, true, 'the leak check runs on the failure path too');
   assert.match(diags.join('\n'), /force-removed/);
   for (const c of fake.calls.filter((x) => x.argv[0] === 'rm')) assert.ok([mine, stray].some((id) => c.argv.includes(id.slice(0, 12)) || c.argv.includes(id)));
   // a passing case whose cleanup had to remove something fails; a clean one passes and runs the check
-  fake.add({ labels: { 'factory.run': 'v-bbbb' } });
-  await assert.rejects(guarded({ fn: async () => 1, cleanup: () => forceCleanup({ docker: fake.docker, runIds: ['v-bbbb'], beforeLabeled }), check: () => {} }), /force-removed/);
-  assert.equal(await guarded({ fn: async () => 2, cleanup: () => forceCleanup({ docker: fake.docker, runIds: [], beforeLabeled }), check: () => {} }), 2);
+  fake.add({ labels: L('v-bbbb') });
+  await assert.rejects(guarded({ fn: async () => 1, cleanup: () => forceCleanup({ docker: fake.docker, runIds: ['v-bbbb'], beforeLabeled, home: H }), check: () => {} }), /force-removed/);
+  beforeLabeled.add(elsewhere.slice(0, 12));
+  assert.equal(await guarded({ fn: async () => 2, cleanup: () => forceCleanup({ docker: fake.docker, runIds: [], beforeLabeled, home: H }), check: () => {} }), 2);
   // a leak check that fails after a passing case fails the case
   await assert.rejects(guarded({ fn: async () => 3, cleanup: async () => [], check: () => { throw new Error('port 1 still listening'); } }), /port 1 still listening/);
 });
@@ -262,8 +270,8 @@ describe('multi-service fixture, real Docker and sandbox', { skip: SKIP }, () =>
     const id = `v-proof${Date.now().toString(16)}`;
     const err = new Error('deliberate failure');
     await assert.rejects(guarded({
-      fn: async () => { docker('create', '--label', `factory.run=${id}`, 'redis@sha256:71da9275c5f3fcb97d0fa0c8c5b36cc995327265420f17a04bfd544f458059f7'); assert.equal(labeledRun(id).length, 1); throw err; },
-      cleanup: () => forceCleanup({ docker: dockerSeam, runIds: [id], beforeLabeled: before.labeled }),
+      fn: async () => { docker('create', '--label', `factory.run=${id}`, '--label', `factory.home=${SV.homeTag()}`, 'redis@sha256:71da9275c5f3fcb97d0fa0c8c5b36cc995327265420f17a04bfd544f458059f7'); assert.equal(labeledRun(id).length, 1); throw err; },
+      cleanup: () => forceCleanup({ docker: dockerSeam, runIds: [id], beforeLabeled: before.labeled, home: SV.homeTag() }),
       check: () => {},
     }), (e) => e === err);
     assert.deepEqual(labeledRun(id), []);

@@ -27,7 +27,7 @@ import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
 import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
-import { startupSweep, dockerCli, InfraFault } from './lib/services.mjs';
+import { startupSweep, dockerCli, InfraFault, homeTag, LABEL as RUN_LABEL } from './lib/services.mjs';
 import { verifyFeature, scanSurvivors, survivorPids, verdictBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
 import { portOf, portInUse, redact as redactText } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
@@ -1574,13 +1574,18 @@ export async function dockerSweep(ctx) {
     for (const x of hits) blockers.set(`${x.key} (${x.why})`, true);
     return hits.length > 0;
   };
+  let r;
   try {
-    const r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive });
+    r = await startupSweep({ docker: ctx.deps.docker || dockerCli, isLive, home: homeTag(ctx.fh) });
     if (r.removed.length) ctx.out(`docker sweep: removed ${r.removed.length} leftover object(s) from earlier runs`);
     if (blockers.size) ctx.out(`warning: the Docker leftover sweep left ${r.skipped.length} labeled object(s) alone because another factory lock records their run or cannot be read: ${[...blockers.keys()].join(', ')}`);
   } catch (e) {
     ctx.out(`warning: the Docker leftover sweep failed (some leftovers may remain): ${redactLine(e)}; start Docker before a verification that needs services`);
+    return;
   }
+  // I-4: a labeled object without the factory.home label cannot be attributed to this FACTORY_HOME, so it is never removed; the run
+  // refuses until a person removes it (an older factory version left it, or something else uses the label).
+  if (r.legacy?.length) refuse(`${r.legacy.length} Docker object(s) labeled ${RUN_LABEL} have no factory.home label (${r.legacy.slice(0, 5).join(', ')}): an older factory version or another tool left them, and they are never removed automatically`, `check them with "docker ps -a --filter label=${RUN_LABEL}" (and "docker volume ls --filter label=${RUN_LABEL}"), remove the ones that are leftovers by hand ("docker rm -f -v <id>"), then run again`);
 }
 
 export async function cmdRun(ctx) {

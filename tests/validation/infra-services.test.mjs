@@ -13,6 +13,7 @@ const RD = `redis@sha256:${'b'.repeat(64)}`;
 const SPECS = { postgres: { image: PG, version: '17', extensions: ['pgcrypto'] }, redis: { image: RD, version: '7' } };
 const RUN = 'run-20261208-abc';
 const SECRET = 'c'.repeat(48);
+const HOME = 'a1b2c3d4e5f60718';
 
 // A clock that advances only when the provider sleeps, so polling tests are instant and deterministic.
 const clock = () => { let t = 0; return { now: () => t, sleep: async (ms) => { t += ms; } }; };
@@ -30,7 +31,7 @@ const rejectsInfra = async (p, re) => {
 };
 
 test('dockerRunArgv (postgres): every fixed flag, digest image, loopback publish, tmpfs data, /tmp and socket dir', () => {
-  const a = S.dockerRunArgv(SPECS.postgres, { runId: RUN, name: 'postgres', secret: SECRET });
+  const a = S.dockerRunArgv(SPECS.postgres, { runId: RUN, name: 'postgres', secret: SECRET, home: HOME });
   assert.equal(a[0], 'run');
   assert.ok(a.includes('-d'));
   assert.deepEqual(flagValues(a, '--user'), ['postgres'], 'runs as the image user (cap-drop ALL leaves no setuid)');
@@ -40,7 +41,7 @@ test('dockerRunArgv (postgres): every fixed flag, digest image, loopback publish
   assert.ok(a.includes('--read-only'));
   assert.deepEqual(flagValues(a, '--memory'), [S.LIMITS.postgres.memory]);
   assert.deepEqual(flagValues(a, '--cpus'), [S.LIMITS.postgres.cpus]);
-  assert.deepEqual(flagValues(a, '--label'), [`factory.run=${RUN}`]);
+  assert.deepEqual(flagValues(a, '--label'), [`factory.run=${RUN}`, `factory.home=${HOME}`]);
   assert.deepEqual(flagValues(a, '-p'), ['127.0.0.1::5432']);
   const tmpfs = flagValues(a, '--tmpfs').map((t) => t.split(':')[0]);
   for (const p of ['/var/lib/postgresql/data', '/tmp', '/var/run/postgresql']) assert.ok(tmpfs.includes(p), `tmpfs ${p} missing: ${tmpfs}`);
@@ -59,10 +60,11 @@ test('dockerRunArgv (postgres): every fixed flag, digest image, loopback publish
 });
 
 test('dockerRunArgv (redis): fixed flags, requirepass only as command arg, debug and module commands off, no --user ACL', () => {
-  const a = S.dockerRunArgv(SPECS.redis, { runId: RUN, name: 'redis', secret: SECRET });
-  for (const f of [['--cap-drop', 'ALL'], ['--security-opt', 'no-new-privileges'], ['--pids-limit', '512'], ['--memory', S.LIMITS.redis.memory], ['--cpus', S.LIMITS.redis.cpus], ['-p', '127.0.0.1::6379'], ['--label', `factory.run=${RUN}`]]) {
+  const a = S.dockerRunArgv(SPECS.redis, { runId: RUN, name: 'redis', secret: SECRET, home: HOME });
+  for (const f of [['--cap-drop', 'ALL'], ['--security-opt', 'no-new-privileges'], ['--pids-limit', '512'], ['--memory', S.LIMITS.redis.memory], ['--cpus', S.LIMITS.redis.cpus], ['-p', '127.0.0.1::6379']]) {
     assert.deepEqual(flagValues(a, f[0]), [f[1]], f[0]);
   }
+  assert.deepEqual(flagValues(a, '--label'), [`factory.run=${RUN}`, `factory.home=${HOME}`]);
   assert.ok(a.includes('--read-only'));
   const tmpfs = flagValues(a, '--tmpfs').map((t) => t.split(':')[0]);
   for (const p of ['/data', '/tmp']) assert.ok(tmpfs.includes(p), `tmpfs ${p} missing`);
@@ -76,7 +78,7 @@ test('dockerRunArgv (redis): fixed flags, requirepass only as command arg, debug
 });
 
 test('dockerRunArgv refuses programmer misuse with a plain Error: tag image, bad run id, unknown service, bad secret', () => {
-  const ok = { runId: RUN, name: 'postgres', secret: SECRET };
+  const ok = { runId: RUN, name: 'postgres', secret: SECRET, home: HOME };
   for (const [spec, o] of [
     [{ image: 'postgres:17', version: '17' }, ok],
     [{ image: `postgres@sha256:${'a'.repeat(63)}`, version: '17' }, ok],
@@ -87,6 +89,8 @@ test('dockerRunArgv refuses programmer misuse with a plain Error: tag image, bad
     [SPECS.postgres, { ...ok, name: '__proto__' }],
     [SPECS.postgres, { ...ok, name: 'toString' }],
     [SPECS.postgres, { ...ok, secret: 'short' }],
+    [SPECS.postgres, { ...ok, home: undefined }],
+    [SPECS.postgres, { ...ok, home: '../x' }],
   ]) {
     assert.throws(() => S.dockerRunArgv(spec, o), (e) => e instanceof Error && !(e instanceof S.InfraFault));
   }
@@ -350,4 +354,20 @@ test('version: the configured version must match the server (postgres SHOW serve
   assert.equal([...rd6.containers.values()].length, 0);
   // no secret in the message
   for (const c of rd6.calls) for (const v of Object.values(c.opts?.env || {})) assert.ok(!String(e1.message).includes(v));
+});
+
+// Final review I-4: the home tag, and provisionServices labelling every container with its FACTORY_HOME's tag.
+test('home tag: a 16-hex hash of the canonical FACTORY_HOME (never the path); provisioned containers carry it', async () => {
+  const t = S.homeTag('/tmp/some/factory-home');
+  assert.match(t, /^[0-9a-f]{16}$/);
+  assert.equal(S.homeTag('/tmp/some/factory-home'), t);
+  assert.notEqual(S.homeTag('/tmp/some/other-home'), t);
+  const fake = createFakeDocker();
+  const h = await provision(fake, SPECS, { home: HOME });
+  for (const c of fake.containers.values()) assert.equal(c.labels['factory.home'], HOME);
+  await h.stop();
+  const dflt = createFakeDocker();
+  const h2 = await provision(dflt);
+  for (const c of dflt.containers.values()) assert.equal(c.labels['factory.home'], S.homeTag(), 'default: this process\'s FACTORY_HOME');
+  await h2.stop();
 });

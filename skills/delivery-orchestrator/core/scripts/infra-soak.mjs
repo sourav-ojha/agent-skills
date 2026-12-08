@@ -38,7 +38,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseConfig, CONFIG_PATH } from './lib/config.mjs';
 import { gitSafeOpts, gitEnv } from './lib/gitsafe.mjs';
-import { LABEL } from './lib/services.mjs';
+import { LABEL, HOME_LABEL, homeTag } from './lib/services.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 const LIB = path.join(path.dirname(SELF), 'lib');
@@ -388,8 +388,10 @@ async function forceClean({ w, runIds, VF }) {
     const pid = Number(line.trim().split(/\s+/)[0]);
     if (pid > 1 && pid !== process.pid) { try { process.kill(pid, 'SIGKILL'); did.push(`killed docker client ${pid}`); } catch { /* gone */ } }
   }
+  // I-4: only this soak's own containers: its run ids AND its FACTORY_HOME's tag (never a real factory run's or another test's)
+  const mine = `label=${HOME_LABEL}=${homeTag(w.fh)}`;
   for (const id of runIds) {
-    for (const c of dockerSync('ps', '-aq', '--filter', `label=${LABEL}=${id}`).out) { dockerSync('rm', '-f', '-v', c); did.push(`removed container ${c}`); }
+    for (const c of dockerSync('ps', '-aq', '--filter', `label=${LABEL}=${id}`, '--filter', mine).out) { dockerSync('rm', '-f', '-v', c); did.push(`removed container ${c}`); }
   }
   for (const d of ['work/o__r', 'tmp', 'trash']) for (const n of lsDir(path.join(w.fh, d))) { fs.rmSync(path.join(w.fh, d, n), { recursive: true, force: true }); did.push(`removed ${d}/${n}`); }
   spawnSync('git', ['worktree', 'prune'], { cwd: w.clone, env: gitEnv() });

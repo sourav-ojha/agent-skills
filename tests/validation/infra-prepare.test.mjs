@@ -12,6 +12,9 @@ const svc = await import(path.join(SK, 'core', 'scripts', 'lib', 'services.mjs')
 const PG = `postgres@sha256:${'a'.repeat(64)}`;
 const RD = `redis@sha256:${'b'.repeat(64)}`;
 const config = { app: { services: { postgres: { image: PG, version: '17' }, redis: { image: RD, version: '7' } } } };
+// I-4: every object a driver makes carries factory.home (a hash of its FACTORY_HOME); TAG is this file's own home for the direct calls
+const TAG = 'a1b2c3d4e5f60718';
+const own = (run, tag = TAG) => ({ 'factory.run': run, 'factory.home': tag });
 const verbs = (f, ...v) => f.calls.filter((c) => c.argv[0] === v[0] && (v[1] === undefined || c.argv[1] === v[1]));
 
 // ---- prepareImages ----------------------------------------------------------------------------------------------------------
@@ -51,13 +54,13 @@ test('prepare: a config without services pulls nothing', async () => {
 // ---- startupSweep -----------------------------------------------------------------------------------------------------------
 test('sweep: removes labeled leftovers, leaves an unlabeled container alone, skips a live run', async () => {
   const f = createFakeDocker();
-  const dead = f.add({ labels: { 'factory.run': 'run-dead' }, image: PG });
-  const dead2 = f.add({ labels: { 'factory.run': 'run-dead' }, image: RD, status: 'exited' });
-  const live = f.add({ labels: { 'factory.run': 'run-live' }, image: PG });
+  const dead = f.add({ labels: own('run-dead'), image: PG });
+  const dead2 = f.add({ labels: own('run-dead'), image: RD, status: 'exited' });
+  const live = f.add({ labels: own('run-live'), image: PG });
   const mine = f.add({ labels: {}, image: 'postgres@sha256:' + 'd'.repeat(64) });  // someone's own long-running container
   const mine2 = f.add({ labels: { 'com.docker.compose.project': 'x' }, image: RD });
-  f.volumes.set('v-dead', { 'factory.run': 'run-dead' }); f.volumes.set('v-live', { 'factory.run': 'run-live' }); f.volumes.set('v-mine', { other: '1' });
-  const r = await svc.startupSweep({ docker: f.docker, isLive: (id) => id === 'run-live' });
+  f.volumes.set('v-dead', own('run-dead')); f.volumes.set('v-live', own('run-live')); f.volumes.set('v-mine', { other: '1' });
+  const r = await svc.startupSweep({ home: TAG, docker: f.docker, isLive: (id) => id === 'run-live' });
   assert.deepEqual(r.removed.sort(), [dead.slice(0, 12), dead2.slice(0, 12), 'volume:v-dead'].sort());
   assert.deepEqual(r.skipped.sort(), [live.slice(0, 12), 'v-live'].sort());
   assert.deepEqual([...f.containers.keys()].sort(), [live, mine, mine2].sort());
@@ -66,23 +69,42 @@ test('sweep: removes labeled leftovers, leaves an unlabeled container alone, ski
 });
 test('sweep: only ever asks docker for labeled objects', async () => {
   const f = createFakeDocker();
-  await svc.startupSweep({ docker: f.docker, isLive: () => false });
+  await svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false });
   for (const c of f.calls) assert.ok(c.argv.includes('label=factory.run') || c.argv[0] === 'rm', JSON.stringify(c.argv));
 });
 test('sweep: a daemon failure is an InfraFault; a removal failure is reported after the others were removed', async () => {
-  await assert.rejects(svc.startupSweep({ docker: createFakeDocker({ daemonDown: true }).docker, isLive: () => false }), svc.InfraFault);
+  await assert.rejects(svc.startupSweep({ home: TAG, docker: createFakeDocker({ daemonDown: true }).docker, isLive: () => false }), svc.InfraFault);
   const f = createFakeDocker();
-  const a = f.add({ labels: { 'factory.run': 'r1' } }); const b = f.add({ labels: { 'factory.run': 'r1' } });
+  const a = f.add({ labels: own('r1') }); const b = f.add({ labels: own('r1') });
   f.cfg.rmFails.add(a);
-  await assert.rejects(svc.startupSweep({ docker: f.docker, isLive: () => false }), svc.InfraFault);
+  await assert.rejects(svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false }), svc.InfraFault);
   assert.ok(!f.containers.has(b));
 });
 test('sweep: a label value that is not a run id is skipped, never removed', async () => {
   const f = createFakeDocker();
-  const odd = f.add({ labels: { 'factory.run': '../x y' } });
-  const r = await svc.startupSweep({ docker: f.docker, isLive: () => false });
-  assert.deepEqual(r, { removed: [], skipped: [odd.slice(0, 12)] });
+  const odd = f.add({ labels: own('../x y') });
+  const r = await svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false });
+  assert.deepEqual(r, { removed: [], skipped: [odd.slice(0, 12)], legacy: [] });
+  // a label value with a space cannot shift the columns into this home's tag: skipped
+  const g = createFakeDocker();
+  const shifted = g.add({ labels: { 'factory.run': `run-x ${TAG}`, 'factory.home': 'zz' } });
+  const r2 = await svc.startupSweep({ home: TAG, docker: g.docker, isLive: () => false });
+  assert.deepEqual(r2, { removed: [], skipped: [shifted.slice(0, 12)], legacy: [] });
   assert.ok(f.containers.has(odd));
+});
+
+test('sweep (I-4): another FACTORY_HOME\'s objects are skipped; objects without factory.home are listed as legacy and never removed', async () => {
+  const f = createFakeDocker();
+  const mineDead = f.add({ labels: own('run-dead') });
+  const theirs = f.add({ labels: own('run-dead', 'ffffffffffffffff') });
+  const legacy = f.add({ labels: { 'factory.run': 'run-old' } });
+  f.volumes.set('v-legacy', { 'factory.run': 'run-old' }); f.volumes.set('v-theirs', own('run-x', 'ffffffffffffffff'));
+  const r = await svc.startupSweep({ home: TAG, docker: f.docker, isLive: () => false });
+  assert.deepEqual(r.removed, [mineDead.slice(0, 12)]);
+  assert.deepEqual(r.legacy.sort(), [legacy.slice(0, 12), 'v-legacy'].sort());
+  assert.ok(f.containers.has(theirs) && f.containers.has(legacy));
+  assert.ok(f.volumes.has('v-legacy') && f.volumes.has('v-theirs'));
+  await assert.rejects(svc.startupSweep({ docker: f.docker, isLive: () => false }), /home tag required/);
 });
 
 // ---- driver wiring ----------------------------------------------------------------------------------------------------------
@@ -97,7 +119,7 @@ test('driver sweep: no services configured => no docker call at all', async () =
 });
 test('driver sweep: removes leftovers and keeps unlabeled containers when no other driver is live', async () => {
   const f = createFakeDocker(); const ctx = ctxFor(config.app.services, f.docker);
-  const dead = f.add({ labels: { 'factory.run': 'old' } }); const mine = f.add({});
+  const dead = f.add({ labels: own('old', svc.homeTag(ctx.fh)) }); const mine = f.add({});
   await fac.dockerSweep(ctx);
   assert.ok(!f.containers.has(dead)); assert.ok(f.containers.has(mine));
 });
@@ -110,9 +132,10 @@ test('driver sweep (R14): another repo\'s live lock spares exactly the run ids i
     h.recordRunId('theirs');
     assert.deepEqual(lock.inspect('p__q', { home }).runIds, ['theirs']);
     const ctx = ctxFor(config.app.services, f.docker, home);
-    const other = f.add({ labels: { 'factory.run': 'theirs' } });
-    const prefix = f.add({ labels: { 'factory.run': 'theirs2' } }); // not an exact match
-    const dead = f.add({ labels: { 'factory.run': 'old' } });
+    const t = svc.homeTag(home);
+    const other = f.add({ labels: own('theirs', t) });
+    const prefix = f.add({ labels: own('theirs2', t) }); // not an exact match
+    const dead = f.add({ labels: own('old', t) });
     await fac.dockerSweep(ctx);
     assert.ok(f.containers.has(other), 'recorded run id: live');
     assert.ok(!f.containers.has(prefix), 'a prefix is not a match');
@@ -131,6 +154,14 @@ test('lock (R14): recordRunId validates its argument and a takeover drops the de
   assert.ok(lock.validLock(doc));
   assert.equal(lock.validLock({ ...doc, run_ids: ['bad id'] }), false);
   h.release();
+});
+test('driver sweep (I-4): a labeled container without factory.home refuses the run (never removed); another home\'s is left alone', async () => {
+  const f = createFakeDocker(); const ctx = ctxFor(config.app.services, f.docker);
+  const other = f.add({ labels: own('old', 'ffffffffffffffff') });
+  const legacy = f.add({ labels: { 'factory.run': 'old' } });
+  await assert.rejects(fac.dockerSweep(ctx), (e) => /no factory\.home label/.test(e.message) && /docker rm -f -v/.test(e.fix ?? ''));
+  assert.ok(f.containers.has(legacy) && f.containers.has(other));
+  assert.ok(!f.calls.some((c) => c.argv[0] === 'rm'));
 });
 test('driver sweep: an unreachable docker warns once and does not throw', async () => {
   const f = createFakeDocker({ daemonDown: true }); const ctx = ctxFor(config.app.services, f.docker);
@@ -236,7 +267,7 @@ const lockLib = await import(path.join(SK, 'core', 'scripts', 'lib', 'lock.mjs')
 const lockHome = () => { const h = tmpDir('sweep-lock-'); fs.mkdirSync(path.join(h, 'locks'), { recursive: true, mode: 0o700 }); return h; };
 test('driver sweep: a lock appearing between the ps listing and the rm stops the removal (locks are re-scanned per object)', async () => {
   const f = createFakeDocker(); const home = lockHome();
-  const leftover = f.add({ labels: { 'factory.run': 'old' } });
+  const leftover = f.add({ labels: own('old', svc.homeTag(home)) });
   let h = null;
   // another driver locks right after the listing and records the run id (R14: before its container starts)
   const docker = async (argv, o) => { const r = await f.docker(argv, o); if (argv[0] === 'ps') { h = lockLib.acquire('p__q', { home }); h.recordRunId('old'); } return r; };
@@ -251,7 +282,7 @@ test('driver sweep: a lock appearing between the ps listing and the rm stops the
 test('driver sweep: a stale lock does not block the sweep', async () => {
   const f = createFakeDocker(); const home = lockHome();
   const h = lockLib.acquire('p__q', { home });
-  const leftover = f.add({ labels: { 'factory.run': 'old' } });
+  const leftover = f.add({ labels: own('old', svc.homeTag(home)) });
   const ctx = ctxFor(config.app.services, f.docker, home);
   ctx.deps.lockSys = { startOf: () => null }; // the recorded holder is gone
   await fac.dockerSweep(ctx);
@@ -263,7 +294,7 @@ test('driver sweep: an unreadable lock or an odd file name blocks the sweep with
   for (const [name, why] of [['x__y.lock', /x__y \(unreadable\)/], ['weird.lock.takeover', /weird\.lock\.takeover \(unexpected file name\)/]]) {
     const f = createFakeDocker(); const home = lockHome();
     fs.writeFileSync(path.join(home, 'locks', name), 'garbage');
-    const leftover = f.add({ labels: { 'factory.run': 'old' } }); f.add({ labels: { 'factory.run': 'old2' } });
+    const leftover = f.add({ labels: own('old', svc.homeTag(home)) }); f.add({ labels: own('old2', svc.homeTag(home)) });
     const ctx = ctxFor(config.app.services, f.docker, home);
     await fac.dockerSweep(ctx);
     assert.ok(f.containers.has(leftover), name);
@@ -272,8 +303,8 @@ test('driver sweep: an unreadable lock or an odd file name blocks the sweep with
   }
 });
 test('driver sweep: a partial removal failure is reported as such', async () => {
-  const f = createFakeDocker(); const a = f.add({ labels: { 'factory.run': 'r1' } }); f.cfg.rmFails.add(a);
-  const ctx = ctxFor(config.app.services, f.docker);
+  const f = createFakeDocker(); const ctx = ctxFor(config.app.services, f.docker);
+  const a = f.add({ labels: own('r1', svc.homeTag(ctx.fh)) }); f.cfg.rmFails.add(a);
   await fac.dockerSweep(ctx);
   assert.match(ctx.lines.join('|'), /sweep failed \(some leftovers may remain\)/);
 });

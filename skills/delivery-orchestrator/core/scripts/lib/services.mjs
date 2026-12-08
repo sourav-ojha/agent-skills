@@ -15,8 +15,11 @@
 // Task 4 (below provisionServices) adds the builder-reachable roles, the protected template, the per-scenario-run reset and the
 // Redis builder ACL, as handle methods; ownerUrl, appUrl and the redis url stay null until bootstrap() fills them.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { DIGEST_IMAGE } from './config.mjs';
+import { factoryHome } from './factoryhome.mjs';
 
 export class InfraFault extends Error {
   constructor(message, { service = null } = {}) {
@@ -32,6 +35,15 @@ const CONTAINER_ID = /^[0-9a-f]{12,64}$/;
 const MAX_MSG = 2000;
 
 export const LABEL = 'factory.run';
+// Final review I-4: every container also carries the FACTORY_HOME it belongs to (a hash, never the path), so a startup sweep removes
+// only its own home's leftovers and never another FACTORY_HOME's live run (the soak, a gated test, a second factory home).
+export const HOME_LABEL = 'factory.home';
+const HOME_TAG = /^[0-9a-f]{16}$/;
+export function homeTag(fh = factoryHome()) {
+  let p;
+  try { p = fs.realpathSync.native(fh); } catch { p = path.resolve(fh); }
+  return crypto.createHash('sha256').update(p).digest('hex').slice(0, 16);
+}
 export const LIMITS = Object.freeze({
   postgres: Object.freeze({ memory: '1g', cpus: '2' }),
   redis: Object.freeze({ memory: '256m', cpus: '1' }),
@@ -73,12 +85,13 @@ export function newSecret() {
 }
 
 // Pure: the `docker run` argv (without the leading `docker`) for one service.
-export function dockerRunArgv(spec, { runId, name, secret }) {
+export function dockerRunArgv(spec, { runId, name, secret, home }) {
   const svc = serviceOf(name);
   if (!svc) throw new Error(`dockerRunArgv: unknown service ${JSON.stringify(name)}`);
   if (typeof spec?.image !== 'string' || !DIGEST_IMAGE.test(spec.image)) throw new Error(`dockerRunArgv: ${name} image must be pinned by digest (name@sha256:<64 hex>)`);
   if (typeof runId !== 'string' || !RUN_ID.test(runId)) throw new Error('dockerRunArgv: invalid run id');
   if (typeof secret !== 'string' || !SECRET.test(secret)) throw new Error('dockerRunArgv: invalid secret');
+  if (typeof home !== 'string' || !HOME_TAG.test(home)) throw new Error('dockerRunArgv: invalid home tag');
   const lim = LIMITS[name];
   return [
     'run', '-d',
@@ -92,6 +105,7 @@ export function dockerRunArgv(spec, { runId, name, secret }) {
     '--read-only',
     ...svc.tmpfs.flatMap((t) => ['--tmpfs', t]),
     '--label', `${LABEL}=${runId}`,
+    '--label', `${HOME_LABEL}=${home}`,
     '-p', `127.0.0.1::${svc.port}`,
     ...svc.env().flatMap((e) => ['-e', e]),
     spec.image,
@@ -141,7 +155,7 @@ const sleepReal = (ms) => new Promise((r) => setTimeout(r, ms));
 // specs: config.app.services ({ postgres?: { image, version, extensions? }, redis?: { image, version } }).
 // Returns ServiceHandles: { postgres?: { port, adminUrl, ownerUrl: null, appUrl: null, containerId, adminPassword },
 //                           redis?: { port, url: null, adminUrl, containerId, adminPassword }, stop() }.
-export async function provisionServices(specs, { runId, docker, now = Date.now, sleep = sleepReal, readyTimeoutMs = 60_000, pollMs = 250 } = {}) {
+export async function provisionServices(specs, { runId, docker, home = homeTag(), now = Date.now, sleep = sleepReal, readyTimeoutMs = 60_000, pollMs = 250 } = {}) {
   if (typeof docker !== 'function') throw new Error('provisionServices: docker seam required');
   if (typeof runId !== 'string' || !RUN_ID.test(runId)) throw new Error('provisionServices: invalid run id');
   const names = ORDER.filter((n) => specs && Object.hasOwn(specs, n) && specs[n]);
@@ -152,7 +166,7 @@ export async function provisionServices(specs, { runId, docker, now = Date.now, 
   const known = Object.values(secrets);
   const redact = redactor(known);
   // Every argv is built (and every spec checked) before anything starts, so programmer misuse never leaves a container behind.
-  const argvs = Object.fromEntries(names.map((n) => [n, dockerRunArgv(specs[n], { runId, name: n, secret: secrets[n] })]));
+  const argvs = Object.fromEntries(names.map((n) => [n, dockerRunArgv(specs[n], { runId, name: n, secret: secrets[n], home })]));
   const started = []; // { name, id, removed }
 
   const stop = async () => {
@@ -331,34 +345,40 @@ export async function missingImages({ config, docker } = {}) {
 // ---- startup sweep (spec "Per-run lifecycle" step 1) ----------------------------------------------------------------------------
 // Removes what a dead run left behind: containers (and dangling volumes) carrying the factory.run label whose run is not live per
 // isLive(runId). Only labeled objects are ever listed or touched: other people's containers on this machine are never named to docker.
-// removed: container ids (12 hex) and `volume:<name>`; skipped: live ones and label values that are not run ids (left alone).
-export async function startupSweep({ docker, isLive } = {}) {
+// removed: container ids (12 hex) and `volume:<name>`; skipped: live ones, another FACTORY_HOME's (factory.home differs) and label
+// values that are not run ids (left alone); legacy: objects with no factory.home label (an older version, or not made by a driver):
+// never removed, the caller refuses to start until a person removes them.
+export async function startupSweep({ docker, isLive, home } = {}) {
   if (typeof docker !== 'function' || typeof isLive !== 'function') throw new Error('startupSweep: docker and isLive required');
+  if (typeof home !== 'string' || !HOME_TAG.test(home)) throw new Error('startupSweep: home tag required');
   const redact = redactor([]); // no secrets here; see prepareImages
   // isLive is evaluated per object, immediately before its removal (never cached): a run that went live since the listing is seen.
   const list = async (argv, what) => {
     const r = await call(docker, argv, {}, { redact, service: null, what });
     if (r.code !== 0) throw new InfraFault(`docker ${what} failed (code ${r.code}): ${redact(r.stderr.trim().slice(0, 300))}`);
-    return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const i = l.indexOf(' '); return i < 0 ? [l, ''] : [l.slice(0, i), l.slice(i + 1).trim()]; });
+    return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => { const cols = l.split(' '); return cols.length > 3 ? [cols[0], null, null] : [cols[0], cols[1] ?? '', cols[2] ?? '']; /* single spaces in the format keep an empty label's column; a label value with a space is unattributable (null: skipped) */ });
   };
-  const removed = []; const skipped = []; const failed = [];
-  const judge = (name, runId, okName) => {
-    if (!okName.test(name) || !RUN_ID.test(runId)) { skipped.push(name); return false; } // not something this driver created: leave it
+  const removed = []; const skipped = []; const failed = []; const legacy = [];
+  const judge = (name, runId, okName, tag) => {
+    if (!okName.test(name) || runId === null) { skipped.push(name); return false; }
+    if (!tag) { legacy.push(name); return false; } // no home label: never removed; the caller refuses
+    if (tag !== home) { skipped.push(name); return false; } // another FACTORY_HOME's
+    if (!RUN_ID.test(runId)) { skipped.push(name); return false; } // not something this driver created: leave it
     if (isLive(runId)) { skipped.push(name); return false; }
     return true;
   };
-  for (const [id, runId] of await list(['ps', '-a', '--filter', `label=${LABEL}`, '--format', `{{.ID}} {{.Label "${LABEL}"}}`], 'ps')) {
-    if (!judge(id, runId, CONTAINER_ID)) continue;
+  for (const [id, runId, tag] of await list(['ps', '-a', '--filter', `label=${LABEL}`, '--format', `{{.ID}} {{.Label "${LABEL}"}} {{.Label "${HOME_LABEL}"}}`], 'ps')) {
+    if (!judge(id, runId, CONTAINER_ID, tag)) continue;
     const r = await call(docker, ['rm', '-f', '-v', id], {}, { redact, service: null, what: 'rm' });
     if (r.code === 0 || /No such container/i.test(r.stderr)) removed.push(id); else failed.push(`${short(id)}: ${r.stderr.trim().slice(0, 200)}`);
   }
-  for (const [name, runId] of await list(['volume', 'ls', '--filter', `label=${LABEL}`, '--filter', 'dangling=true', '--format', `{{.Name}} {{.Label "${LABEL}"}}`], 'volume ls')) {
-    if (!judge(name, runId, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/)) continue;
+  for (const [name, runId, tag] of await list(['volume', 'ls', '--filter', `label=${LABEL}`, '--filter', 'dangling=true', '--format', `{{.Name}} {{.Label "${LABEL}"}} {{.Label "${HOME_LABEL}"}}`], 'volume ls')) {
+    if (!judge(name, runId, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/, tag)) continue;
     const r = await call(docker, ['volume', 'rm', name], {}, { redact, service: null, what: 'volume rm' });
     if (r.code === 0 || /no such volume/i.test(r.stderr)) removed.push(`volume:${name}`); else failed.push(`volume ${name}: ${r.stderr.trim().slice(0, 200)}`);
   }
   if (failed.length) throw new InfraFault(`could not remove leftovers: ${failed.join('; ')}`);
-  return { removed, skipped };
+  return { removed, skipped, legacy };
 }
 
 // The real seam: runs the docker CLI without a shell. The client gets only an allowlisted env (what docker needs to find its

@@ -58,6 +58,8 @@ export function createFakeDocker(inject = {}) {
   const newId = () => (++seq).toString(16).padStart(12, '0') +'f'.repeat(52);
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
   const fail = (stderr, code = 1) => ({ code, stdout: '', stderr });
+  // a Go template subset: {{.ID}} / {{.Name}} and {{.Label "k"}} (empty when absent)
+  const render = (fmt, fields, labels) => String(fmt).replace(/\{\{\.Label "([^"]+)"\}\}/g, (_, k) => labels[k] ?? '').replace(/\{\{\.(\w+)\}\}/g, (_, k) => fields[k] ?? '');
   const find = (ref) => containers.get(ref) || [...containers.values()].find((c) => c.id.startsWith(ref));
 
   const state = () => ({ psql: [], redisCmds: [], pgRoleSettings: 0, pgIsTemplate: false, pgDbExists: false, pgDbOpen: false, pgRolePasswords: {}, aclUsers: new Set() });
@@ -181,7 +183,7 @@ export function createFakeDocker(inject = {}) {
         const filters = []; let fmt = null;
         for (let i = 1; i < args.length; i++) { if (args[i] === '--filter') filters.push(args[++i]); else if (args[i] === '--format') fmt = args[++i]; }
         const hit = [...volumes].filter(([, labels]) => filters.every((f) => { const m = /^label=([^=]+)(?:=(.*))?$/.exec(f); return !m ? f === 'dangling=true' : m[1] in labels && (m[2] === undefined || labels[m[1]] === m[2]); }));
-        return ok(hit.map(([n, labels]) => (fmt ? `${n} ${labels['factory.run'] ?? ''}` : n) + '\n').join(''));
+        return ok(hit.map(([n, labels]) => (fmt ? render(fmt, { Name: n }, labels) : n) + '\n').join(''));
       }
       case 'run': return run(args, opts);
       case 'port': {
@@ -233,7 +235,7 @@ export function createFakeDocker(inject = {}) {
         });
         const fi = args.indexOf('--format');
         const rows = [...containers.values()].filter((c) => (all || c.status === 'running') && match(c));
-        if (fi >= 0) return ok(rows.map((c) => `${c.id.slice(0, 12)} ${c.labels['factory.run'] ?? ''}\n`).join(''));
+        if (fi >= 0) return ok(rows.map((c) => `${render(args[fi + 1], { ID: c.id.slice(0, 12) }, c.labels)}\n`).join(''));
         return ok(rows.map((c) => c.id.slice(0, 12) + '\n').join(''));
       }
       default: return fail(`unknown command: ${cmd}`, 125);

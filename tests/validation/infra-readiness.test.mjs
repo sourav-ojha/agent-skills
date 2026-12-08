@@ -270,7 +270,8 @@ test('a docker sweep spares a run id the readiness lock records, and removes it 
   const { dockerSweep } = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'factory.mjs'));
   const fh = tmpDir('rd-lock-');
   const fake = createFakeDocker({});
-  const id = fake.add({ labels: { 'factory.run': 'readiness-abcdef012345' } });
+  const { homeTag } = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib', 'services.mjs'));
+  const id = fake.add({ labels: { 'factory.run': 'readiness-abcdef012345', 'factory.home': homeTag(fh) } });
   const lock = acquire('o__r-readiness', { home: fh, register: () => () => {} });
   lock.recordRunId('readiness-abcdef012345');
   const ctx = { policy: { app: { services: {} } }, deps: { docker: fake.docker }, fh, key: 'o__r', out: () => {} };
