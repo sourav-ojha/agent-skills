@@ -49,18 +49,26 @@ const SECRET_PATTERNS = [
 ];
 // Key names that look like they hold a credential. Over-matching is intended (fail closed): profile prose should not use
 // `Token: ...`-style labels.
-const CRED_KEY = /pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|cookie|signature|salt|dsn|conn(?:ection)?[_-]?str|bearer/i;
+const CRED_KEY = /pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|auth|session|cookie|signature|salt|dsn|conn(?:ection)?[_-]?str|bearer|(?:^|[_-])(?:key|api)$/i;
 // key (optionally quoted, may follow `-`/`--`/`?`/`&`) then `=`, `:`, `=>` or `:=`, then a value. `[file:line]` cites are removed first.
 const KV = /(?:^|[^A-Za-z0-9_.])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?:=>|:=|=|:)[ \t]*["']?[^\s"'`,;)\]}]/g;
 const TAG = /<([A-Za-z_][A-Za-z0-9_.-]*)[^<>]{0,100}>[ \t]*[^<\s]/g; // <password>value</password>
 const BEARER = /\bBearer[ \t]+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=])[A-Za-z0-9._~+/=-]{8,}/i;
+// Credential values given without `=`/`:`: `--password <v>`, `-p<v>`, `X-Api-Key <v>`, prose "the token is <v>" (a value with a digit
+// or symbol, so "the token is stored in Redis" stays prose).
+const CRED_VALUE = [/--?(?:password|passwd|pass|token|secret|api-?key)[ \t]+[^\s-]\S{5,}/i, /(?:^|[ \t])-p[^\s-]\S{5,}/, /\bX-Api-Key[: \t]+\S{8,}/i,
+  /\b(?:password|passwd|secret|token)[ \t]+is[ \t]+(?=\S*[0-9_+/=-])\S{6,}/i];
 const HEX_RUN = /[0-9a-fA-F]{32,}/g; // hex never reaches 4.0 bits/char, so it gets its own rule: 32+ hex chars with digits and letters
 const UUID = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
 // Any control, format (zero-width, bidi, tag characters, soft hyphen), line/paragraph separator or private-use character (tab excepted):
 // they can hide text from a human reviewer.
-const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}]/u;
+// Also variation selectors (which can encode arbitrary bytes after an emoji), combining grapheme joiner, Hangul fillers, braille blank,
+// and every space character other than U+0020.
+const INVIS = '\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Co}\\uFE00-\\uFE0F\\u{E0100}-\\u{E01EF}\\u034F\\u115F\\u1160\\u3164\\uFFA0\\u2800';
+const HIDDEN = new RegExp(`[${INVIS}]|(?! )\\p{Zs}`, 'u');
+const ENTITY = /&#?[A-Za-z0-9]{1,8};/; // `&shy;`, `&#x200b;`: an entity can hide or split text once rendered
 // Markdown emphasis/code/strike/escape marks and format characters can split a secret; checks also run on a copy without them.
-const MARKUP = /[*`~\\\p{Cf}]/gu;
+const MARKUP = new RegExp(`<[^<>]{0,100}>|[*\`~\\\\${INVIS}]|(?! )\\p{Zs}`, 'gu'); // ordinary spaces stay: they separate tokens
 
 const EXTS = ['md', 'mdx', 'txt', 'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'lock', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts',
   'tsx', 'vue', 'svelte', 'astro', 'css', 'scss', 'less', 'html', 'htm', 'sql', 'prisma', 'graphql', 'gql', 'proto', 'py', 'rb', 'go', 'rs', 'java',
@@ -95,23 +103,47 @@ function highEntropy(line) {
 }
 const hexHit = (line) => (line.match(HEX_RUN) || []).some((h) => /\d/.test(h) && /[a-f]/i.test(h));
 
-// Host extraction. Matches `scheme:/host`, `scheme://host` (any number of slashes), protocol-relative `//host`, `www.host`, and bare
-// `host.tld/...` or `host.tld:port/...` whose last label is not a known file extension and that is not itself part of a path.
-const SCHEME_URL = /\b([A-Za-z][A-Za-z0-9+.-]{0,31}):\/+([^\s<>"'`)\]]*)/g;
-const PROTO_REL = /(?:^|[^A-Za-z0-9:/])\/\/([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+// Host extraction, run on the line and on its markup-stripped copies:
+//  - SCHEME_URL: `http(s)/ws(s)/ftp(s):` followed by any number of `/` or `\` (including none), or any other `scheme:` followed by at
+//    least one `/` or `\`. No `\b`, so `_https://` is found. The URL is parsed (backslashes as slashes) for host and userinfo.
+//  - PROTO_REL `//host.tld`, WWW `www.host`.
+//  - BARE `host.tld/`, `host.tld./`, `host.tld:port/`, `1.2.3.4/` not preceded by a path or host character (so `src/x.go/` is a path, but
+//    `x.go/payload` is a host: a file name cannot have `/` after it). The last label must start with a letter, or the host is an IPv4.
+//  - BARE_HOST `host.tld` with no slash whose last label is a common TLD that is not also a common file extension (so `deploy.sh` and
+//    `README.md` stay file names), and PORT `host.tld:port` whose last label is not a file extension (`package.json:9` is a cite).
+//  - USERINFO `user:pass@host.` anywhere.
+const SCHEME_URL = /(?:(https?|wss?|ftps?):([/\\]*)|([A-Za-z][A-Za-z0-9+.-]{0,31}):([/\\]+))([^\s<>"'`)\]]*)/gi;
+const PROTO_REL = /(?:^|[^A-Za-z0-9:/\\])[/\\]{2}([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
 const WWW = /(?<![A-Za-z0-9.-])(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)/gi;
-const BARE = /(?<![A-Za-z0-9_./@:-])((?:[A-Za-z0-9-]+\.)+([A-Za-z][A-Za-z0-9-]{1,62}))(?::\d{1,5})?\//g;
-const hostAllowed = (host, domains) => domains.some((d) => { const x = d.toLowerCase().replace(/^\.+|\.+$/g, ''); return x && (host === x || host.endsWith(`.${x}`)); });
+const BARE = /(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)\.?(?::\d{1,5})?\//g;
+const BARE_HOST = /(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9-]+\.)+([A-Za-z][A-Za-z0-9-]{1,62}))\.?(?![A-Za-z0-9_-])(:\d{1,5})?/g;
+const USERINFO = /(?<![A-Za-z0-9._~%+-])[A-Za-z0-9._~%+-]{1,64}:[^\s@/:]{1,128}@[A-Za-z0-9-]+\./;
+const TLDS = new Set(['com', 'net', 'org', 'io', 'dev', 'app', 'co', 'ai', 'xyz', 'me', 'info', 'biz', 'us', 'uk', 'de', 'fr', 'eu', 'ca', 'au', 'jp', 'cn',
+  'ru', 'nl', 'cloud', 'site', 'online', 'tech', 'store', 'example', 'test', 'invalid', 'local', 'localhost', 'internal', 'onion', 'gg', 'tv', 'ly',
+  'cc', 'ws', 'link', 'page', 'top', 'online', 'live', 'pro', 'shop', 'blog', 'news', 'email', 'space', 'website', 'gov', 'edu', 'mil', 'int']);
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const hostAllowed = (host, domains) => {
+  const h = host.toLowerCase().replace(/\.+$/, '');
+  return domains.some((d) => { const x = d.toLowerCase().replace(/^\.+|\.+$/g, ''); return x && (h === x || h.endsWith(`.${x}`)); });
+};
 function urlChecks(l, o, push, n) {
+  if (USERINFO.test(l)) push(n, 'credentials in URL');
   for (const m of l.matchAll(SCHEME_URL)) {
+    const scheme = m[1] ?? m[3];
+    const rest = m[5].replace(/\\/g, '/');
+    if (!rest && !(m[2] ?? m[4])) continue; // `http:` alone
     let url;
-    try { url = new URL(`${m[1]}://${m[2]}`); } catch { push(n, 'unparseable URL'); continue; }
+    try { url = new URL(`${scheme}://${rest}`); } catch { push(n, 'unparseable URL'); continue; }
     if (url.username || url.password) push(n, 'credentials in URL');
-    if (!url.hostname || !hostAllowed(url.hostname.toLowerCase(), o.domains)) push(n, 'URL host not in domains');
+    if (!url.hostname || !hostAllowed(url.hostname, o.domains)) push(n, 'URL host not in domains');
   }
-  const hosts = [...[...l.matchAll(PROTO_REL)].map((m) => m[1]), ...[...l.matchAll(WWW)].map((m) => m[1]),
-    ...[...l.matchAll(BARE)].filter((m) => !EXT_SET.has(m[2].toLowerCase())).map((m) => m[1])];
-  for (const h of hosts) if (!hostAllowed(h.toLowerCase(), o.domains)) push(n, 'URL host not in domains');
+  const hosts = [...[...l.matchAll(PROTO_REL)].map((m) => m[1]), ...[...l.matchAll(WWW)].map((m) => m[1])];
+  for (const m of l.matchAll(BARE)) { const last = m[1].split('.').at(-1); if (/^[A-Za-z][A-Za-z0-9-]+$/.test(last) || IPV4.test(m[1])) hosts.push(m[1]); }
+  for (const m of l.matchAll(BARE_HOST)) {
+    const tld = m[2].toLowerCase();
+    if (TLDS.has(tld) || (m[3] && !EXT_SET.has(tld))) hosts.push(m[1]);
+  }
+  for (const h of hosts) if (!hostAllowed(h, o.domains)) push(n, 'URL host not in domains');
 }
 
 // Checks every line (front matter included) for length, hidden characters, secret material and URLs. Pushes {line, why}; never the
@@ -119,6 +151,7 @@ function urlChecks(l, o, push, n) {
 function contentChecks(l, n, o, push, { hashLine }) {
   if (l.length > MAX_CHARS) { push(n, `line is ${l.length} characters (max ${MAX_CHARS})`); return false; }
   if (HIDDEN.test(l.replace(/\t/g, ' '))) push(n, 'control, zero-width, bidi or other hidden character');
+  if (ENTITY.test(l)) push(n, 'HTML entity (can hide or split text)');
   const stripped = l.replace(MARKUP, '');
   for (const v of [l, stripped, stripped.replace(/_/g, '')]) for (const [kind, re] of SECRET_PATTERNS) if (re.test(v)) push(n, `secret pattern: ${kind}`);
   if (!hashLine) {
@@ -132,7 +165,8 @@ function contentChecks(l, n, o, push, { hashLine }) {
   for (const m of noCites.matchAll(KV)) if (CRED_KEY.test(m[1]) && !EXT.test(m[1])) { push(n, 'credential-looking key assigned a value'); break; }
   for (const m of noCites.matchAll(TAG)) if (CRED_KEY.test(m[1])) { push(n, 'credential-looking key assigned a value'); break; }
   if (BEARER.test(l)) push(n, 'bearer token');
-  urlChecks(l, o, push, n);
+  if (CRED_VALUE.some((re) => re.test(l))) push(n, 'credential-looking key assigned a value');
+  for (const v of new Set([l, stripped, stripped.replace(/_/g, '')])) urlChecks(v, o, push, n);
   return true;
 }
 
@@ -172,7 +206,11 @@ const INSTRUCTION = /\b(?:must|never|always|do not|don't|shall|required|forbidde
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+\S/;
 const DOC_ITEM = /^- `([A-Za-z0-9_./@+-]{1,200})`: ([^`]{1,100})$/;
 const SKILL_ITEM = new RegExp(`^- \`[A-Za-z0-9_.:-]{1,64}\`: (?:use as (?:${ROLES.join('|')})|leave alone)$`);
-const FENCE = /^ {0,3}(```|~~~)/;
+// Fences: an opening fence carries at most a language tag; a closing fence is the same marker character, at least as long, and nothing
+// else. Any other line starting with a fence marker outside a fence is rejected; inside a fence it is content (a statement).
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([A-Za-z0-9_+-]{0,20})$/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_ANY = /^ {0,3}(?:```|~~~)/;
 const HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const H2 = /^ {0,3}##[ \t]+(.*)$/;
 const h2Text = (s) => { let t = s.trimEnd(); const u = t.replace(/#+$/, ''); if (u !== t && (u === '' || /[ \t]$/.test(u))) t = u.trimEnd(); return t; };
@@ -224,8 +262,14 @@ export function lintProfile(text, o) {
     const l = lines[i];
     const n = i + 1;
     if (!contentChecks(l, n, o, push, { hashLine: false })) continue;
-    const f = FENCE.exec(l);
-    if (f) { fence = fence === null ? f[1] : fence === f[1] ? null : fence; continue; }
+    if (fence === null) {
+      const fo = FENCE_OPEN.exec(l);
+      if (fo) { fence = { ch: fo[1][0], len: fo[1].length }; continue; }
+      if (FENCE_ANY.test(l)) { push(n, 'code fence line carries text (only a language tag is allowed)'); continue; }
+    } else {
+      const fc = FENCE_CLOSE.exec(l);
+      if (fc && fc[1][0] === fence.ch && fc[1].length >= fence.len) { fence = null; continue; }
+    }
     if (fence === null) {
       if (!l.trim()) continue;
       const h2 = H2.exec(l);
