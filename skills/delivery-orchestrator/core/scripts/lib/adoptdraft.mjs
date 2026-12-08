@@ -15,7 +15,12 @@ const CI_DIRS = new Set(['.circleci', '.buildkite']);
 // host path in agent-neutral files; this is a path we HOLD in a target repo (data), not host coupling, so the name is assembled
 // (same approach as adoptinv.mjs RULE_DOCS).
 const AGENT_DIR = `${'.claude'}/`;
-const MAX_HOLD = 50; // config.mjs hold_paths cap
+const MAX_HOLD = 50;
+const VERIFIED = 'factory/verified';
+const DEFAULT_HOLDS = () => [
+  { p: '.factory/', cite: 'adopt default: the factory profile (.factory/**)' },
+  { p: AGENT_DIR, cite: `adopt default: agent settings and repo-local skills (${AGENT_DIR}**)` },
+]; // config.mjs hold_paths cap
 const DIGEST = /@sha256:([0-9a-f]{64})$/;
 const VERSION = /^(\d+(?:\.\d+)*)/;
 // A directory name usable verbatim in a hold_paths glob: no control characters, no glob characters, not too long.
@@ -69,12 +74,19 @@ export async function draftConfig(inv, o = {}) {
   if (typeof o.gh === 'function') {
     try { prot = requiredStatusChecks({ gh: o.gh, repo: o.repo, base }); } catch { prot = { state: 'unknown', names: [] }; }
   }
+  // A written checks.required REPLACES live branch protection (empty means "use protection"), so a partial read (one endpoint
+  // failed) would write fewer checks than the repo requires: treat it as unknown and write nothing.
+  if (prot.state === 'found' && prot.complete !== true) prot = { state: 'unknown', names: [] };
   const fromProtection = prot.state === 'found' ? [...new Set(prot.names)] : [];
+  // factory/verified is posted only after CI passed; naming it in checks.required would make CI wait on itself (configschema, fileProblems).
+  const verified = fromProtection.filter((n) => n.toLowerCase() === VERIFIED);
+  const requiredNames = fromProtection.filter((n) => n.toLowerCase() !== VERIFIED);
+  if (verified.length) conflicts.push(`checks.required: branch protection requires ${verified.join(', ')}, which is posted only after CI passed; it is left out of checks.required (branch protection still requires it at merge)`);
   const jobNames = [];
   for (const wf of inv.workflows || []) for (const j of wf.jobs || []) if (j.onPullRequest && !jobNames.includes(j.name)) jobNames.push(j.name);
-  if (fromProtection.length) {
+  if (requiredNames.length) {
     const repo = o.repo || '<repo>';
-    units.push({ key: 'checks.required', value: fromProtection, cite: `branch protection (gh api repos/${repo}/branches/${base}/protection and repos/${repo}/rules/branches/${base})` });
+    units.push({ key: 'checks.required', value: requiredNames, cite: `branch protection (gh api repos/${repo}/branches/${base}/protection and repos/${repo}/rules/branches/${base})` });
   }
 
   // ---- local_checks: the quick tier, as argument lists ----
@@ -86,8 +98,7 @@ export async function draftConfig(inv, o = {}) {
   // ---- hold_paths ----
   const hold = [];
   const addHold = (p, cite) => { if (!hold.some((h) => h.p === p)) hold.push({ p, cite }); };
-  addHold('.factory/', 'adopt default: the factory profile (.factory/**)');
-  addHold(AGENT_DIR, `adopt default: agent settings and repo-local skills (${AGENT_DIR}**)`);
+  for (const h of DEFAULT_HOLDS()) addHold(h.p, h.cite);
   const ciFiles = [...(inv.workflows || []).map((w) => w.file), ...(inv.missing || []).filter((m) => m.startsWith('workflow:')).map((m) => m.slice(9))];
   if (ciFiles.length) addHold('.github/workflows/', `CI workflows (${ciFiles.join(', ')})`);
   let authCite = null;
@@ -120,7 +131,11 @@ export async function draftConfig(inv, o = {}) {
     const v = k.tag ? VERSION.exec(k.tag) : null;
     if (!v || v[1].length > 20) { unsupported.push(`${at}: image ${s.image} has no version tag, so the server version is unknown; write the tag (${k.kind}:<version>@sha256:...) or set app.services.${k.kind}.version by hand`); continue; }
     if (services[k.kind]) { unsupported.push(`${at}: a second ${k.kind} service; only one is supported, so it is not mapped`); continue; }
-    services[k.kind] = { value: { image: `${k.repo}@sha256:${m[1]}`, version: v[1] }, cite: `${s.cite} (image ${s.image})` };
+    const value = { image: `${k.repo}@sha256:${m[1]}`, version: v[1] };
+    // Validate the service alone first, so the process env and app.migrate reference only services that will be written.
+    const errs = parseConfig({ app: { services: { [k.kind]: value } } }).errors;
+    if (errs.length) { dropped.push({ key: `app.services.${k.kind}`, why: errs.join('; ') }); continue; }
+    services[k.kind] = { value, cite: `${s.cite} (image ${s.image})` };
   }
   const withPorts = others.filter(({ s }) => (s.ports || []).length);
   for (const { s, at } of others) {
@@ -164,10 +179,12 @@ export async function draftConfig(inv, o = {}) {
   if (inv.truncated) unsupported.push('the file list was truncated; directories past the cap were not considered for hold_paths');
 
   // ---- validate: drop every key the parser rejects, until the doc is clean ----
+  // o.validate: test seam only (doc -> error strings); defaults to the config parser plus validateChange.
+  const validate = typeof o.validate === 'function' ? o.validate : (doc) => [...parseConfig(doc).errors, ...validateChange({}, doc, 'project').errors];
   let live = units;
   for (let round = 0; round < 100; round++) {
     const { doc, keyed } = build(live);
-    const errs = [...new Set([...parseConfig(doc).errors, ...validateChange({}, doc, 'project').errors])];
+    const errs = [...new Set(validate(doc))];
     if (!errs.length) break;
     const kill = new Map();
     for (const msg of errs) {
@@ -180,6 +197,14 @@ export async function draftConfig(inv, o = {}) {
     for (const { key, why } of kill.values()) dropped.push({ key, why: why.join('; ') });
     live = live.filter((u) => !kill.has(u));
   }
+  // Services exist only on the processes path: if the process was dropped, the services would be written with nothing to start.
+  if (live.some((u) => u.key.startsWith('app.services.')) && !live.some((u) => u.key === 'app.processes')) {
+    for (const u of live.filter((x) => x.key.startsWith('app.services.') || x.key === 'app.migrate')) dropped.push({ key: u.key, why: 'app.processes was dropped, and services and migrate need a process to start the app; write app.processes by hand to enable them' });
+    live = live.filter((u) => !u.key.startsWith('app.services.') && u.key !== 'app.migrate');
+  }
+  // The two default hold paths are constants and always kept, even when the fail-closed fallback dropped every unit.
+  const missingDefaults = DEFAULT_HOLDS().filter((h) => !live.some((u) => u.list === 'hold_paths' && u.value === h.p));
+  if (missingDefaults.length) live = [...missingDefaults.map((h) => ({ key: 'hold_paths', list: 'hold_paths', value: h.p, cite: h.cite })), ...live];
   const { doc, keyed } = build(live);
   const cites = Object.fromEntries(keyed.map(([k, u]) => [k, u.cite]));
 

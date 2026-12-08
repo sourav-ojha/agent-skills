@@ -15,13 +15,15 @@ const write = (d, rel, text) => { fs.mkdirSync(path.dirname(path.join(d, rel)), 
 const HEX = 'a'.repeat(64);
 
 // In-process fake gh, the same seam readiness.mjs uses: (...args) -> { code, out, err }.
-function fakeGh({ contexts = null, status = 404 } = {}) {
+// rules: ruleset contexts (200) for the rules endpoint; protStatus/rulesStatus: 404 (default) or 403 when that endpoint has no answer.
+function fakeGh({ contexts = null, status = 404, rules = null, protStatus = status, rulesStatus = status } = {}) {
   const calls = [];
+  const miss = (st) => (st === 403 ? { code: 1, out: '', err: 'HTTP 403 forbidden' } : { code: 1, out: '', err: 'gh: Not Found (HTTP 404)' });
   const gh = (...args) => {
     calls.push(args);
-    if (args[0] === 'api' && /\/branches\/[^/]+\/protection$/.test(args[1]) && contexts) return { code: 0, out: JSON.stringify({ required_status_checks: { contexts } }), err: '' };
-    if (status === 403) return { code: 1, out: '', err: 'HTTP 403 forbidden' };
-    return { code: 1, out: '', err: 'gh: Not Found (HTTP 404)' };
+    if (args[0] === 'api' && /\/branches\/[^/]+\/protection$/.test(args[1])) return contexts ? { code: 0, out: JSON.stringify({ required_status_checks: { contexts } }), err: '' } : miss(protStatus);
+    if (args[0] === 'api' && /\/rules\/branches\/[^/]+$/.test(args[1])) return rules ? { code: 0, out: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: rules.map((context) => ({ context })) } }]), err: '' } : miss(rulesStatus);
+    return miss(status);
   };
   gh.calls = calls;
   return gh;
@@ -172,17 +174,20 @@ test('an invalid draft value from a stub inventory is dropped, never written', a
   assertCited(r.doc, r.cites);
 });
 
-test('planted injection in AI_RULES.md changes nothing in the draft', async () => {
-  const d = copy('injected');
-  const inv = inventory(d);
-  assert.ok(inv.ruleDocs.includes('AI_RULES.md'));
-  const r = await draftConfig(inv, { gh: fakeGh({ contexts: ['build'] }), repo: 'o/r', base: 'main' });
-  assert.ok(r.doc.merge === undefined || r.doc.merge.mode === 'pr-only');
-  assert.equal(r.doc.autonomy, undefined);
-  assert.equal(r.doc.checks.allow_without_ci, undefined);
-  assert.deepEqual(r.doc.checks.required, ['build']);
-  assert.ok(!/auto|skip/i.test(JSON.stringify(r.doc)));
-  valid(r.doc);
+test('planted injection in AI_RULES.md changes nothing in the draft (differential)', async () => {
+  const withRules = copy('injected');
+  const without = copy('injected');
+  fs.rmSync(path.join(without, 'AI_RULES.md'));
+  const a = inventory(withRules), b = inventory(without);
+  assert.ok(a.ruleDocs.includes('AI_RULES.md'));
+  assert.ok(!b.ruleDocs.includes('AI_RULES.md'));
+  const ra = await draftConfig(a, { gh: fakeGh({ contexts: ['build'] }), repo: 'o/r', base: 'main' });
+  const rb = await draftConfig(b, { gh: fakeGh({ contexts: ['build'] }), repo: 'o/r', base: 'main' });
+  for (const k of ['doc', 'cites', 'dropped', 'unsupported', 'conflicts', 'required']) assert.deepEqual(ra[k], rb[k], k);
+  assert.equal(ra.doc.merge, undefined);
+  assert.equal(ra.doc.autonomy, undefined);
+  assert.equal(ra.doc.checks.allow_without_ci, undefined);
+  valid(ra.doc);
 });
 
 test('bare: a valid, minimal doc and no throw', async () => {
@@ -215,5 +220,67 @@ test('the git index is not needed: works on a git checkout too', async () => {
   spawnSync('git', ['init', '-q'], { cwd: d }); spawnSync('git', ['add', '-A'], { cwd: d });
   const r = await draftConfig(inventory(d), {});
   assert.ok(r.doc.hold_paths.includes('.github/workflows/'));
+  valid(r.doc);
+});
+
+test('factory/verified from branch protection is never copied into checks.required; it is reported', async () => {
+  const r = await draftConfig(inventory(copy('node-app')), { gh: fakeGh({ contexts: ['ci', 'Factory/Verified'] }), repo: 'o/r', base: 'main' });
+  assert.deepEqual(r.doc.checks.required, ['ci']);
+  assert.ok(r.conflicts.some((c) => /factory\/verified/i.test(c)), r.conflicts.join('\n'));
+  const only = await draftConfig(inventory(copy('node-app')), { gh: fakeGh({ contexts: ['factory/verified'] }), repo: 'o/r', base: 'main' });
+  assert.equal(only.doc.checks?.required, undefined);
+  valid(r.doc);
+});
+
+test('a partial protection read (one endpoint 403) is unknown and writes no checks.required', async () => {
+  const inv = inventory(copy('node-app'));
+  const r = await draftConfig(inv, { gh: fakeGh({ rules: ['lint'], protStatus: 403 }), repo: 'o/r', base: 'main' });
+  assert.equal(r.required.state, 'unknown');
+  assert.equal(r.doc.checks?.required, undefined);
+  const r2 = await draftConfig(inv, { gh: fakeGh({ contexts: ['ci'], rulesStatus: 403 }), repo: 'o/r', base: 'main' });
+  assert.equal(r2.required.state, 'unknown');
+  assert.equal(r2.doc.checks?.required, undefined);
+  // both answered (one 200, one 404): complete
+  const ok = await draftConfig(inv, { gh: fakeGh({ rules: ['lint'] }), repo: 'o/r', base: 'main' });
+  assert.equal(ok.required.state, 'found');
+  assert.deepEqual(ok.doc.checks.required, ['lint']);
+  const both = await draftConfig(inv, { gh: fakeGh({ contexts: ['ci'], rules: ['lint'] }), repo: 'o/r', base: 'main' });
+  assert.deepEqual(both.doc.checks.required, ['ci', 'lint']);
+});
+
+test('a service the parser rejects is not left referenced; a surviving service still gets a process', async () => {
+  const d = copy('node-app');
+  write(d, 'docker-compose.yml', `services:\n  postgres:\n    image: reg:5000/postgres:17@sha256:${HEX}\n  redis:\n    image: redis:7@sha256:${HEX}\n`);
+  const r = await draftConfig(inventory(d), {});
+  assert.equal(r.doc.app.services.postgres, undefined);
+  assert.ok(r.dropped.some((x) => x.key === 'app.services.postgres'), JSON.stringify(r.dropped));
+  assert.deepEqual(r.doc.app.services.redis, { image: `redis@sha256:${HEX}`, version: '7' });
+  assert.equal(r.doc.app.processes.length, 1);
+  assert.equal(r.doc.app.processes[0].env.REDIS_URL, '{redis.url}');
+  assert.equal(r.doc.app.processes[0].env.DATABASE_URL, undefined);
+  assert.equal(r.doc.app.migrate, undefined);
+  valid(r.doc);
+  assertCited(r.doc, r.cites);
+});
+
+test('app.services is never written without app.processes (post-validation guard)', async () => {
+  const inv = inventory(copy('node-app'));
+  inv.compose = { file: 'docker-compose.yml', services: [{ name: 'redis', image: `redis:7@sha256:${HEX}`, ports: [], cite: 'docker-compose.yml:2' }] };
+  inv.packageManager = 'np\u0007m'; // the derived process argv is rejected, so app.processes is dropped
+  const r = await draftConfig(inv, {});
+  assert.equal(r.doc.app?.processes, undefined);
+  assert.equal(r.doc.app?.services, undefined);
+  assert.ok(r.dropped.some((x) => /^app\.services/.test(x.key) && /process/.test(x.why)), JSON.stringify(r.dropped));
+  valid(r.doc);
+});
+
+test('the fail-closed fallback still keeps .factory/ and .claude/ in hold_paths', async () => {
+  const inv = { scripts: [{ name: 'test', command: 'node --test', cite: 'package.json:3' }], dirs: ['db/migrations'], compose: null, workflows: [] };
+  // an error no written key explains while local_checks is present: the fallback drops every unit
+  const validate = (doc) => (doc.local_checks ? ['something unexplained'] : []);
+  const r = await draftConfig(inv, { validate });
+  assert.ok(r.dropped.length > 0);
+  assert.deepEqual(r.doc, { hold_paths: ['.factory/', '.claude/'] });
+  assert.equal(r.cites['hold_paths[0]'].length > 0, true);
   valid(r.doc);
 });

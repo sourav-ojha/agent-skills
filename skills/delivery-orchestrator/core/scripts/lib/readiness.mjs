@@ -204,10 +204,14 @@ function protection(ctx) {
   if (notFound(a) && notFound(b)) return { state: 'none', reason: `no branch protection or rulesets on ${ctx.base}`, names: [] };
   const okA = a.code === 0, okB = b.code === 0;
   if (!okA && !okB) return { state: 'unknown', reason: 'could not read branch protection (plan or token)', names: [] };
-  return { state: 'found', names: requiredFrom(okA ? parse(a.out) : null, okB ? parse(b.out) : null) };
+  const pa = okA ? parse(a.out) : null, pb = okB ? parse(b.out) : null;
+  // complete: both endpoints answered (2xx with JSON, or 404). False when one failed (plan/token) and the names are only part of the
+  // protection. Additive: existing callers read only state and names.
+  const complete = (okA ? pa !== null : notFound(a)) && (okB ? pb !== null : notFound(b));
+  return { state: 'found', names: requiredFrom(pa, pb), complete };
 }
 
-// Required status checks on `base` from branch protection and rulesets: { state: 'found'|'none'|'unknown', names, reason? }.
+// Required status checks on `base` from branch protection and rulesets: { state: 'found'|'none'|'unknown', names, reason?, complete? }.
 // For the factory driver's start check (branch protection must require factory/verified).
 export const requiredStatusChecks = ({ gh, repo, base }) => protection({ gh, repo, base });
 
