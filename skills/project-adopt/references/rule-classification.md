@@ -9,9 +9,9 @@ rules; point the builder at them under "Docs to read". Extraction is line-based,
 
 | Source line | Rule id |
 |---|---|
-| numbered item `3. text` or `3) text`, numbered heading `## 3. text`, `Rule 3: text`, `R3 - text` | `<file>#<n>` (e.g. `AI_RULES.md#3`) |
+| numbered item `3. text` or `3) text`, numbered heading `## 3. text`, `Rule 3: text`, `R3 - text` (a bare `R<n>` needs a `:` `.` `)` or dash after it, so `R2 access via ...` is not a rule) | `<file>#<n>` (e.g. `AI_RULES.md#3`) |
 | the same number twice in one file (two numbered lists) | `<file>#<n>@<line>` |
-| a bullet with a normative word (MUST, MUST NOT, NEVER, ALWAYS, DO NOT, SHALL, REQUIRED, FORBIDDEN) | `<file>@<line>` |
+| a bullet with an uppercase normative word anywhere (MUST, MUST NOT, NEVER, ALWAYS, DO NOT, SHALL, REQUIRED, FORBIDDEN), or a bullet that starts with never, always, must, do not, don't or shall in any case (`- Never import db from routes`) | `<file>@<line>` |
 
 Lines inside code fences are not rules. A rule's continuation lines (up to the next item, heading, fence or blank line) belong to
 it and are part of its hash. Use the ids exactly as `rules.skeleton.json` gives them.

@@ -109,15 +109,25 @@ test('the guide documents the known limits honestly and claims no exit criteria'
   const g = read(GUIDE);
   for (const re of [/exits? 1/, /pushed/i, /uncommitted/i, /URL/, /Next\.js and React/, /README\.md#setup/, /pending/i]) assert.match(g, re);
   assert.doesNotMatch(g, /exit criteria (?:are )?(?:met|passed)/i);
-  assert.match(g, /committed-bytes[\s\S]{0,300}`adopt finish` again/, 'guide must say older profiles need another finish');
+  // no history that exists only on the unmerged branch (no released profile predates committed-bytes hashing)
+  assert.doesNotMatch(g, /Older profiles|committed-bytes hashing change/);
+  // status: the true state (model-free runs and the OffenFlow extraction done, model-backed items not run, exit open)
+  const status = g.slice(g.indexOf('**Status:**'));
+  assert.match(status, /OffenFlow extraction/);
+  assert.match(status, /not run/i);
+  assert.match(status, /exit[^.]*open/i);
+  assert.doesNotMatch(status, /OffenFlow dry run[^.]*pending/);
+  // URLs: project.md has none; the draft config does (127.0.0.1), so "no URL in any output" would be false
+  assert.doesNotMatch(g, /secret, URL or hostname in any output/);
+  assert.match(g, /no URL or hostname in `project\.md`/);
+  assert.match(g, /no secret in any output/);
 });
 
-test('procedure: re-finish for older profiles, --check exit 1 without origin/<base>, what --fresh deletes, no writes outside the out folder', () => {
+test('procedure: --check exit 1 without origin/<base>, what --fresh deletes, no writes outside the out folder, no .git/info/exclude tip', () => {
   const p = read(path.join(DIR, 'references', 'procedure.md'));
   const g = read(GUIDE);
-  const refresh = p.slice(p.indexOf('## Refresh after drift'));
-  assert.match(refresh, /committed-bytes[\s\S]{0,300}`adopt finish` again/);
-  assert.doesNotMatch(p, /\.git\/info\/exclude/);
+  assert.doesNotMatch(p, /committed-bytes hashing change/);
+  for (const doc of [p, read(ADAPTER)]) assert.doesNotMatch(doc, /\.git\/info\/exclude/);
   for (const doc of [p, g]) assert.match(doc, /no `origin\/<base>` ref/, 'exit 1 without origin/<base> must be documented');
   for (const doc of [p, g, read(SKILL)]) assert.match(doc, /--fresh[^\n]*(?:\n[^\n]*)?rules\.json[^\n]*skills\.json[^\n]*project\.md/, '--fresh must name what it deletes');
   for (const doc of [p, g]) assert.match(doc, /--fresh[\s\S]{0,300}gates\//, 'docs must say --fresh leaves gates/');
@@ -138,7 +148,17 @@ test('registration: validator required files, package script, README row, guides
   assert.equal(lock.skills['project-adopt']?.origin, 'authored');
   const roadmap = read(path.join(REPO, 'docs', 'factory', 'roadmap.md'));
   assert.match(roadmap, /\| 1d \|/);
-  assert.match(roadmap, /implemented, exit criteria pending/);
+  // the honest 1d status: exit open; model-free runs and the OffenFlow extraction done; model-backed items not run
+  const row = roadmap.split('\n').find((l) => l.startsWith('| 1d |'));
+  const sec = roadmap.slice(roadmap.indexOf('### Phase 1d'), roadmap.indexOf('### Phase 2'));
+  for (const t of [row, sec]) {
+    assert.match(t, /implemented/);
+    assert.match(t, /exit (?:criteria )?(?:OPEN|open)/);
+    assert.match(t, /OffenFlow extraction[^;.]*done|done[^;.]*OffenFlow extraction/i);
+    assert.match(t, /not run/i);
+    assert.doesNotMatch(t, /exit criteria (?:are )?(?:met|passed)|exit (?:met|closed)/i);
+  }
+  assert.doesNotMatch(sec, /Not yet run[^.]*`extractRules` counts on OffenFlow/);
 });
 
 test('validate-skills.mjs passes', () => {

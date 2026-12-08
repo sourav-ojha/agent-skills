@@ -20,7 +20,7 @@ Refresh later with "check the project profile for drift" (`adopt <repo> --check`
 
 ## Tips
 - Commit the rule documents first and finish on a pushed commit: finish hashes the committed copies and records `HEAD`.
-- Keep `.factory-adopt/` out of git (`.git/info/exclude`); adopt refuses to run when it is tracked.
+- Never commit `.factory-adopt/`; adopt refuses to run when git tracks files in it.
 - `.claude/**` and `.factory/**` are hold paths for the factory: a feature PR that edits a local skill or the profile waits for you.
 - Repo-local skills are advisory. Builder sessions start with restricted setting sources and may not load them.
 - Other hosts: the skill is agent-neutral (`SKILL.md` plus delivery-orchestrator's Node helper); no other host adapter is written yet.

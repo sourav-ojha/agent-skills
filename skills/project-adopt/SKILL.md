@@ -76,7 +76,7 @@ Detail for every step: [references/procedure.md](references/procedure.md).
 | `adopt <repo-dir> --check [--base B] [--json]` | compares the committed `.factory/project.md` on `origin/<base>` with the repo; writes nothing | 0 no drift or no profile, 1 check incomplete, 2 drift |
 
 Rule ids are `<file>#<n>` for a numbered rule, `<file>#<n>@<line>` when a number repeats in one file, `<file>@<line>` for an
-unnumbered rule (a bullet with MUST, NEVER and the like). Copy them from the skeleton; finish refuses unknown ids and rules whose
+unnumbered rule (a bullet with MUST, NEVER and the like, or one starting with never, always, must or do not). Copy them from the skeleton; finish refuses unknown ids and rules whose
 text changed since the run (hash mismatch: run `adopt` again).
 
 ## Drift

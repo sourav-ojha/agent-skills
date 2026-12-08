@@ -118,7 +118,3 @@ Do not run these yourself. Stop after presenting.
 unreadable profile, no `origin/<base>` ref because the remote was never fetched or does not exist, or no git at all); exit 0 means
 no drift, or an `origin/<base>` that has no profile. To refresh, run the procedure again from step 1; the earlier agent files are
 kept, so update them rather than starting over.
-
-A profile finished before the committed-bytes hashing change (adopt then hashed the working-tree copy, so a rule document with CRLF
-line endings or non-UTF-8 text reads as changed) needs `adopt finish` again: re-run `adopt`, then `adopt finish`, and have the person
-commit the new `.factory/project.md`.

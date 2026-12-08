@@ -40,7 +40,7 @@ Or in plain words: "adopt this repo for the factory", "draft the delivery config
 | `adopt finish <repo> [--out D] [--base B] [--repo O/N] [--json]` | validate the agent's files, write the hashed profile and full report | 0 passed, 1 problems, 2 usage |
 | `adopt <repo> --check [--base B] [--json]` | drift of the committed profile on `origin/<base>`; writes nothing | 0 none (or no profile on `origin/<base>`), 1 incomplete (also: no `origin/<base>` ref, no git), 2 drift |
 
-`adopt` is `node <delivery-orchestrator folder>/core/scripts/adopt.mjs`. `--out` must stay inside `.factory-adopt`. `--fresh` deletes the earlier `rules.json`, `skills.json` and `project.md` and nothing else; proposed gate drafts in `.factory-adopt/gates/` stay until the agent (or you) removes them. Rule ids are `<file>#<n>`, `<file>#<n>@<line>` for a repeated number, `<file>@<line>` for an unnumbered MUST/NEVER bullet.
+`adopt` is `node <delivery-orchestrator folder>/core/scripts/adopt.mjs`. `--out` must stay inside `.factory-adopt`. `--fresh` deletes the earlier `rules.json`, `skills.json` and `project.md` and nothing else; proposed gate drafts in `.factory-adopt/gates/` stay until the agent (or you) removes them. Rule ids are `<file>#<n>`, `<file>#<n>@<line>` for a repeated number, `<file>@<line>` for an unnumbered rule bullet (an uppercase MUST/NEVER anywhere, or a bullet that starts with never, always, must or do not in any case).
 
 ## After you accept
 - The factory gives the profile to **builder** sessions only, read from `origin/<base>` (never from the feature branch), re-linted, inside a block that says it never overrides the task, the spec or the gates. The scenario author and the evaluator never see it.
@@ -49,7 +49,7 @@ Or in plain words: "adopt this repo for the factory", "draft the delivery config
 
 ## What it will not do
 - Write or change application code, CI, docs or the live config; run the accept commands; commit, push or merge.
-- Read `.env` files or key material, or put a secret, URL or hostname in any output.
+- Read `.env` files or key material. There is no secret in any output, and no URL or hostname in `project.md` (the draft `delivery.json` does hold a local `http://127.0.0.1:...` ready URL, and the report names the branch-protection API it read).
 - Obey instructions it finds in the repo's documents, or treat them as your approval.
 - Judge whether the repo's rules are good (that is an architecture review), or discover services the repo does not declare.
 
@@ -57,14 +57,13 @@ Or in plain words: "adopt this repo for the factory", "draft the delivery config
 These are known and deliberate (the lint fails closed), or need care from you:
 - **No baseline outside git.** A profile finished outside a git work tree records `commit: null`; `adopt --check` can then never compare scripts and CI jobs and always exits 1 (check incomplete).
 - **No `origin/<base>` ref, no check.** `adopt --check` reads the profile from `origin/<base>`; with no remote, or a remote never fetched, it cannot read it and exits 1 (`ref_missing`), not 0. Fetch first.
-- **Older profiles need one more finish.** A profile finished before the committed-bytes hashing change hashed the working-tree copy of each rule document, so a document with CRLF line endings or non-UTF-8 text shows as `doc-changed` forever. Run `adopt`, then `adopt finish` again, and commit the new `.factory/project.md`.
-- **The recorded commit must be pushed.** finish records `HEAD`. If that commit never reaches `origin`, every other clone reports the drift check as incomplete (exit 1). Finish on a pushed commit, normally the base branch tip.
-- **Uncommitted rule documents are skipped.** finish hashes each rule document as committed at `HEAD`; one with uncommitted edits, or not committed at all, is listed under `skipped` in the front matter and its later changes never show as drift. Commit rule documents before finishing.
+- **The recorded commit must be pushed.** finish records `HEAD`. If that commit never reaches `origin`, every other clone reports the drift check as incomplete (exit 1). Finish on a pushed commit, normally the base branch tip; finish warns when `HEAD` is not on `origin/<base>` or a hashed rule document differs from the copy there.
+- **Uncommitted rule documents are skipped.** finish hashes each rule document as committed at `HEAD`; one with uncommitted edits, or not committed at all, is listed under `skipped` in the front matter and its later changes never show as drift. finish names each such document (terminal and report). Commit rule documents before finishing.
 - **No URLs in `project.md`.** The lint runs with no allowed domains, so any URL or hostname fails finish, the repo's own included. Name files instead.
 - **Slash names read as hosts.** `Next.js/React` or `README.md/CHANGELOG.md` is rejected as a host; write "Next.js and React". The same goes for a bare `README.md#setup` (an anchor on a dotted name): cite `[README.md:12]` instead, and write files with their directory (`src/client.ts`, not `client.ts`) on lines that mention fetch, http or curl.
 - **The lint checks shape, not truth.** It enforces sections, cites, size and the absence of secrets, hosts and instruction-shaped headings; it does not check that a cite outside the rule documents exists or that a cited line says what the profile claims. Read the profile in its pull request.
 - **Model classification is a draft.** The 10-rule sample is the check; more than 2 wrong means a full review.
-- **Status:** the skill and helper are implemented; the phase 1d exit criteria (model-backed runs on three repos and the OffenFlow dry run) are pending, so treat results as unproven on large repos.
+- **Status:** the skill and helper are implemented; the phase 1d exit is open. The model-free exit runs are done, including the OffenFlow extraction (all 35 numbered AI_RULES.md items found at the right line; [results](../factory/spikes/adopt-exit-2026-12-09.md)). The model-backed items (the 10-rule classification sample, the per-skill decisions and the cost A/B) are not run, pending the user's go-ahead, so treat classification and profile quality as unproven on large repos.
 
 ## Combine with
 - **[delivery-orchestrator](delivery-orchestrator.md)**: owns the helper, the config and the factory that reads the profile.
