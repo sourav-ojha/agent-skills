@@ -476,18 +476,23 @@ test('I-B: URL passwords with an empty user, a raw @ or a / are redacted end to 
   const { redactSecrets, hasSecret } = await import(path.join(SCRIPTS, 'lib', 'adoptprofile.mjs'));
   const P = ['Hunter', '7', 'Fake'].join('');
   for (const [i, o] of [[`redis://:${P}@cache:6379`, 'redis://:[redacted]@cache:6379'], [`postgres://u:Hunt@r2${P}@host/db`, 'postgres://u:[redacted]@host/db'],
-    [`postgres://u:Hu/${P}@host/db`, 'postgres://u:[redacted]@host/db'], [`x postgres://u:${P}@h?y=1 z`, 'x postgres://u:[redacted]@h?y=1 z']]) {
+    [`postgres://u:Hu/${P}@host/db`, 'postgres://u:[redacted]@host/db'], [`x postgres://u:${P}@h?y=1 z`, 'x postgres://u:[redacted]@h?y=1 z'],
+    // I-B': an @ inside the password followed later by / ? or # (the password runs to the last @ of the token)
+    [`postgres://admin:P@ss/w0rd${P}@db/app`, 'postgres://admin:[redacted]@db/app'], [`mysql://x:P@ss#w0rd${P}@h`, 'mysql://x:[redacted]@h'],
+    [`postgres://u:pa@ss?w${P}@h/db`, 'postgres://u:[redacted]@h/db'], [`postgres://u:Hu@n/t@r2${P}@h/db`, 'postgres://u:[redacted]@h/db']]) {
     assert.equal(redactSecrets(i), o);
     assert.ok(hasSecret(i), i);
     assert.ok(!hasSecret(o), o);
   }
   const { dir } = copy('node-app');
   const pj = path.join(dir, 'package.json');
-  fs.writeFileSync(pj, fs.readFileSync(pj, 'utf8').replace('"seed": "node scripts/seed.js"', `"seed": "psql redis://:${P}1@cache:6379"`));
-  fs.writeFileSync(path.join(dir, 'AI_RULES.md'), `# Rules\n\n1. Always write tests first.\n2. Agents use redis://:${P}2@cache for the cache.\n3. Agents: use postgres://u:Hunt@r2${P}3@db/app only.\n`);
+  fs.writeFileSync(pj, fs.readFileSync(pj, 'utf8').replace('"seed": "node scripts/seed.js"', `"seed": "psql redis://:${P}1@cache:6379"`)
+    .replace('"migrate": "node scripts/migrate.js"', `"migrate": "DATABASE_URL=postgres://admin:Zq3P@ss/w0rd${P}4@db/app node m.js"`));
+  fs.writeFileSync(path.join(dir, 'AI_RULES.md'), `# Rules\n\n1. Always write tests first.\n2. Agents use redis://:${P}2@cache for the cache.\n3. Agents: use postgres://u:Hunt@r2${P}3@db/app only.\n4. Agents must use mysql://x:Zq8P@ss#w0rd${P}5@h for reports.\n`);
   const r = run([dir]);
   assert.equal(r.code, 0, r.err);
-  for (const f of outputs(dir)) assert.ok(!out(dir, f).includes(P), `${f} holds a URL password`);
+  for (const f of outputs(dir)) assert.ok(!/Hunter7Fake|w0rd/.test(out(dir, f)), `${f} holds (part of) a URL password`);
+  assert.match(out(dir, 'inventory.json'), /postgres:\/\/admin:\[redacted\]@db\/app/);
   assert.match(out(dir, 'rules.skeleton.json'), /redis:\/\/:\[redacted\]@cache/);
 });
 
@@ -544,4 +549,48 @@ test('m-5: finish refuses output committed after the first run; --fresh deletes 
   const f = run(['finish', dir]);
   assert.equal(f.code, 1);
   assert.match(f.err, /tracks files under/);
+});
+
+test('I-B\': URL password redaction stays fast at the line cap', async () => {
+  const { redactSecrets, hasSecret } = await import(path.join(SCRIPTS, 'lib', 'adoptprofile.mjs'));
+  for (const line of ['a://:'.repeat(240), '@/'.repeat(600), 'p://u:p@q@'.repeat(120), `x://${'y'.repeat(128)}:`.repeat(9)]) {
+    const t0 = performance.now();
+    redactSecrets(line);
+    hasSecret(line);
+    hasSecret(line.repeat(30)); // hasSecret also sees long output lines
+    assert.ok(performance.now() - t0 < 100, `${line.slice(0, 20)}: ${performance.now() - t0} ms`);
+  }
+});
+
+test('m-7/m-10: names the profile lint would reject, or with link syntax, are Unsupported and finish passes', () => {
+  const { dir } = copy('node-app');
+  const rules = path.join(dir, '.cursor', 'rules');
+  fs.mkdirSync(rules, { recursive: true });
+  for (const n of ['www.evil.com.mdc', '[x](javascript:alert(1)).mdc', 'a<b>.mdc', 'tick`s.mdc', 'ok-name.mdc']) fs.writeFileSync(path.join(rules, n), 'x\n');
+  assert.equal(run([dir]).code, 0);
+  agentFiles(dir);
+  const f = run(['finish', dir]);
+  assert.equal(f.code, 0, f.err + f.out);
+  const pm = out(dir, 'project.md');
+  const fm = pm.slice(0, pm.indexOf('\n---\n', 4));
+  assert.match(fm, /ok-name\.mdc/);
+  assert.ok(!/evil|javascript|a<b>|tick/.test(fm), fm);
+  const rep = out(dir, 'REPORT.md');
+  assert.match(rep, /the profile lint would reject the name/);
+  assert.match(rep, /bracket, parenthesis, angle bracket or backtick/);
+});
+
+test('m-7/m-8: an unreadable git index is a refusal that says git could not be read', () => {
+  const { dir } = copy('node-app');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'init');
+  assert.equal(run([dir]).code, 0);
+  fs.writeFileSync(path.join(dir, '.git', 'index'), 'garbage, not an index');
+  for (const args of [[dir], ['finish', dir]]) {
+    const r = run(args);
+    assert.equal(r.code, 1, args.join(' '));
+    assert.match(r.err, /cannot tell whether git tracks files under \.factory-adopt/);
+    assert.ok(!/repository tracks files/.test(r.err));
+  }
 });

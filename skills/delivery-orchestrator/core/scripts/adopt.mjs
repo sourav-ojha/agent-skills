@@ -152,9 +152,9 @@ function checkOut() {
 // checks out onto `.factory-adopt` on macOS). Inside a work tree, an ls-files failure counts as tracked (fail closed).
 function trackedOut() {
   const r = git('ls-files', '-z', '--', `:(icase)${outRel}`);
-  if (r.code === 0) return r.out.split('\0').filter(Boolean);
+  if (r.code === 0) return { files: r.out.split('\0').filter(Boolean) };
   const inside = git('rev-parse', '--is-inside-work-tree');
-  return inside.code === 0 && inside.out === 'true' ? [`(git ls-files failed: ${flat(r.err, 80)})`] : [];
+  return inside.code === 0 && inside.out === 'true' ? { files: [], error: flat(r.err || `exit ${r.code}`, 120) } : { files: [] };
 }
 // True when the marker names this very folder (same device and inode), i.e. an adopt run created or adopted it here.
 function markerValid() {
@@ -166,7 +166,8 @@ function markerValid() {
 }
 const presentAgentFiles = () => AGENT_FILES.filter((f) => { try { fs.lstatSync(path.join(outDir, f)); return true; } catch { return false; } });
 function refuseShipped() {
-  const tracked = trackedOut();
+  const { files: tracked, error } = trackedOut();
+  if (error) die(`cannot tell whether git tracks files under ${outRel}/ (git ls-files failed: ${error}); fix the repository (for example a damaged .git/index) and run adopt again`);
   if (tracked.length) die(`the repository tracks files under ${outRel}/ (${tracked.slice(0, 5).map((f) => flat(f, 80)).join(', ')}${tracked.length > 5 ? ', ...' : ''}); adopt output must not be repository content. Remove it from git and from the folder, then run adopt again`);
 }
 

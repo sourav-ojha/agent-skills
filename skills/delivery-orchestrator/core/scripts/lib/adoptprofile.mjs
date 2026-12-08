@@ -285,6 +285,7 @@ export function fmFileProblem(name) {
   if (name.length > 200) return 'name is over 200 characters';
   if (!/^[\x20-\x7e]+$/.test(name)) return 'name has a non-ASCII or non-printable character';
   if (/["\\]/.test(name)) return 'name has a quote or backslash';
+  if (/[[\]()<>`]/.test(name)) return 'name has a bracket, parenthesis, angle bracket or backtick (markdown link syntax)';
   if (nameInstruction(name)) return 'name carries instruction-like words';
   const found = [];
   contentChecks(fmFileLine(name), 1, { domains: [] }, (_, why) => found.push(why), { hashLine: false });
@@ -448,9 +449,12 @@ const REDACTED = '[redacted]';
 const CRED_KV = /(["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*(?:=>|:=|=|:)[ \t]*)(["']?)([^\s"'`,;)\]}]+)/g;
 const TOKEN = /[A-Za-z0-9+/_.-]{24,}/g;
 // `scheme://user:password@`: the password part (the lint rejects any userinfo; here only the secret half is removed).
-// The user may be empty (`redis://:pw@h`); the password runs to the LAST `@` before the authority ends (a raw `@`, `/`, `?` or `#`
-// in a password is common in hand-written URLs). Over-matches `host:port/path?x=a@b` (redacts the port and path): fail closed.
-const URL_CRED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S{1,256}?)@(?=[^\s@]*(?:[\s/?#]|$))/g;
+// The user may be empty (`redis://:pw@h`); the password runs to the LAST `@` of the whitespace-delimited token, so a raw `@`, `/`,
+// `?` or `#` in a hand-written password (`P@ss/w0rd`) is covered. Fail closed: a query `@` after the host (`u:p@h/db?x=y@z`) and
+// comma-joined URLs are redacted together. Quadratic in the worst case, so it only runs on capped lines: redactLine replaces lines
+// over 1200 characters whole, and hasSecret uses URL_CRED_CAPPED.
+const URL_CRED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S*)@(?=[^\s@]*(?:\s|$))/g;
+const URL_CRED_CAPPED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S{0,1200})@(?=[^\s@]{0,1200}(?:\s|$))/g;
 // A 64-hex run right after `sha256:` is an image digest or our own hash: public, kept.
 const isDigest = (h, off, all) => h.length === 64 && all.slice(Math.max(0, off - 7), off) === 'sha256:';
 const globalOf = (re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`);
@@ -484,7 +488,7 @@ export function redactSecrets(text) {
 export function hasSecret(text) {
   return String(text).split('\n').some((l) => {
     if (SECRET_PATTERNS.some(([, re]) => re.test(l)) || BEARER.test(l) || CRED_VALUE.some((re) => re.test(l))) return true;
-    if ([...l.matchAll(URL_CRED)].some((m) => m[2] !== REDACTED)) return true;
+    if ([...l.matchAll(URL_CRED_CAPPED)].some((m) => m[2] !== REDACTED)) return true;
     if (/^(?:commit: [0-9a-f]{7,64}| {4}sha256: [0-9a-f]{64})$/.test(l)) return false;
     if (highEntropy(l) || UUID.test(l)) return true;
     return [...l.matchAll(HEX_RUN)].some((m) => /\d/.test(m[0]) && /[a-f]/i.test(m[0]) && !isDigest(m[0], m.index, l));
