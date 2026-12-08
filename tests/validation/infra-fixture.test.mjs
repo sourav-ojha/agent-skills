@@ -11,8 +11,10 @@ import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { REPO } from './helpers.mjs';
+import { createFakeDocker } from '../fixtures/fake-docker.mjs';
 
 const LIB = path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib');
 const VF = await import(path.join(LIB, 'verify.mjs'));
@@ -35,6 +37,8 @@ const docker = (...a) => { const r = spawnSync('docker', a, { encoding: 'utf8', 
 const labeledAll = () => docker('ps', '-aq', '--filter', 'label=factory.run');
 const labeledRun = (id) => docker('ps', '-aq', '--filter', `label=factory.run=${id}`);
 const volumes = () => new Set(docker('volume', 'ls', '-q'));
+// The same commands as an async seam ({ code, stdout, stderr }), so the cleanup helper can run against the fake docker too.
+const dockerSeam = async (argv) => { const r = spawnSync('docker', argv, { encoding: 'utf8', timeout: 60000, env: BASE_ENV }); return { code: r.status, stdout: r.stdout || '', stderr: r.stderr || '' }; };
 const ipcsCount = () => { const r = spawnSync('/usr/bin/ipcs', ['-a'], { encoding: 'utf8' }); return (r.stdout || '').split('\n').filter((l) => /^[mqs]\s/.test(l)).length; };
 
 // ---- scenarios -----------------------------------------------------------------------------------------------------------------
@@ -89,14 +93,14 @@ const VARIANTS = {
     assert.notEqual(out, src, 'the rls block was removed'); fs.writeFileSync(f, out);
   },
   // the api listens on a hardcoded port instead of $PORT
-  'bad-port': (d) => {
+  'bad-port': (d, o) => {
     const f = path.join(d, 'api.mjs'); const src = fs.readFileSync(f, 'utf8');
-    const out = src.replace('const PORT = Number(process.env.PORT);', 'const PORT = 3999;');
+    const out = src.replace('const PORT = Number(process.env.PORT);', `const PORT = ${o.badPort};`);
     assert.notEqual(out, src); fs.writeFileSync(f, out);
   },
 };
 
-function world(t) {
+function world(t, { badPort = 3999 } = {}) {
   // /private/tmp/fxr-XXXXXX/h: 25 bytes once canonical
   const root = fs.realpathSync(fs.mkdtempSync('/tmp/fxr-'));
   const fh = path.join(root, 'h'); fs.mkdirSync(fh, { mode: 0o700 });
@@ -111,7 +115,7 @@ function world(t) {
   g('add', '-A'); g('commit', '-q', '-m', 'base: fixture'); g('update-ref', 'refs/remotes/origin/main', 'HEAD');
   const shas = {};
   for (const [name, edit] of Object.entries(VARIANTS)) {
-    g('checkout', '-q', '-b', name, 'main'); edit(clone); g('add', '-A'); g('commit', '-q', '-m', name); shas[name] = g('rev-parse', 'HEAD');
+    g('checkout', '-q', '-b', name, 'main'); edit(clone, { badPort }); g('add', '-A'); g('commit', '-q', '-m', name); shas[name] = g('rev-parse', 'HEAD');
   }
   g('checkout', '-q', 'main');
   const raw = JSON.parse(fs.readFileSync(path.join(FIXTURE, '.product', 'delivery.json'), 'utf8'));
@@ -131,7 +135,7 @@ function seams(rec) {
   return {
     ...(dbg ? {
       runSandboxed: async (argv, o) => { const r = await SB.runSandboxed(argv, o); console.error('[fx] run', argv.join(' '), JSON.stringify(r).slice(0, 2000)); return r; },
-      waitReady: async (ready, h) => { const ok = await PROC.waitReady(ready, h); rec.handles = [...(rec.handles ?? []), h]; if (!ok) console.error('[fx] not ready', ready.url, h.output?.().slice(-2000)); return ok; },
+      waitReady: async (ready, h) => { const ok = await PROC.waitReady(ready, h); if (!ok) console.error('[fx] not ready', ready.url, h.output?.().slice(-2000)); return ok; },
       runApiScenario: async (sc, base) => { const { runApiScenario } = await import(path.join(LIB, 'apicheck.mjs')); const r = await runApiScenario(sc, base); console.error('[fx] api', sc.id, JSON.stringify(r)); if (r.status !== 'pass') for (const h of rec.handles) console.error('[fx] out', h.output?.().slice(-1500)); return r; },
     } : {}),
     recordRunId: (id) => rec.runIds.push(id),
@@ -142,11 +146,63 @@ function seams(rec) {
     startSandboxed: (argv, o) => {
       rec.ports.add(Number(o.env.PORT));
       for (const k of ['DATABASE_URL', 'REDIS_URL', 'API_URL', 'WEB_ORIGIN']) { const m = /127\.0\.0\.1:(\d+)/.exec(o.env[k] ?? ''); if (m) rec.ports.add(Number(m[1])); }
-      return SB.startSandboxed(argv, o);
+      const h = SB.startSandboxed(argv, o);
+      rec.handles.push(h);
+      return h;
     },
   };
 }
-const newRec = () => ({ runIds: [], ports: new Set(), ui: [] });
+const newRec = () => ({ runIds: [], ports: new Set(), ui: [], handles: [] });
+
+// ---- cleanup that runs whatever happened ----------------------------------------------------------------------------------------
+// Force-removes the containers labeled with the recorded run ids and any factory.run container that was not there before the case
+// (label filters only: nothing without a factory.run label is ever listed or removed). Returns the removed ids. `docker` is the
+// async seam ({ code, stdout, stderr }): the real CLI or tests/fixtures/fake-docker.mjs.
+async function forceCleanup({ docker, runIds = [], beforeLabeled = new Set() }) {
+  const ps = async (filter) => { const r = await docker(['ps', '-aq', '--filter', filter]); if (r.code !== 0) throw new Error(`docker ps failed: ${r.stderr}`); return r.stdout.split('\n').map((l) => l.trim()).filter(Boolean); };
+  const ids = new Set();
+  for (const id of runIds) for (const c of await ps(`label=factory.run=${id}`)) ids.add(c);
+  for (const c of await ps('label=factory.run')) if (!beforeLabeled.has(c)) ids.add(c);
+  const removed = [];
+  for (const c of ids) { const r = await docker(['rm', '-f', '-v', c]); if (r.code === 0) removed.push(c); }
+  return removed;
+}
+// Process groups the run started that are still alive (an escape or a thrown verification): SIGKILL them.
+const killLeftovers = (rec) => { for (const h of rec.handles ?? []) { if (!h?.pgid) continue; try { process.kill(-h.pgid, 'SIGKILL'); } catch { /* gone */ } } };
+
+// Runs fn, then ALWAYS cleans up and then runs the leak check (assertNothingLeft), whether fn passed, failed or threw. A failure of
+// fn wins (leftovers are then reported as a diagnostic); otherwise a leftover (anything force-removed, or a failed check) fails.
+async function guarded({ fn, cleanup, check, diag = () => {} }) {
+  let err = null; let out;
+  try { out = await fn(); } catch (e) { err = e; }
+  const problems = [];
+  try {
+    const removed = await cleanup();
+    if (removed.length) problems.push(`containers had to be force-removed after the case: ${removed.join(', ')}`);
+  } catch (e) { problems.push(`cleanup failed: ${e.message}`); }
+  try { await check(); } catch (e) { problems.push(e.message); }
+  const leak = problems.length ? new Error(problems.join('; ')) : null;
+  if (err) { if (leak) diag(`cleanup/leak check after the failure: ${leak.message}`); throw err; }
+  if (leak) throw leak;
+  return out;
+}
+const guardRun = (t, w, rec, before, fn) => guarded({
+  fn,
+  cleanup: async () => { killLeftovers(rec); return forceCleanup({ docker: dockerSeam, runIds: rec.runIds, beforeLabeled: before.labeled }); },
+  check: () => assertNothingLeft(w, rec, before),
+  diag: (m) => t.diagnostic(m),
+});
+
+// The brief names the expected criterion ids (one line each, in order) and carries no scenario string (no leak). It does not pin
+// the sentence: a fallback ("behaviour does not satisfy ...") or a better future line both pass.
+function assertBrief(brief, ids, scenarios) {
+  assert.equal(brief.length, ids.length, JSON.stringify(brief));
+  const forbidden = [...VF.scenarioStrings(scenarios.scenarios, scenarios.canary)];
+  ids.forEach((id, i) => {
+    assert.match(brief[i], new RegExp(`(^|\\W)${id}(\\W|$)`));
+    for (const f of forbidden) assert.ok(!brief[i].includes(f), `brief line ${i + 1} leaks a scenario string`);
+  });
+}
 
 // Nothing of the run may remain: no container with its run ids (and no new labeled one at all), no new volume, no listener on any
 // run port on either loopback, no other process holding a socket on one, no work, trash or run-temp entries, one worktree only.
@@ -171,12 +227,55 @@ async function assertNothingLeft(w, rec, before) {
 }
 const snapshot = () => ({ labeled: new Set(labeledAll()), volumes: volumes(), ipcs: ipcsCount() });
 
+// ---- the cleanup guard itself (always runs; fake docker) ----------------------------------------------------------------------
+test('cleanup guard: a failing case still removes its run-id containers and new factory.run ones, never anything else', async () => {
+  const fake = createFakeDocker();
+  const mine = fake.add({ labels: { 'factory.run': 'v-aaaa' } });
+  const older = fake.add({ labels: { 'factory.run': 'v-old' } }); // there before the case: left alone
+  const other = fake.add({ labels: { com: 'x' } }); // a developer's container (no factory.run label): never touched
+  const beforeLabeled = new Set((await fake.docker(['ps', '-aq', '--filter', 'label=factory.run'])).stdout.split('\n').filter(Boolean));
+  let stray = null; let checked = false; const diags = [];
+  const boom = new Error('verifyFeature threw');
+  await assert.rejects(guarded({
+    fn: async () => { stray = fake.add({ labels: { 'factory.run': 'v-stray' } }); throw boom; },
+    cleanup: () => forceCleanup({ docker: fake.docker, runIds: ['v-aaaa'], beforeLabeled }),
+    check: () => { checked = true; },
+    diag: (m) => diags.push(m),
+  }), (e) => e === boom, 'the case failure is what is reported');
+  const left = [...fake.containers.keys()];
+  assert.ok(!left.includes(mine) && !left.includes(stray), 'run-id and new factory.run containers removed');
+  assert.ok(left.includes(older) && left.includes(other), 'nothing else removed');
+  assert.equal(checked, true, 'the leak check runs on the failure path too');
+  assert.match(diags.join('\n'), /force-removed/);
+  for (const c of fake.calls.filter((x) => x.argv[0] === 'rm')) assert.ok([mine, stray].some((id) => c.argv.includes(id.slice(0, 12)) || c.argv.includes(id)));
+  // a passing case whose cleanup had to remove something fails; a clean one passes and runs the check
+  fake.add({ labels: { 'factory.run': 'v-bbbb' } });
+  await assert.rejects(guarded({ fn: async () => 1, cleanup: () => forceCleanup({ docker: fake.docker, runIds: ['v-bbbb'], beforeLabeled }), check: () => {} }), /force-removed/);
+  assert.equal(await guarded({ fn: async () => 2, cleanup: () => forceCleanup({ docker: fake.docker, runIds: [], beforeLabeled }), check: () => {} }), 2);
+  // a leak check that fails after a passing case fails the case
+  await assert.rejects(guarded({ fn: async () => 3, cleanup: async () => [], check: () => { throw new Error('port 1 still listening'); } }), /port 1 still listening/);
+});
+
 describe('multi-service fixture, real Docker and sandbox', { skip: SKIP }, () => {
+  test('cleanup guard with real Docker: a labeled container created by a case that then throws is removed', { timeout: 120000 }, async () => {
+    const before = snapshot();
+    const id = `v-proof${Date.now().toString(16)}`;
+    const err = new Error('deliberate failure');
+    await assert.rejects(guarded({
+      fn: async () => { docker('create', '--label', `factory.run=${id}`, 'redis@sha256:71da9275c5f3fcb97d0fa0c8c5b36cc995327265420f17a04bfd544f458059f7'); assert.equal(labeledRun(id).length, 1); throw err; },
+      cleanup: () => forceCleanup({ docker: dockerSeam, runIds: [id], beforeLabeled: before.labeled }),
+      check: () => {},
+    }), (e) => e === err);
+    assert.deepEqual(labeledRun(id), []);
+    assert.deepEqual(labeledAll().filter((c) => !before.labeled.has(c)), []);
+  });
+
   test('good implementation: api (RLS isolation, Redis counter) and ui scenarios pass, twice from fresh state; nothing is left', { timeout: 600000 }, async (t) => {
     for (let round = 1; round <= 2; round++) {
       const before = snapshot();
       const w = world(t);
       const rec = newRec();
+      await guardRun(t, w, rec, before, async () => {
       const t0 = Date.now();
       const r = await VF.verifyFeature(w.args('good', doc([S1, S2, S3, U1])), seams(rec));
       const ms = Date.now() - t0;
@@ -194,7 +293,7 @@ describe('multi-service fixture, real Docker and sandbox', { skip: SKIP }, () =>
         assert.deepEqual(u.allowedOrigins, u.connectPorts.map((p) => `http://127.0.0.1:${p}`));
         assert.equal(u.startUrl, `${u.origin}/`);
       }
-      await assertNothingLeft(w, rec, before);
+      });
     }
   });
 
@@ -202,25 +301,35 @@ describe('multi-service fixture, real Docker and sandbox', { skip: SKIP }, () =>
     const before = snapshot();
     const w = world(t);
     const rec = newRec();
-    const r = await VF.verifyFeature(w.args('bad-rls', doc([S1, S2, S3, U1])), seams(rec));
+    const scenarios = doc([S1, S2, S3, U1]);
+    await guardRun(t, w, rec, before, async () => {
+    const r = await VF.verifyFeature(w.args('bad-rls', scenarios), seams(rec));
     assert.equal(r.verdict, 'fail');
     assert.deepEqual(r.doc.results.map((x) => [x.id, x.status]), [['S-1', 'fail'], ['S-2', 'fail'], ['S-3', 'pass'], ['S-4', 'blocked']]);
-    // the ids only: the fixed sentence falls back to the ids-only form when a scenario string (here the JSON key "body") is in it
-    assert.deepEqual(r.brief, ['behaviour does not satisfy AC-1', 'behaviour does not satisfy AC-2']);
+    assertBrief(r.brief, ['AC-1', 'AC-2'], scenarios);
     assert.equal(rec.ui.length, 0, 'the ui scenario is recorded blocked without a run');
-    await assertNothingLeft(w, rec, before);
+    });
   });
 
   test('bad implementation (hardcoded port): the sandbox refuses the bind, readiness times out, the run is blocked, not a hold', { timeout: 600000 }, async (t) => {
+    // a port free on both loopbacks right now (not a fixed one the host may be using): the sandbox, not a clash, must refuse it
+    const port = await new Promise((res, rej) => { const x = net.createServer(); x.once('error', rej); x.listen(0, '127.0.0.1', () => { const p = x.address().port; x.close(() => res(p)); }); });
+    if (await PROC.portInUse(port, '127.0.0.1') || await PROC.portInUse(port, '::1')) { t.skip(`port ${port} is in use on this host; cannot prove the sandbox refusal`); return; }
     const before = snapshot();
-    const w = world(t);
+    const w = world(t, { badPort: port });
     const rec = newRec();
-    const r = await VF.verifyFeature(w.args('bad-port', doc([S3])), seams(rec));
+    const scenarios = doc([S3]);
+    await guardRun(t, w, rec, before, async () => {
+    const r = await VF.verifyFeature(w.args('bad-port', scenarios), seams(rec));
     assert.equal(r.verdict, 'fail');
     assert.deepEqual(r.doc.results.map((x) => [x.id, x.status]), [['S-3', 'blocked']]);
-    assert.deepEqual(r.brief, [`AC-3: ${VF.API_SYMPTOM}`]);
+    assertBrief(r.brief, ['AC-3'], scenarios);
     assert.equal(rec.runIds.length, 1, 'a builder-side readiness timeout is never retried as infra');
-    assert.equal(await PROC.portInUse(3999, '127.0.0.1'), false);
-    await assertNothingLeft(w, rec, before);
+    // the cause: the api's own output shows the sandbox refused the bind on the hardcoded port (both runs)
+    const apiOut = rec.handles.map((h) => h.output?.() ?? '').filter((o) => /listen/.test(o));
+    assert.equal(apiOut.length, 2, 'both runs started the api and it tried to listen');
+    for (const o of apiOut) assert.match(o, new RegExp(`listen EPERM: operation not permitted 127\\.0\\.0\\.1:${port}`));
+    assert.equal(await PROC.portInUse(port, '127.0.0.1'), false);
+    });
   });
 });

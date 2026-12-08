@@ -30,6 +30,8 @@ fetch(api + '/api/counter/page-views', { method: 'POST', headers }).then((r) => 
 </body></html>
 `;
 
+// Deliberately minimal: a fixed allowlist of request headers, the status and content-type passed back, no streaming semantics,
+// cookies, redirects or rewrites config. Enough for the fixture's scenarios; it is not a faithful Next.js rewrite.
 const PASS = ['content-type', 'x-tenant', 'accept'];
 function proxy(req, res) {
   const target = new URL(req.url, API_URL);

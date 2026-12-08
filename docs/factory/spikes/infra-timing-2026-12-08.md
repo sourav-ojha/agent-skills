@@ -34,6 +34,7 @@ the app, not `sandbox-exec`).
   migrate and snapshot are paid once per verification.
 - `ready` is dominated by `waitReady`'s 500 ms poll interval (`proc.mjs`), paid once per process (api, then web after it). The
   spec's Speed section assumes 100 ms polling; that change alone would save up to about 0.8 s per scenario run. Not changed here.
+  **Tracked follow-up (parked):** align the readiness poll with the spec's 100 ms; not part of Task 13.
 - With the real sandbox, a full `verifyFeature` of the fixture with 3 api and 1 ui scenario (8 scenario runs, two per scenario)
   took 34.0 s and 33.8 s (two fresh-state verifications in `tests/validation/infra-fixture.test.mjs`), about 4.2 s per scenario
   run including the one-off provision and migrate: the sandbox adds little over the unsandboxed numbers above.

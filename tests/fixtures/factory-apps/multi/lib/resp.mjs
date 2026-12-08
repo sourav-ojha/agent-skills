@@ -45,7 +45,7 @@ const encode = (args) => {
 export async function connectRedis(url) {
   const u = new URL(url);
   if (u.protocol !== 'redis:') throw new Error('REDIS_URL must be a redis:// URL');
-  const sock = net.connect({ host: u.hostname, port: Number(u.port || 6379) });
+  const sock = net.connect({ host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 6379) }); // [::1] -> ::1
   await new Promise((res, rej) => { sock.once('connect', res); sock.once('error', rej); });
   let buf = Buffer.alloc(0);
   const waiting = [];
