@@ -499,3 +499,36 @@ test('T10: a non-empty pg_db_role_setting aborts the run fail-closed: blocked, n
   assert.deepEqual(r.brief, [`AC-1: ${VF.API_SYMPTOM}`], 'the cause never reaches the brief');
   assert.equal(labeled(docker).length, 0);
 });
+
+// ---- T4: process groups in the lock (Task 14 crash soak finding) ------------------------------------------------------------------
+test('T4: every started process group is recorded (recordGroup) right after its start and forgotten once it is stopped', async (t) => {
+  const w = world(t);
+  let pg = 7000;
+  const base = seams();
+  const start = base.s.startSandboxed;
+  const { s, log } = seams({ over: {
+    startSandboxed: (argv, o) => { const h = start(argv, o); h.pgid = ++pg; return h; },
+    recordGroup: (g) => base.log.push(['record', g]),
+    forgetGroup: (g) => base.log.push(['forget', g]),
+  } });
+  void log;
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'pass');
+  const rec = of(base.log, 'record').map((e) => e[1]);
+  const fgt = of(base.log, 'forget').map((e) => e[1]);
+  assert.deepEqual(rec, [7001, 7002, 7003, 7004], 'api and web, two runs');
+  assert.deepEqual(fgt.sort(), [...rec].sort(), 'each forgotten after its stop');
+  // without the seams (a caller that has no lock) verification still runs
+  const w2 = world(t);
+  assert.equal((await VF.verifyFeature(w2.args(), seams().s)).verdict, 'pass');
+});
+
+test('T4: the factory wires recordGroup and forgetGroup to the lock for every verification (not only ui sets)', async () => {
+  const F = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'factory.mjs'));
+  const calls = [];
+  const lock = { recordRunId: (x) => calls.push(['run', x]), recordGroup: (g) => calls.push(['rec', g]), forgetGroup: (g) => calls.push(['fgt', g]) };
+  const s = F.verifySeamsFor({ deps: {}, lock });
+  s.recordGroup(11); s.forgetGroup(11); s.recordRunId('v-x');
+  assert.deepEqual(calls, [['rec', 11], ['fgt', 11], ['run', 'v-x']]);
+  assert.equal(F.verifySeamsFor({ deps: {} }).recordGroup, undefined, 'no lock, no seam');
+});

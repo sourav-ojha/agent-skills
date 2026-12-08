@@ -513,7 +513,10 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
     for (const name of [...procs.keys()].reverse()) {
       const h = procs.get(name);
       try { await s.stopApp(h, { graceMs: STOP_GRACE_MS }); } catch { /* checked below */ }
-      if (!s.alive(h)) procs.delete(name);
+      if (!s.alive(h)) {
+        procs.delete(name);
+        if (typeof s.forgetGroup === 'function' && h?.pgid) { try { s.forgetGroup(h.pgid); } catch { /* kept: killed on the next start */ } }
+      }
     }
     running = procs.size ? procs : null;
     if (procs.size) throw new Error(`the process group of ${[...procs.keys()].join(', ')} did not exit after stop`);
@@ -708,6 +711,9 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
           builderTouched = true;
           const h = s.startSandboxed(resolveProcessStart(p, ctx), { cwd: wt, env: pEnv, profile, tmpDir: tmp });
           procs.set(name, h); running = procs;
+          // T4: the lock records the group, so a fresh driver's start sweep kills it if this driver dies (SIGKILL) before the stop.
+          // Best effort: an unrecorded survivor still makes the start sweep refuse (fail closed).
+          if (typeof s.recordGroup === 'function' && h?.pgid) { try { s.recordGroup(h.pgid); } catch { /* see above */ } }
           if (!(await s.waitReady(resolveProcessReady(p, ctx), h) && s.alive(h))) { up = false; break; }
         }
         if (up && sc.kind === 'ui') {

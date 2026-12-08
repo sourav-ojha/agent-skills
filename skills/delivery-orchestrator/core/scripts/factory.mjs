@@ -493,7 +493,8 @@ export function verifySeamsFor(ctx, f = null) {
     browserStatus: () => browserNow(ctx),
   } : {};
   // Phase 1c: the docker client, and the lock that records each verification's run id before any container starts (R14).
-  const infra = { docker: ctx.deps.docker || dockerCli, ...(ctx.lock ? { recordRunId: (runId) => ctx.lock.recordRunId(runId) } : {}) };
+  // app.processes: each process group goes into the lock too (T4), so the next start sweep kills what a killed driver left running.
+  const infra = { docker: ctx.deps.docker || dockerCli, ...(ctx.lock ? { recordRunId: (runId) => ctx.lock.recordRunId(runId), recordGroup: (pgid) => ctx.lock.recordGroup(pgid), forgetGroup: (pgid) => ctx.lock.forgetGroup(pgid) } : {}) };
   return { ...infra, ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
 }
 // How long this feature (or author spec) already waited for a usage limit, and how many rate retries it used. Per feature: a new
