@@ -340,6 +340,40 @@ test('e2e: a rule document with uncommitted edits at finish is skipped, not hash
   const pm = fs.readFileSync(path.join(out, 'project.md'), 'utf8');
   assert.match(pm, /skipped:\n {2}- file: AI_RULES\.md\n {4}reason: uncommitted changes/);
   assert.ok(!/docs:\n {2}- file: AI_RULES\.md/.test(pm));
+  // N1: finish says so, on the terminal and in REPORT.md
+  assert.match(f.err, /AI_RULES\.md not hashed \(uncommitted changes\): commit it and run finish again/);
+  assert.match(fs.readFileSync(path.join(out, 'REPORT.md'), 'utf8'), /AI_RULES\.md`? not hashed \(uncommitted changes\)/);
+});
+
+test('N3: finish warns when a hashed rule document differs from origin/<base> or HEAD is not on origin/<base>; silent when pushed', (t) => {
+  const root = fs.realpathSync(tmpDir('adopt-drift-n3-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'repo'), origin = path.join(root, 'origin.git');
+  fs.cpSync(path.join(FIXTURES, 'adopt', 'node-app'), dir, { recursive: true });
+  sh(root, 'init', '-q', '--bare', '-b', 'main', origin);
+  sh(dir, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(dir, '.gitignore'), '.factory-adopt/\n');
+  sh(dir, 'add', '-A'); sh(dir, 'commit', '-q', '-m', 'init'); sh(dir, 'remote', 'add', 'origin', origin); sh(dir, 'push', '-q', '-u', 'origin', 'main');
+  assert.equal(adopt([dir, '--base', 'main']).code, 0);
+  const out = path.join(dir, '.factory-adopt');
+  const sk = JSON.parse(fs.readFileSync(path.join(out, 'rules.skeleton.json'), 'utf8')).rules;
+  fs.writeFileSync(path.join(out, 'rules.json'), JSON.stringify(sk.map((x) => ({ id: x.id, class: 'judgement', reason: 'review only' }))));
+  const ss = JSON.parse(fs.readFileSync(path.join(out, 'skills.skeleton.json'), 'utf8')).skills;
+  fs.writeFileSync(path.join(out, 'skills.json'), JSON.stringify(ss.map((x) => ({ name: x.name, decision: 'leave alone', reason: 'repo-local' }))));
+  fs.writeFileSync(path.join(out, 'project.md'), ['## Commands', '## Layout', '## Layering rules', '## Security invariants', '## Conventions', '## Docs to read', '## Local skills', ''].join('\n'));
+  const clean = adopt(['finish', dir, '--base', 'main']);
+  assert.equal(clean.code, 0, clean.out + clean.err);
+  assert.doesNotMatch(clean.err, /differs from origin|is not on origin/);
+  // a local commit edits the rule document and is not pushed
+  fs.appendFileSync(path.join(dir, 'AI_RULES.md'), 'Local edit.\n');
+  sh(dir, 'commit', '-q', '-am', 'local');
+  const f = adopt(['finish', dir, '--base', 'main']);
+  assert.equal(f.code, 0, f.out + f.err);
+  assert.match(f.err, /AI_RULES\.md differs from origin\/main: merge it with the profile or --check will report drift/);
+  assert.match(f.err, /HEAD is not on origin\/main: if this branch is squash-merged, the scripts and CI baseline will be missing/);
+  const rep = fs.readFileSync(path.join(out, 'REPORT.md'), 'utf8');
+  assert.match(rep, /differs from origin\/main/);
+  assert.match(rep, /HEAD is not on origin\/main/);
 });
 
 // ---- deliver init --------------------------------------------------------------------------------------------------------
@@ -404,4 +438,13 @@ test('deliver init: a token-shaped rule-document name in the front matter is red
   const w = profileWarnings(r);
   assert.equal(w.length, 1, JSON.stringify(r.json?.warnings));
   assert.ok(!r.out.includes(tok.slice(5, -3)), r.out);
+});
+
+test('N4: deliver init gives exactly one "drift check incomplete" warning when the recorded commit is unknown', (t) => {
+  const r = initWith(t, {}, { profileOf: () => profile([['AI_RULES.md', sha(RULES)]], { commit: 'b'.repeat(40) }) });
+  assert.equal(r.code, 0, r.err + r.out);
+  const w = profileWarnings(r);
+  assert.equal(w.length, 1, JSON.stringify(r.json?.warnings));
+  assert.match(w[0], /^project profile drift check incomplete \(/);
+  assert.match(w[0], /run adopt --check$/);
 });

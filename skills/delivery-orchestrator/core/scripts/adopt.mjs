@@ -4,7 +4,8 @@
 // project.md) and writes the report. It never interprets prose; repo text is data, quoted in the report and never obeyed.
 // Writes only <repo>/.factory-adopt/ (through adoptfs confineOut/writeOut), plus the metadata-only run log inside it.
 // Exit codes: 0 ok, 1 error or failed validation (finish then writes only the report's problem list), 2 usage.
-// `--check` writes nothing: it compares the committed profile on origin/<base> with the repo (lib/adoptcheck.mjs); exit 2 on drift.
+// `--check` writes nothing: it compares the committed profile on origin/<base> with the repo (lib/adoptcheck.mjs); exit 0 clean,
+// 1 when part of the check could not run, 2 on drift.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -20,7 +21,7 @@ import { gateKeys } from './lib/configcmd.mjs';
 import { SCHEMA } from './lib/configschema.mjs';
 import { CONFIG_PATH } from './lib/config.mjs';
 import { renderReport } from './lib/adoptreport.mjs';
-import { driftCheck, committedHash, PROFILE_PATH } from './lib/adoptcheck.mjs';
+import { driftCheck, committedHash, treeBlob, PROFILE_PATH, PROFILE_MAX_BYTES } from './lib/adoptcheck.mjs';
 
 const DEFAULT_OUT = '.factory-adopt';
 const AGENT_FILES = ['rules.json', 'skills.json', 'project.md'];
@@ -42,8 +43,8 @@ usage: node adopt.mjs <repo-dir> [--out .factory-adopt] [--base <branch>] [--rep
                report's problem list and exits 1.
   --check      compares the committed .factory/project.md on origin/<base> with the repo now: rule documents changed or removed
                since its source hashes, scripts its Commands name that package.json no longer has, CI jobs it does not name.
-               Prints the drift list and exits 2 when there is drift, 0 otherwise (0 with a message when there is no profile).
-               Writes nothing.
+               Prints the drift list. Exits 0 when there is no drift (or no profile, with a message), 1 when the check is
+               incomplete (part of it could not run; the problems say which), 2 when there is drift. Writes nothing.
 
 agent steps after the first run:
   1. rules.json: an array of {id, class: mechanical|scenario-checkable|judgement, reason, gate?: {kind: eslint|grep|test|other,
@@ -366,6 +367,7 @@ async function runFinish() {
   if (decisions !== null) for (const p of validateSkillMap(a.inv.localSkills, decisions).problems) problems.push(`skills.json: ${p}`);
   let profile = null;
   let inferred = [];
+  const notes = []; // advisory: printed as warnings and listed under "Decisions for a person"; never a problem
   if (profileRaw !== null) {
     const body = profileRaw.replace(/^﻿/, '').replace(/\r\n?/g, '\n').replace(FM_END, '');
     const c = git('rev-parse', '--verify', 'HEAD^{commit}');
@@ -379,11 +381,30 @@ async function runFinish() {
       const h = committedHash(rawGit, bytesGit, 'HEAD', file);
       return h.ok ? h : { ok: false, reason: h.reason === 'path_missing' ? 'not committed' : 'cannot read the committed copy' };
     } : undefined;
-    const fm = frontMatter(sourceHashes(root, a.inv.ruleDocs, commit, { hashOf }));
+    const hashes = sourceHashes(root, a.inv.ruleDocs, commit, { hashOf });
+    const fm = frontMatter(hashes);
+    // N1: a document finish did not hash is never tracked by the drift check; say so.
+    for (const s of hashes.skipped) if (fmOk(s.file) && /^(?:uncommitted changes|not committed)$/.test(s.reason)) notes.push(`${s.file} not hashed (${s.reason}): commit it and run finish again, or its later changes will not show as drift`);
+    // N3: the drift check reads origin/<base>; warn when the hashed copies or HEAD are not there yet (advisory, the drift would be real).
+    if (commit) {
+      const ob = `refs/remotes/origin/${base}`;
+      if (git('rev-parse', '--verify', '--quiet', `${ob}^{commit}`).code === 0) {
+        for (const d of hashes.docs) {
+          if (!fmOk(d.file)) continue;
+          const h = treeBlob(rawGit, 'HEAD', d.file);
+          const o = treeBlob(rawGit, ob, d.file);
+          if (h.ok && !(o.ok && o.oid === h.oid)) notes.push(`${d.file} differs from origin/${base}: merge it with the profile or --check will report drift`);
+        }
+        if (git('merge-base', '--is-ancestor', 'HEAD', ob).code !== 0) notes.push(`HEAD is not on origin/${base}: if this branch is squash-merged, the scripts and CI baseline will be missing`);
+      }
+    }
     const fmLines = fm.split('\n').length - 1;
     profile = fm + body;
     const lint = lintProfile(profile, { rules: a.rules.rules, domains: [] });
     for (const p of lint.problems) problems.push(`project.md ${p.line === 0 ? '' : p.line <= fmLines ? '(generated front matter) ' : `line ${p.line - fmLines}: `}${p.why}`);
+    // The factory injects at most PROFILE_MAX_BYTES of body and cuts the rest (dropping the last sections), so refuse it here.
+    const bodyBytes = Buffer.byteLength(body.replace(/\n+$/, ''));
+    if (bodyBytes > PROFILE_MAX_BYTES) problems.push(`project.md: profile body is ${bodyBytes} bytes (max ${PROFILE_MAX_BYTES}; the factory cuts it)`);
     inferred = body.split('\n').filter((l) => /\binferred:/.test(l)).map((l) => l.trim());
   }
   if (problems.length) {
@@ -394,9 +415,10 @@ async function runFinish() {
   }
   const files = baseOutputs(a);
   files['project.md'] = profile;
-  files['REPORT.md'] = renderReport({ stage: 'finished', out: outRel, inventory: a.inv, draft: a.draft, rules: a.rules, readiness: a.readiness, live: a.live, validation: { unclassified: a.unclassified || [] }, inferred });
+  files['REPORT.md'] = renderReport({ stage: 'finished', out: outRel, inventory: a.inv, draft: a.draft, rules: a.rules, readiness: a.readiness, live: a.live, validation: { unclassified: a.unclassified || [] }, inferred, notes });
   writeAll(files);
-  if (flags.json) console.log(JSON.stringify({ out: outRel, written: Object.keys(files), unclassified: (a.unclassified || []).map((r) => r.id) }, null, 2));
+  for (const n of notes) console.error(`adopt: warning: ${flat(redactSecrets(n), 300)}`);
+  if (flags.json) console.log(JSON.stringify({ out: outRel, written: Object.keys(files), unclassified: (a.unclassified || []).map((r) => r.id), warnings: notes.map((n) => flat(redactSecrets(n), 300)) }, null, 2));
   else console.log(`adopt: finish passed; wrote ${Object.keys(files).join(', ')} to ${outRel}. Review ${outRel}/REPORT.md, then run its accept commands.`);
 }
 

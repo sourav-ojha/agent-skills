@@ -123,12 +123,13 @@ function readCompose(text, file) {
     if (l.indent !== kids[0].indent) continue;
     const k = kv(l.text);
     if (!k) continue;
-    const svc = { name: k.key, image: null, ports: [], cite: `${file}:${l.n}` };
+    const svc = { name: k.key, image: null, build: false, ports: [], cite: `${file}:${l.n}` }; // build: built from the repo (`build:` key)
     const body = block(ls, ls.indexOf(l));
     for (const b of body) {
       if (b.indent !== body[0].indent) continue;
       const bk = kv(b.text);
       if (bk?.key === 'image' && bk.value) svc.image = unq(bk.value);
+      if (bk?.key === 'build') svc.build = true;
       if (bk?.key === 'ports') {
         const plist = listUnder(ls, ls.indexOf(b), bk.value);
         if (!plist) return null;

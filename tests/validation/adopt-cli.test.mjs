@@ -287,6 +287,19 @@ test('usage: no repo dir, an unknown flag and a missing directory are errors', (
   assert.equal(h.code, 0);
   assert.match(h.out, /src\/client\.ts/);
   assert.match(h.out, /inferred: <reason>/);
+  // m1: --check exit codes as the code has them (0 clean, 1 incomplete, 2 drift)
+  assert.match(h.out, /exits 0 when there is no drift[^.]*1 when[^.]*incomplete[^.]*2 when there is drift/i);
+  assert.doesNotMatch(h.out, /exits 2 when there is drift, 0 otherwise/);
+  assert.doesNotMatch(fs.readFileSync(ADOPT, 'utf8'), /exit 2 on drift\./);
+});
+
+test('m9: with no lockfile or packageManager the report says npm is assumed, matching the draft npm run commands', () => {
+  const { dir } = copy('node-app');
+  fs.rmSync(path.join(dir, 'package-lock.json'));
+  assert.equal(run([dir]).code, 0);
+  assert.match(out(dir, 'REPORT.md'), /Package manager: npm \(assumed; no lockfile or packageManager\)/);
+  assert.ok(!/none detected/.test(out(dir, 'REPORT.md')));
+  assert.deepEqual(JSON.parse(out(dir, 'delivery.json')).local_checks[0].command.slice(0, 2), ['npm', 'run']);
 });
 
 test('renderReport: repo strings become code spans, imperatives a neutralised blockquote', async () => {
@@ -624,4 +637,25 @@ test('m-7/m-8: an unreadable git index is a refusal that says git could not be r
     assert.match(r.err, /cannot tell whether git tracks files under \.factory-adopt/);
     assert.ok(!/repository tracks files/.test(r.err));
   }
+});
+
+test('I6: finish refuses a lint-clean profile whose body is over the 32 KiB the factory injects (one shared constant)', async () => {
+  const { PROFILE_MAX_BYTES } = await import(path.join(SCRIPTS, 'lib', 'adoptcheck.mjs'));
+  assert.equal(PROFILE_MAX_BYTES, 32 * 1024);
+  const factorySrc = fs.readFileSync(path.join(SCRIPTS, 'factory.mjs'), 'utf8');
+  assert.doesNotMatch(factorySrc, /const PROFILE_MAX_BYTES\s*=/, 'factory.mjs must import the cap, not define its own');
+  assert.match(factorySrc, /PROFILE_MAX_BYTES[^\n]*from '\.\/lib\/adoptcheck\.mjs'/);
+  const { dir } = copy('node-app');
+  assert.equal(run([dir]).code, 0);
+  const wide = Array.from({ length: 150 }, (_, i) => `- Convention number ${i} keeps modules small and named after what they do, so a reader finds each piece of the code by its plain name and its folder without a search tool or a long walk through the tree of files and folders here (inferred: the layout of every module)`);
+  assert.ok(wide.every((l) => l.length < 300));
+  const big = NODE_PROFILE.replace('## Docs to read', `${wide.join('\n')}\n\n## Docs to read`);
+  assert.ok(Buffer.byteLength(big) > 32 * 1024);
+  agentFiles(dir, big);
+  const r = run(['finish', dir]);
+  assert.equal(r.code, 1, r.out + r.err);
+  assert.match(r.err, /profile body is \d+ bytes \(max 32768; the factory cuts it\)/);
+  assert.match(out(dir, 'REPORT.md'), /max 32768/);
+  agentFiles(dir); // the small profile still passes
+  assert.equal(run(['finish', dir]).code, 0);
 });

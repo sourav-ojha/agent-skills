@@ -47,7 +47,7 @@ import { routeInterruption } from './lib/interrupt.mjs';
 import { readRun, updateRun, RunStateError } from './lib/runstate.mjs';
 import { notify } from './lib/notify.mjs';
 import { lintProfile } from './lib/adoptprofile.mjs';
-import { PROFILE_PATH } from './lib/adoptcheck.mjs';
+import { PROFILE_PATH, PROFILE_MAX_BYTES } from './lib/adoptcheck.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 export const DELIVER = path.join(path.dirname(SELF), 'deliver.mjs');
@@ -1150,7 +1150,6 @@ function briefCore(ctx, f, act) {
 // (`.factory/**` is a G4 hold path), the block label says it never overrides the task, the specification or the gates, and those gates
 // (checks, hidden scenarios, anti-gaming, holds) are enforced by the driver, not by the builder's reading of the profile.
 const PROFILE_MAX_LINES = 200;
-const PROFILE_MAX_BYTES = 32 * 1024;
 const PROFILE_READ_MAX = 256 * 1024; // bytes
 const PROMPT_ROOM = 90000; // runSession refuses a prompt over 100000 bytes; the continue brief is appended after this
 const profileNote = (ctx, msg) => {

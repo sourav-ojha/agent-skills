@@ -284,3 +284,23 @@ test('the fail-closed fallback still keeps .factory/ and .claude/ in hold_paths'
   assert.equal(r.cites['hold_paths[0]'].length > 0, true);
   valid(r.doc);
 });
+
+test('I5: app.base_url and app.ready come only from a compose service that builds from the repo, never an image-only tool', async () => {
+  // OffenFlow shape: postgres and redis not pinned, pgadmin (image only) is the one service with one port, plus a start script
+  const d = copy('node-app');
+  write(d, 'docker-compose.yml', 'services:\n  postgres:\n    image: postgres:16\n    ports:\n      - "5432:5432"\n  pgadmin:\n    image: dpage/pgadmin4:8\n    ports:\n      - "4050:80"\n  redis:\n    image: redis:7\n    ports:\n      - "6379:6379"\n');
+  const inv = inventory(d);
+  assert.deepEqual(inv.compose.services.map((s) => [s.name, s.build]), [['postgres', false], ['pgadmin', false], ['redis', false]]);
+  const r = await draftConfig(inv, {});
+  assert.deepEqual(r.doc.app.start, ['npm', 'run', 'start']);
+  assert.equal(r.doc.app.base_url, undefined);
+  assert.equal(r.doc.app.ready, undefined);
+  assert.ok(r.unsupported.some((u) => /set app\.base_url and app\.ready by hand/.test(u)), r.unsupported.join('\n'));
+  valid(r.doc);
+  // a built service next to an image-only tool: the built one gives the URL
+  const e = copy('node-app');
+  write(e, 'docker-compose.yml', 'services:\n  pgadmin:\n    image: dpage/pgadmin4:8\n    ports:\n      - "4050:80"\n  web:\n    image: acme/web:dev\n    build:\n      context: .\n    ports:\n      - "3000:3000"\n');
+  const s = await draftConfig(inventory(e), {});
+  assert.equal(s.doc.app.base_url, 'http://127.0.0.1:3000');
+  assert.match(s.cites['app.base_url'], /docker-compose\.yml:6/);
+});

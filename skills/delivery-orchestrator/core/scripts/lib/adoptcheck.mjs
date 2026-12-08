@@ -19,6 +19,9 @@ import { isCredentialName } from './adoptfs.mjs';
 import { GIT_SAFE_FLAGS, gitEnv } from './gitsafe.mjs';
 
 export const PROFILE_PATH = '.factory/project.md';
+// The most profile body (after the front matter) the factory driver injects into a builder brief; `adopt finish` refuses a larger one.
+// One constant for both, so the two caps cannot drift apart.
+export const PROFILE_MAX_BYTES = 32 * 1024;
 const PROFILE_MAX = 256 * 1024; // bytes
 const BLOB_MAX = 16 * 1024 * 1024;
 const TEXT_MAX = 1024 * 1024; // package.json, workflows

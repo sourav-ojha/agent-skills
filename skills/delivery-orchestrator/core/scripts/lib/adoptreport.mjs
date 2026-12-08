@@ -62,7 +62,8 @@ const missingName = (m) => MISSING[m] ?? (m.includes(':') ? `${safeText(m.split(
 
 function found(inv, draft) {
   const out = [];
-  out.push(`- Package manager: ${inv.packageManager ? codeSpan(inv.packageManager) : 'none detected'}`);
+  // The draft falls back to npm (adoptdraft), so the report says the same thing.
+  out.push(`- Package manager: ${inv.packageManager ? codeSpan(inv.packageManager) : 'npm (assumed; no lockfile or packageManager)'}`);
   if (inv.workspaces?.length) out.push(`- Workspaces: ${names(inv.workspaces)}`);
   out.push(`- Scripts: ${inv.scripts?.length ? inv.scripts.slice(0, 40).map((s) => `${codeSpan(s.name, 60)} (${codeSpan(s.cite, 80)})`).join(', ') : 'none'}`);
   for (const w of inv.workflows || []) {
@@ -97,7 +98,7 @@ function requiredChecks(req) {
   return out;
 }
 
-// parts: { stage: 'draft'|'finished'|'failed', out, inventory, draft, rules, readiness, live, validation, inferred, problems }
+// parts: { stage: 'draft'|'finished'|'failed', out, inventory, draft, rules, readiness, live, validation, inferred, notes, problems }
 export function renderReport(parts) {
   const L = ['# Adopt report', ''];
   const out = parts.out || '.factory-adopt';
@@ -152,6 +153,7 @@ export function renderReport(parts) {
 
   L.push('## Decisions for a person', '');
   const d = [];
+  for (const n of parts.notes || []) d.push(`Profile source: ${safeText(n, 300)}`);
   for (const x of live?.loosens || []) d.push(`Accepting the draft over the live config: ${codeSpan(x.key, 80)} ${safeText(x.reason)}`);
   const req = draft.required || {};
   if (req.state !== 'found') d.push('Required checks: branch protection was not read, so checks.required is empty; confirm which checks must pass');

@@ -153,6 +153,18 @@ test('a profile whose bytes exceed the cap is cut to fit and the prompt stays wi
   assert.ok(Buffer.byteLength(b.prompt) <= 100000);
 });
 
+test('N4: a profile over 256 KiB on base is not read at all: null plus one "over 256 KiB" note', (t) => {
+  const text = profileText(BASE_MARK, { tail: Array.from({ length: 2000 }, (_, i) => `Padding line ${i} ${'x'.repeat(130)} (inferred: generated)`) });
+  assert.ok(Buffer.byteLength(text) > 256 * 1024);
+  const { ctx, f, out } = driverClone(t, text);
+  assert.equal(F.profileFromBase(ctx), null);
+  const b = F.briefFor(ctx, f, { brief: 'build' });
+  assert.ok(!b.prompt.includes(BASE_MARK));
+  const notes = out.filter((l) => /project profile/.test(l));
+  assert.equal(notes.length, 1, out.join('|'));
+  assert.match(notes[0], /is over 256 KiB; builder briefs carry none/);
+});
+
 test('front matter (source hashes) is not given to the builder', (t) => {
   const fm = `---\ncommit: ${'a'.repeat(40)}\ndocs: []\nskipped: []\n---\n`;
   const { ctx, f } = driverClone(t, fm + profileText(BASE_MARK));

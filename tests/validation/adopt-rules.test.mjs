@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpDir } from './helpers.mjs';
-import { extractRules, validateRules } from '../../skills/delivery-orchestrator/core/scripts/lib/adoptrules.mjs';
+import { extractRules, validateRules, ruleOfLine } from '../../skills/delivery-orchestrator/core/scripts/lib/adoptrules.mjs';
 
 const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'adopt', 'rules');
 const repo = (transform = (s) => s) => {
@@ -149,6 +149,25 @@ test('imperatives: fenced lines, unclosed fence, multi-line comments, wider addr
 test('R<n> is uppercase only; lowercase "r2:" is not a rule', () => {
   const { rules } = extractRules(docRepo('r2: not a rule\nR3: a rule\nrule 4: also ok\nRule 5: ok\n'), ['D.md']);
   assert.deepEqual(rules.map((r) => r.n), [3, 4, 5]);
+});
+
+test('I3: a bare R<n> is a rule number only when a separator or closing bold follows; R2 the object store is not a rule', () => {
+  assert.equal(ruleOfLine('- R2 access via presigned URLs only'), null);
+  assert.equal(ruleOfLine('R2 buckets hold the uploads'), null);
+  assert.deepEqual(ruleOfLine('- R2: access via presigned URLs only'), { n: 2, text: 'access via presigned URLs only' });
+  for (const l of ['R2. text here', 'R2) text here', 'R2 - text here', 'R2 \u2014 text here', '**R2** text here', '- **R2:** text here']) assert.equal(ruleOfLine(l)?.n, 2, l);
+  assert.deepEqual(ruleOfLine('Rule 4 keep it short'), { n: 4, text: 'keep it short' }); // `Rule N` keeps the optional separator
+  assert.equal(ruleOfLine('### R6 Migrations are append-only')?.n, 6); // headings keep their form
+  const { rules } = extractRules(docRepo('1. Real rule one\n2. Real rule two\n\n- R2 access via presigned URLs only\n'), ['D.md']);
+  assert.deepEqual(rules.map((r) => r.id), ['D.md#1', 'D.md#2']);
+});
+
+test('I4: bullets that start with never/always/must/do not in any case are rules (listed, not dropped)', () => {
+  for (const l of ['- Never import db from routes', '- **Never** import db', '* always run the linter', '- must not log tokens', '- Do not commit build output',
+    "- Don't call the store from views", '- __MUST__ use zod', '+ shall not skip review']) assert.deepEqual(ruleOfLine(l)?.n, null, l);
+  for (const l of ['- Prefer named exports.', '- Nevertheless, keep it short', '- Mustard is the theme colour']) assert.equal(ruleOfLine(l), null, l);
+  const { rules } = extractRules(docRepo('## NEVER DO\n\n- Never import db from routes\n- never skip migrations\n- Prefer small PRs\n'), ['D.md']);
+  assert.deepEqual(rules.map((r) => [r.id, r.text]), [['D.md@3', 'Never import db from routes'], ['D.md@4', 'never skip migrations']]);
 });
 
 test('wrapped rules: block hashed, editing or deleting a continuation line is a mismatch', () => {

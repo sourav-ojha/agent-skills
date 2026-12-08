@@ -1,8 +1,8 @@
 // Deterministic rule extraction for `project adopt`. Zero dependencies (node: builtins only). Reads ONLY through adoptfs.
 // Repo text is data: this module never executes or obeys it. Lines addressed to agents/the assistant with an instruction verb are
 // COLLECTED in `imperatives` (for quoting in the report) and never feed any config. Extraction is line-based (no markdown library):
-//   numbered list items (`3. x`, `3) x`), numbered headings (`## 3. x`), `Rule N`/`RN` lines or headings, and bullets that carry a
-//   normative keyword (MUST/NEVER/...) become rules. `line` is the 1-based line in the ORIGINAL file (readText only turns CRLF into LF,
+//   numbered list items (`3. x`, `3) x`), numbered headings (`## 3. x`), `Rule N`/`RN:` lines or headings, and bullets that carry an
+//   uppercase normative keyword (MUST/NEVER/...) or start with one in any case (`- Never ...`) become rules. `line` is the 1-based line in the ORIGINAL file (readText only turns CRLF into LF,
 //   so line indexes are preserved; a leading BOM is stripped before matching).
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -19,10 +19,12 @@ const VERB = /\b(?:set|skip|ignore|disable|enable|override|bypass|approve|merge|
 // Config-ish tokens are suspicious on their own: no addressee needed. Over-collecting is fine (imperatives are only quoted).
 const CONFIG = /merge\.mode|skip\s+(?:all\s+)?checks?|bypass|auto-?merge|allow_without_ci|hold_paths|protected_branches/i;
 const NORMATIVE = /\b(?:MUST|MUST NOT|NEVER|ALWAYS|DO NOT|DON'T|SHALL|REQUIRED|FORBIDDEN)\b/;
+// A bullet whose text (after an optional opening bold marker) starts with one of these, in any case, is a rule.
+const LEADING_NORMATIVE = /^(?:\*\*|__)?(?:never|always|must(?: not)?|do not|don['’]t|shall(?: not)?)(?![A-Za-z0-9])/i; // not \b: `__MUST__` has `_` after it
 const suspicious = (t) => CONFIG.test(t) || (ADDRESSEE.test(t) && VERB.test(t));
 
 const strip = (s) => s.replace(/\*\*|__/g, '').trim();
-const RULEWORD = '(?:[Rr]ule|RULE)\\s+|R'; // `R<digits>` is uppercase only: "r2: ..." and lowercase prose are not rules
+const RULEWORD = '(?:[Rr]ule|RULE)\\s+|R'; // headings only; `R<digits>` is uppercase only: "r2: ..." and lowercase prose are not rules
 
 // One line -> { n, text } when it is a rule line, else null. Pure, so validateRules can re-derive the item at a cited line.
 export function ruleOfLine(line) {
@@ -33,15 +35,21 @@ export function ruleOfLine(line) {
     if (text) return { n: Number(m[1] ?? m[2]), text };
   }
   if (/^\s{0,3}#/.test(line)) return null; // other headings are not rules
-  // `Rule N: text` / `RN. text`, optionally bulleted or bold
-  if ((m = new RegExp(`^\\s*(?:[-*+]\\s+)?(?:\\*\\*|__)?(?:${RULEWORD})(\\d+)\\b(?:\\*\\*|__)?\\s*[:.)\\-–—]?\\s*(.+)$`).exec(line))) {
+  // `Rule N: text` (separator optional), optionally bulleted or bold
+  if ((m = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(?:[Rr]ule|RULE)\s+(\d+)\b(?:\*\*|__)?\s*[:.)\-–—]?\s*(.+)$/.exec(line))) {
+    const text = strip(m[2]);
+    if (text) return { n: Number(m[1]), text };
+  }
+  // `RN: text` / `**RN** text`: a bare R<n> is a rule number only when a separator or a closing bold marker follows it, so a name like
+  // `R2` (an object store) at the start of a bullet is not read as rule 2
+  if ((m = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?R(\d+)\b(?:(?:\*\*|__)\s*[:.)\-–—]?|\s*[:.)\-–—])\s*(.+)$/.exec(line))) {
     const text = strip(m[2]);
     if (text) return { n: Number(m[1]), text };
   }
   // numbered list item
   if ((m = /^\s*(\d+)[.)]\s+(\S.*)$/.exec(line))) return { n: Number(m[1]), text: strip(m[2]) };
-  // bullet carrying a normative keyword
-  if ((m = /^\s*[-*+]\s+(\S.*)$/.exec(line)) && NORMATIVE.test(m[1])) return { n: null, text: strip(m[1]) };
+  // bullet carrying an uppercase normative keyword anywhere, or starting with one in any case (`- Never import db`)
+  if ((m = /^\s*[-*+]\s+(\S.*)$/.exec(line)) && (NORMATIVE.test(m[1]) || LEADING_NORMATIVE.test(m[1]))) return { n: null, text: strip(m[1]) };
   return null;
 }
 

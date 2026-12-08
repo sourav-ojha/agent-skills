@@ -137,7 +137,9 @@ export async function draftConfig(inv, o = {}) {
     if (errs.length) { dropped.push({ key: `app.services.${k.kind}`, why: errs.join('; ') }); continue; }
     services[k.kind] = { value, cite: `${s.cite} (image ${s.image})` };
   }
-  const withPorts = others.filter(({ s }) => (s.ports || []).length);
+  // Only a service built from the repo can be the app the start script runs: an image-only service (pgadmin, mailhog, a database)
+  // is tooling, so its port never becomes app.base_url.
+  const withPorts = others.filter(({ s }) => s.build === true && (s.ports || []).length);
   for (const { s, at } of others) {
     const ports = s.ports || [];
     const portNote = ports.length ? `ports ${ports.join(', ')}` : 'no port known (long-syntax ports are not read)';
@@ -174,7 +176,7 @@ export async function draftConfig(inv, o = {}) {
       const cite = `${appPort.cite} (port ${appPort.port})`;
       units.push({ key: 'app.base_url', value: url, cite });
       units.push({ key: 'app.ready', value: { url: `${url}/`, timeout_s: 120 }, cite });
-    } else unsupported.push(`app.start from ${start.cite || 'package.json'}, but no app port is cited in a config file; set app.base_url and app.ready by hand`);
+    } else unsupported.push(`app.start from ${start.cite || 'package.json'}, but no app port is known (only a compose service that builds from the repo, with one port, gives one); set app.base_url and app.ready by hand`);
   }
   if (inv.truncated) unsupported.push('the file list was truncated; directories past the cap were not considered for hold_paths');
 
