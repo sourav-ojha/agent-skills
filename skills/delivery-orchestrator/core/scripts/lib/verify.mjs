@@ -453,6 +453,8 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
   if (hasSvc) {
     // R14: the run id goes into the lock before any container carries it (another driver's startup sweep spares exactly those).
     if (typeof s.recordRunId !== 'function') throw new Error('verification with app.services needs the recordRunId seam (the lock records the run id before any container starts): refusing to verify');
+    // T4: the lock also records every app process group, so a later start sweep can kill what a killed driver left running.
+    for (const k of ['recordGroup', 'forgetGroup']) if (typeof s[k] !== 'function') throw new Error(`verification with app.services needs the ${k} seam (the lock records each app process group): refusing to verify`);
     let v = null;
     try { v = await s.docker(['version', '--format', '{{.Server.Version}}'], {}); } catch { v = null; }
     if (v?.code !== 0) throw Object.assign(new Error('Docker is not reachable (docker version failed) and app.services needs it: refusing to verify; start Docker, then run again'), { code: DOCKER_UNREACHABLE });
@@ -712,8 +714,11 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
           const h = s.startSandboxed(resolveProcessStart(p, ctx), { cwd: wt, env: pEnv, profile, tmpDir: tmp });
           procs.set(name, h); running = procs;
           // T4: the lock records the group, so a fresh driver's start sweep kills it if this driver dies (SIGKILL) before the stop.
-          // Best effort: an unrecorded survivor still makes the start sweep refuse (fail closed).
-          if (typeof s.recordGroup === 'function' && h?.pgid) { try { s.recordGroup(h.pgid); } catch { /* see above */ } }
+          // A failed record (the lock lost to another driver, a write error) fails closed: the throw ends this run, and the finally
+          // below stops every started group, this one included. Required with app.services; otherwise recorded when wired.
+          if (typeof s.recordGroup === 'function' && h?.pgid) {
+            try { s.recordGroup(h.pgid); } catch { throw new Error(`the process group of "${name}" could not be recorded in the lock: refusing to continue`); }
+          }
           if (!(await s.waitReady(resolveProcessReady(p, ctx), h) && s.alive(h))) { up = false; break; }
         }
         if (up && sc.kind === 'ui') {

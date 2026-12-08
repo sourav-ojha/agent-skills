@@ -139,7 +139,7 @@ function seams(rec) {
       runApiScenario: async (sc, base) => { const { runApiScenario } = await import(path.join(LIB, 'apicheck.mjs')); const r = await runApiScenario(sc, base); console.error('[fx] api', sc.id, JSON.stringify(r)); if (r.status !== 'pass') for (const h of rec.handles) console.error('[fx] out', h.output?.().slice(-1500)); return r; },
     } : {}),
     recordRunId: (id) => rec.runIds.push(id),
-    recordGroup: () => {}, recordMarker: () => {},
+    recordGroup: () => {}, forgetGroup: () => {}, recordMarker: () => {},
     browserStatus: () => ({ ok: true }),
     serverArgv: () => ['/usr/bin/false'], profileText: () => '(version 1)\n',
     runUiScenario: scriptedEvaluator(rec.ui),

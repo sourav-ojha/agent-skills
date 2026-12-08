@@ -86,7 +86,9 @@ function seams({ docker = createFakeDocker(), log = [], ready = () => true, phas
     sandboxAvailable: () => ({ ok: true }),
     sandboxProfile: (o) => { log.push(['profile', o.network]); return `(version 1)\n; ${JSON.stringify(o.network)}\n`; },
     runSandboxed: async (argv, o) => { const k = kindOf(argv); log.push([k, argv, o]); return phase(k, argv, o); },
-    startSandboxed: (argv, o) => { const name = argv[1].replace('.js', ''); const h = { pid: 0, pgid: 0, name, up: true, argv, o }; procs.push(h); log.push(['start', name, o]); return h; },
+    startSandboxed: (argv, o) => { const name = argv[1].replace('.js', ''); const g = 7001 + procs.length; const h = { pid: g, pgid: g, name, up: true, argv, o }; procs.push(h); log.push(['start', name, o]); return h; },
+    recordGroup: (g) => log.push(['record', g]),
+    forgetGroup: (g) => log.push(['forget', g]),
     waitReady: async (r, h) => { log.push(['ready', h.name, r]); return ready(h.name, r); },
     alive: (h) => !!h?.up,
     stopApp: async (h) => { log.push(['stop', h.name]); h.up = false; },
@@ -501,26 +503,43 @@ test('T10: a non-empty pg_db_role_setting aborts the run fail-closed: blocked, n
 });
 
 // ---- T4: process groups in the lock (Task 14 crash soak finding) ------------------------------------------------------------------
-test('T4: every started process group is recorded (recordGroup) right after its start and forgotten once it is stopped', async (t) => {
+test('T4: each process group is recorded right after its start (before ready) and forgotten right after its stop', async (t) => {
   const w = world(t);
-  let pg = 7000;
-  const base = seams();
-  const start = base.s.startSandboxed;
-  const { s, log } = seams({ over: {
-    startSandboxed: (argv, o) => { const h = start(argv, o); h.pgid = ++pg; return h; },
-    recordGroup: (g) => base.log.push(['record', g]),
-    forgetGroup: (g) => base.log.push(['forget', g]),
-  } });
-  void log;
+  const { s, log } = seams();
   const r = await VF.verifyFeature(w.args(), s);
   assert.equal(r.verdict, 'pass');
-  const rec = of(base.log, 'record').map((e) => e[1]);
-  const fgt = of(base.log, 'forget').map((e) => e[1]);
-  assert.deepEqual(rec, [7001, 7002, 7003, 7004], 'api and web, two runs');
-  assert.deepEqual(fgt.sort(), [...rec].sort(), 'each forgotten after its stop');
-  // without the seams (a caller that has no lock) verification still runs
-  const w2 = world(t);
-  assert.equal((await VF.verifyFeature(w2.args(), seams().s)).verdict, 'pass');
+  const seq = log.filter((e) => ['start', 'record', 'ready', 'stop', 'forget'].includes(e[0])).map((e) => `${e[0]} ${e[1]}`);
+  const run = (a, b) => [`start api`, `record ${a}`, `ready api`, `start web`, `record ${b}`, `ready web`, `stop web`, `forget ${b}`, `stop api`, `forget ${a}`];
+  assert.deepEqual(seq, [...run(7001, 7002), ...run(7003, 7004)]);
+});
+
+test('T4: a stop that does not end the group keeps it recorded (killed by the next start sweep) and fails closed', async (t) => {
+  const w = world(t);
+  const { s, log } = seams({ over: { stopApp: async (h) => { log.push(['stop', h.name]); if (h.name !== 'web') h.up = false; } } });
+  await assert.rejects(VF.verifyFeature(w.args(), s), /did not exit after stop/);
+  const forgotten = of(log, 'forget').map((e) => e[1]);
+  assert.deepEqual(of(log, 'record').map((e) => e[1]), [7001, 7002]);
+  assert.ok(!forgotten.includes(7002), 'the live web group stays recorded');
+});
+
+test('T4: a failed lock write for a process group stops the group just started and ends verification (no verdict)', async (t) => {
+  const w = world(t);
+  const { s, log, procs } = seams({ over: { recordGroup: (g) => { if (g === 7002) throw new Error('LOCK_LOST'); log.push(['record', g]); } } });
+  await assert.rejects(VF.verifyFeature(w.args(), s), /could not be recorded in the lock/);
+  assert.equal(of(log, 'ready').filter((e) => e[1] === 'web').length, 0, 'web never waited for: stopped at once');
+  assert.ok(procs.every((h) => !h.up), 'every started group (web included) was stopped');
+  assert.equal(of(log, 'scenario').length, 0);
+  assert.equal(VD.readVerdict('o__r', 'FEATURE-001', w.sha), null, 'no verdict is written');
+});
+
+test('T4: with app.services, recordGroup and forgetGroup (the lock) are required, like recordRunId', async (t) => {
+  for (const k of ['recordGroup', 'forgetGroup']) {
+    const w = world(t);
+    const { s, log } = seams();
+    delete s[k];
+    await assert.rejects(VF.verifyFeature(w.args(), s), new RegExp(k));
+    assert.equal(of(log, 'provision').length, 0, 'refused before any container');
+  }
 });
 
 test('T4: the factory wires recordGroup and forgetGroup to the lock for every verification (not only ui sets)', async () => {

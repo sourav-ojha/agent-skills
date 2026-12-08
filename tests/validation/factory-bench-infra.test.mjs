@@ -139,7 +139,7 @@ describe('infra bench cases, real Docker and sandbox (fixture scenarios, no mode
     g('add', '-A'); g('commit', '-q', '-m', 'base'); g('update-ref', 'refs/remotes/origin/main', 'HEAD');
     const { config, errors } = CFG.parseConfig(JSON.parse(fs.readFileSync(path.join(BASE, '.product', 'delivery.json'), 'utf8')));
     assert.deepEqual(errors, []);
-    const seams = { recordRunId: (id) => runIds.push(id), recordGroup: () => {}, recordMarker: () => {} };
+    const seams = { recordRunId: (id) => runIds.push(id), recordGroup: () => {}, forgetGroup: () => {}, recordMarker: () => {} };
     const lines = [];
     for (const c of cases) {
       g('checkout', '-q', '-b', c.id, 'main'); g('apply', '--index', path.join(CASES, c.patch)); g('commit', '-q', '-m', c.id);
