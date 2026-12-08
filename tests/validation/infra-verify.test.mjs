@@ -649,3 +649,31 @@ test('T4 residual: after a driver dies, the start sweep kills an unrecorded proc
   assert.deepEqual(h2.orphanMarkers(), []);
   h2.release();
 });
+
+// Final review m-2: the marker sweep kills only by markers under <FACTORY_HOME>/tmp (where every run temp is made). A marker
+// elsewhere (a damaged or edited lock) is never scanned or killed by; it stays recorded and counts as a leftover (the run stops).
+test('m-2: sweepMarkers scans only markers under FACTORY_HOME/tmp; one elsewhere is a leftover, never a kill scope', async (t) => {
+  const F = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'factory.mjs'));
+  const L = await lib('lock.mjs');
+  const fh = fs.realpathSync(tmpDir('m2s-'));
+  t.after(() => fs.rmSync(fh, { recursive: true, force: true }));
+  const inside = path.join(fh, 'tmp', 'aaaaaaaaaaaaaaaaaaaaaaaa'); fs.mkdirSync(inside, { recursive: true });
+  const outside = fs.realpathSync(tmpDir('m2o-')); t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const sneaky = path.join(fh, 'tmp', '..', 'work');
+  const h = L.acquire('o__r', { home: fh, register: () => () => {} });
+  for (const m of [inside, outside, sneaky]) h.recordMarker(m);
+  const doc = JSON.parse(fs.readFileSync(h.file, 'utf8'));
+  fs.writeFileSync(h.file, JSON.stringify({ ...doc, pid: 999999 }));
+  const sys = { ...L.SYSTEM, startOf: (pid) => (pid === 999999 ? null : L.SYSTEM.startOf(pid)) };
+  const h2 = L.acquire('o__r', { home: fh, sys, register: () => () => {} });
+  const scanned = [];
+  const ctx = { fh, key: 'o__r', lock: h2, git: () => ({ code: 0 }), deps: { survivorPids: (list, o) => { scanned.push([...list], [...o.sandbox]); return { ok: true, pids: new Set(), killable: new Set() }; } } };
+  F.sweep(ctx);
+  assert.ok(scanned.length > 0);
+  for (const l of scanned) assert.deepEqual(l, [inside], 'only the marker under FACTORY_HOME/tmp is a kill scope');
+  assert.ok(ctx.leftovers >= 1, 'the out-of-scope markers stop the run');
+  assert.deepEqual(h2.orphanMarkers().sort(), [outside, sneaky].sort(), 'they stay recorded; the in-scope one is swept and forgotten');
+  assert.equal(fs.existsSync(inside), false);
+  assert.equal(fs.existsSync(outside), true, 'never removed');
+  h2.release();
+});

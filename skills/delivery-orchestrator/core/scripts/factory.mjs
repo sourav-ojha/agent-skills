@@ -1478,13 +1478,20 @@ export function sweep(ctx) {
 // a crashed long run can leave hundreds); then each dir is removed (only a plain directory of this user inside FACTORY_HOME/tmp) and
 // the markers leave the lock. If a process still carries one, they all stay recorded and count as a leftover (the run stops, as for
 // any leftover; the next start retries). Returns that count.
+// Kill scope (final review m-2): only markers that are plain paths under <FACTORY_HOME>/tmp, where every run temp is made. Any
+// other marker (a damaged or edited lock) is never scanned, killed by or removed: it stays recorded and counts as a leftover.
 function sweepMarkers(ctx) {
-  let list;
-  try { list = ctx.lock.orphanMarkers(); } catch { return 0; }
-  if (!list.length) return 0;
+  let all;
+  try { all = ctx.lock.orphanMarkers(); } catch { return 0; }
+  if (!all.length) return 0;
   const scan = ctx.deps.survivorPids || survivorPids;
   const real = (d) => { try { return fs.realpathSync(d); } catch { return null; } };
   const tmpRoot = real(path.join(ctx.fh, 'tmp'));
+  const roots = [...new Set([path.resolve(ctx.fh, 'tmp'), tmpRoot].filter(Boolean))];
+  const inScope = (m) => typeof m === 'string' && path.isAbsolute(m) && path.normalize(m) === m && roots.some((r) => m.startsWith(r + path.sep));
+  const list = all.filter(inScope);
+  const outside = all.length - list.length;
+  if (!list.length) return outside ? 1 : 0;
   const pause = () => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); } catch { /* no wait */ } };
   let clear = false;
   for (let i = 0; i < 3 && !clear; i++) {
@@ -1505,7 +1512,7 @@ function sweepMarkers(ctx) {
     } catch { /* already gone */ }
   }
   try { ctx.lock.forgetOrphanMarkers(list); } catch { /* retried at the next start */ }
-  return 0;
+  return outside ? 1 : 0;
 }
 
 // ---- run: the loop ------------------------------------------------------------------------------------------------------------------
