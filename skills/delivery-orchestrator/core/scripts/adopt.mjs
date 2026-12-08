@@ -20,7 +20,7 @@ import { gateKeys } from './lib/configcmd.mjs';
 import { SCHEMA } from './lib/configschema.mjs';
 import { CONFIG_PATH } from './lib/config.mjs';
 import { renderReport } from './lib/adoptreport.mjs';
-import { driftCheck, PROFILE_PATH } from './lib/adoptcheck.mjs';
+import { driftCheck, committedHash, PROFILE_PATH } from './lib/adoptcheck.mjs';
 
 const DEFAULT_OUT = '.factory-adopt';
 const AGENT_FILES = ['rules.json', 'skills.json', 'project.md'];
@@ -82,10 +82,11 @@ function die(msg, code = 1) {
 const flat = (s, n = 200) => { const t = String(s).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}...` : t; };
 
 // git with the target repo's own hooks and fsmonitor disabled, a minimal environment, and no walking above the repo.
-function safeGit(root, { raw = false } = {}) {
+function safeGit(root, { raw = false, bytes = false } = {}) {
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_CEILING_DIRECTORIES: path.dirname(root) };
   return (...a) => {
-    const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...a], { cwd: root, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024, env });
+    const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...a], { cwd: root, encoding: bytes ? 'buffer' : 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024, env: bytes ? { ...env, GIT_NO_REPLACE_OBJECTS: '1' } : env });
+    if (bytes) return { code: r.error || r.signal ? 1 : r.status ?? 1, out: Buffer.isBuffer(r.stdout) ? r.stdout : Buffer.alloc(0) };
     return { code: r.status ?? 1, out: raw ? (r.stdout || '') : (r.stdout || '').trim(), err: (r.stderr || '').trim() };
   };
 }
@@ -126,22 +127,27 @@ const defaultBase = (git) => { const r = git('symbolic-ref', '--short', 'refs/re
 // ---- --check: read-only drift report (no out folder, no run log) ----
 if (flags.check) {
   if (flags.base !== undefined && !validRef(flags.base)) die('--base is not a valid branch name', 2);
-  const checkBase = flags.base ?? defaultBase(safeGit(root));
-  const d = driftCheck({ git: safeGit(root, { raw: true }), base: checkBase, root });
+  const checkBase = flags.base ?? defaultBase(safeGit(root)); // trimmed git is fine for a branch name
+  // untrimmed for blob and tree reads (a trimmed blob would hash differently), bytes for the hashed blobs
+  const d = driftCheck({ git: safeGit(root, { raw: true }), gitBytes: safeGit(root, { bytes: true }), base: checkBase, root });
   // driftCheck details are already redacted and flattened; redacted and flattened again here (defence in depth).
   const say = (s, n = 300) => flat(redactSecrets(String(s)), n);
   const doc = { profile: d.profile, base: say(checkBase, 200), drift: d.drift.map((x) => ({ kind: x.kind, detail: say(x.detail) })), problems: d.problems.map((p) => say(p)) };
+  // Exit: 2 when there is drift (even if part of the check could not run); else 1 when anything could not be checked (an unreadable
+  // profile, or a partial check: the problems say what was skipped); else 0 (clean, or no profile at all).
+  const incomplete = doc.problems.length > 0;
+  doc.complete = !incomplete;
   if (flags.json) console.log(JSON.stringify(doc, null, 2));
   else {
     for (const p of doc.problems) console.error(`adopt: ${p}`);
-    if (!d.profile) console.log(`adopt: no project profile (${PROFILE_PATH}) on origin/${doc.base}; nothing to check`);
-    else if (!doc.drift.length) console.log(`adopt: ${PROFILE_PATH} on origin/${doc.base}: no drift`);
+    if (!d.profile) { if (!incomplete) console.log(`adopt: no project profile (${PROFILE_PATH}) on origin/${doc.base}; nothing to check`); }
+    else if (!doc.drift.length) console.log(incomplete ? `adopt: ${PROFILE_PATH} on origin/${doc.base}: check incomplete (see above); nothing found in the parts that were checked` : `adopt: ${PROFILE_PATH} on origin/${doc.base}: no drift`);
     else {
-      console.log(`adopt: ${PROFILE_PATH} on origin/${doc.base}: ${doc.drift.length} drift item${doc.drift.length === 1 ? '' : 's'}; re-run adopt and finish to refresh it`);
+      console.log(`adopt: ${PROFILE_PATH} on origin/${doc.base}: ${doc.drift.length} drift item${doc.drift.length === 1 ? '' : 's'}${incomplete ? ' (check incomplete, see above)' : ''}; re-run adopt and finish to refresh it`);
       for (const x of doc.drift) console.log(`  - ${x.kind}: ${x.detail}`);
     }
   }
-  process.exit(d.drift.length ? 2 : !d.profile && d.problems.length ? 1 : 0);
+  process.exit(d.drift.length ? 2 : incomplete ? 1 : 0);
 }
 
 const outArg = flags.out ?? DEFAULT_OUT;
@@ -153,6 +159,8 @@ if (flags.repo !== undefined && !validRepo(flags.repo)) die('--repo must be <own
 if (flags.base !== undefined && !validRef(flags.base)) die('--base is not a valid branch name', 2);
 
 const git = safeGit(root);
+const rawGit = safeGit(root, { raw: true });
+const bytesGit = safeGit(root, { bytes: true });
 const gh = ghIn(root);
 let base = flags.base;
 if (!base) base = defaultBase(git);
@@ -362,7 +370,16 @@ async function runFinish() {
     const body = profileRaw.replace(/^﻿/, '').replace(/\r\n?/g, '\n').replace(FM_END, '');
     const c = git('rev-parse', '--verify', 'HEAD^{commit}');
     const commit = c.code === 0 && /^[0-9a-f]{40,64}$/.test(c.out) ? c.out : null;
-    const fm = frontMatter(sourceHashes(root, a.inv.ruleDocs, commit));
+    // With a commit, each rule document is hashed as committed at HEAD (the bytes that reach origin, which the drift check reads);
+    // one with uncommitted edits, or not committed at all, is skipped with that reason rather than hashed from the worktree.
+    const hashOf = commit ? (file) => {
+      const st = git('status', '--porcelain', '-z', '--', `:(literal)${file}`);
+      if (st.code !== 0) return { ok: false, reason: 'git status failed' };
+      if (st.out) return { ok: false, reason: st.out.startsWith('??') ? 'not committed' : 'uncommitted changes' };
+      const h = committedHash(rawGit, bytesGit, 'HEAD', file);
+      return h.ok ? h : { ok: false, reason: h.reason === 'path_missing' ? 'not committed' : 'cannot read the committed copy' };
+    } : undefined;
+    const fm = frontMatter(sourceHashes(root, a.inv.ruleDocs, commit, { hashOf }));
     const fmLines = fm.split('\n').length - 1;
     profile = fm + body;
     const lint = lintProfile(profile, { rules: a.rules.rules, domains: [] });

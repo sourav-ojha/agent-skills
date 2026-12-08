@@ -393,7 +393,7 @@ C.init = async () => {
   // Project profile drift (spec: warn, never block): one warning at most, and nothing here can stop init.
   try {
     const d = driftCheck({ git: og, base, root });
-    const w = driftWarning(d) ?? (d.problems.length ? `project profile drift could not be checked (${flat(d.problems[0], 160)}); run adopt --check` : null);
+    const w = driftWarning(d) ?? (d.problems.length ? `project profile drift could not be checked (${flat(d.problems[0], 160)}); run adopt --check` : null); // a profile-less read problem
     if (w) warnings.push(w);
   } catch { warnings.push('project profile drift could not be checked; run adopt --check'); }
   if (q.merge && config.readiness) {

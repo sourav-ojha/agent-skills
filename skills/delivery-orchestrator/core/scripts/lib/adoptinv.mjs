@@ -10,6 +10,9 @@ const LOCKS = [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lockb', 
 // The agent-neutral validator rejects a literal host file name in this file; these are rule-doc names we DETECT in repos (data), not host
 // coupling, so the name is assembled. (The validator's exemption list in scripts/validate-skills.mjs is scoped to Claude-runtime files.)
 const RULE_DOCS = new Set(['AGENTS.md', `${'CLAUDE'}.md`, 'GEMINI.md', 'AI_RULES.md', 'CONTRIBUTING.md', '.cursorrules', '.windsurfrules', '.github/copilot-instructions.md']);
+// A rule document by repo-relative path (also used by the drift check on git trees).
+export const RULE_DOC_NAMES = Object.freeze([...RULE_DOCS]);
+export const isRuleDoc = (f) => RULE_DOCS.has(f) || /^\.cursor\/rules\/[^/]+$/.test(f);
 const ADR_RE = /^(?:docs?\/)?(?:adrs?|decisions|architecture\/decisions)\/[^/]+\.md$/i;
 const SKILL_RE = /^\.(?:claude|agents|codex)\/skills\/([^/]+)\/SKILL\.md$/;
 const AGENT_RE = /^\.claude\/agents\/[^/]+\.md$/;
@@ -58,7 +61,7 @@ function listUnder(ls, i, inline) {
 }
 
 // -> jobs[] or null when nothing parseable was found.
-function readWorkflow(text, file) {
+export function readWorkflow(text, file) {
   const ls = lines(text);
   if (!ls) return null;
   let onIdx = -1, jobsIdx = -1;
@@ -233,7 +236,7 @@ export function inventory(root) {
       const fm = frontmatter(t);
       inv.localSkills.push({ name: fm.name || sm[1], description: fm.description || '', file: f });
     } else if (AGENT_RE.test(f)) inv.localAgents.push(f);
-    else if (RULE_DOCS.has(f) || /^\.cursor\/rules\/[^/]+$/.test(f)) inv.ruleDocs.push(f);
+    else if (isRuleDoc(f)) inv.ruleDocs.push(f);
     else if (ADR_RE.test(f)) {
       const t = rd(f);
       if (t === null) continue;

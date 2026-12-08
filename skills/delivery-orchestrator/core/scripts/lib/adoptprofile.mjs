@@ -457,15 +457,19 @@ export function lintProfile(text, o) {
 
 // ---------------------------------------------------------------- source hashes
 // sha256 of each document's bytes as read by adoptfs (credential files and symlinks are refused there). A document that cannot be
-// read is listed in `skipped` with the reason, never silently dropped.
-export function sourceHashes(root, docs, commit) {
+// read is listed in `skipped` with the reason, never silently dropped. `opts.hashOf(file)` -> { ok, sha256 } | { ok: false, reason },
+// when given, supplies the hash instead (adopt finish: the committed blob's bytes, so the drift check can compare like with like);
+// the adoptfs read still runs first, so its refusals still apply.
+export function sourceHashes(root, docs, commit, opts = {}) {
   if (!Array.isArray(docs)) throw new TypeError('docs must be an array');
   if (commit !== null && (typeof commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(commit))) throw new TypeError('commit must be a hex sha or null');
   const out = { commit: commit === null ? null : commit.toLowerCase(), docs: [], skipped: [] };
   for (const file of [...new Set(docs)]) {
     const r = readText(root, file);
-    if (r.ok) out.docs.push({ file, sha256: r.sha256 });
-    else out.skipped.push({ file: String(file), reason: r.reason });
+    if (!r.ok) { out.skipped.push({ file: String(file), reason: r.reason }); continue; }
+    const h = typeof opts.hashOf === 'function' ? opts.hashOf(file) : { ok: true, sha256: r.sha256 };
+    if (h && h.ok && /^[0-9a-f]{64}$/.test(h.sha256)) out.docs.push({ file, sha256: h.sha256 });
+    else out.skipped.push({ file: String(file), reason: String(h?.reason || 'cannot be hashed') });
   }
   return out;
 }
