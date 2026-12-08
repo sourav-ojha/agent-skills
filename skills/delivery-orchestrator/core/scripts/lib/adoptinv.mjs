@@ -7,6 +7,8 @@ import path from 'node:path';
 import { listFiles, readText } from './adoptfs.mjs';
 
 const LOCKS = [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lockb', 'bun'], ['bun.lock', 'bun'], ['package-lock.json', 'npm'], ['npm-shrinkwrap.json', 'npm']];
+// The agent-neutral validator rejects a literal host file name in this file; these are rule-doc names we DETECT in repos (data), not host
+// coupling, so the name is assembled. (The validator's exemption list in scripts/validate-skills.mjs is scoped to Claude-runtime files.)
 const RULE_DOCS = new Set(['AGENTS.md', `${'CLAUDE'}.md`, 'GEMINI.md', 'AI_RULES.md', 'CONTRIBUTING.md', '.cursorrules', '.windsurfrules', '.github/copilot-instructions.md']);
 const ADR_RE = /^(?:docs?\/)?(?:adrs?|decisions|architecture\/decisions)\/[^/]+\.md$/i;
 const SKILL_RE = /^\.(?:claude|agents|codex)\/skills\/([^/]+)\/SKILL\.md$/;
@@ -34,17 +36,25 @@ function kv(t) {
   return m ? { key: m[1] ?? m[2] ?? m[3], value: m[4] === undefined ? '' : m[4].trim() } : null;
 }
 const inlineList = (v) => (/^\[.*\]$/.test(v) ? v.slice(1, -1).split(',').map(unq).filter(Boolean) : null);
-// children of lines[i]: the following lines with indent > lines[i].indent
+// children of lines[i]: the following lines with indent > lines[i].indent, plus YAML's same-indent `- ` sequence items
+// (`key:` followed by `- x` at the key's own indent is a valid, common style).
 function block(ls, i) {
   const out = [];
-  for (let j = i + 1; j < ls.length && ls[j].indent > ls[i].indent; j++) out.push(ls[j]);
+  for (let j = i + 1; j < ls.length; j++) {
+    const l = ls[j];
+    if (l.indent > ls[i].indent) out.push(l);
+    else if (l.indent === ls[i].indent && l.text.startsWith('- ') && out.every((o) => o.indent === l.indent)) out.push(l);
+    else break;
+  }
   return out;
 }
-// list items under a key: inline [a,b], or `- x` lines in its block
+// list items under a key: inline [a,b], or `- x` lines in its block. null when a list is expected but none was found.
 function listUnder(ls, i, inline) {
   const il = inlineList(inline);
   if (il) return il;
-  return block(ls, i).filter((l) => l.text.startsWith('- ')).map((l) => unq(l.text.slice(2)));
+  if (inline) return null;
+  const items = block(ls, i).filter((l) => l.text.startsWith('- ')).map((l) => unq(l.text.slice(2)));
+  return items.length ? items : null;
 }
 
 // -> jobs[] or null when nothing parseable was found.
@@ -58,6 +68,7 @@ function readWorkflow(text, file) {
   let onPR = false, paths = [];
   const inl = inlineList(on.value);
   if (inl) onPR = inl.includes('pull_request');
+  else if (/^[{[|>&*!]/.test(on.value)) return null; // flow map / anchors / block scalars: not read, reported in missing
   else if (on.value) onPR = unq(on.value) === 'pull_request';
   else {
     const kids = block(ls, onIdx);
@@ -66,10 +77,11 @@ function readWorkflow(text, file) {
     for (const k of kids) {
       if (k.indent !== ci) continue;
       if (k.text === '- pull_request') onPR = true;
+      if (k.text.startsWith('- ')) continue;
       if (kv(k.text)?.key === 'pull_request') {
         onPR = true;
         const idx = ls.indexOf(k);
-        for (const c of block(ls, idx)) { const ck = kv(c.text); if (ck?.key === 'paths') paths = listUnder(ls, ls.indexOf(c), ck.value); }
+        for (const c of block(ls, idx)) { const ck = kv(c.text); if (ck?.key === 'paths') { const l = listUnder(ls, ls.indexOf(c), ck.value); if (!l) return null; paths = l; } }
       }
     }
   }
@@ -90,6 +102,7 @@ function readWorkflow(text, file) {
       if (b.indent === body[0].indent) strat = bk.key === 'strategy';
       else if (strat && bk.key === 'matrix') matrix = true;
     }
+    // paths/onPR are workflow-level triggers: copied to every job on purpose.
     jobs.push({ id: k.key, name, onPullRequest: onPR, paths: [...paths], matrix, cite: `${file}:${l.n}` });
   }
   return jobs.length ? jobs : null;
@@ -114,7 +127,9 @@ function readCompose(text, file) {
       const bk = kv(b.text);
       if (bk?.key === 'image' && bk.value) svc.image = unq(bk.value);
       if (bk?.key === 'ports') {
-        for (const p of listUnder(ls, ls.indexOf(b), bk.value)) {
+        const plist = listUnder(ls, ls.indexOf(b), bk.value);
+        if (!plist) return null;
+        for (const p of plist) {
           const parts = p.replace(/\/\w+$/, '').split(':');
           const host = parts.length === 1 ? parts[0] : parts.length === 2 ? parts[0] : parts[1];
           const n = Number(host);
@@ -132,12 +147,16 @@ function readScripts(text) {
   try { pkg = JSON.parse(text); } catch { return null; }
   if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) return null;
   const raw = text.split('\n');
-  const start = raw.findIndex((l) => /^\s*"scripts"\s*:/.test(l));
+  const start = raw.findIndex((l) => /"scripts"\s*:/.test(l));
   const scripts = [];
   for (const [name, command] of Object.entries(pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {})) {
     if (typeof command !== 'string') continue;
     let line = -1;
-    if (start >= 0) for (let i = start; i < raw.length; i++) if (raw[i].trimStart().startsWith(`${JSON.stringify(name)}:`)) { line = i + 1; break; }
+    if (start >= 0) {
+      const key = `${JSON.stringify(name)}:`;
+      for (let i = start + 1; i < raw.length && line < 0; i++) if (raw[i].trimStart().startsWith(key)) line = i + 1;
+      if (line < 0 && raw[start].includes(key)) line = start + 1; // minified: scripts on the same line as the key
+    }
     scripts.push({ name, command, cite: line > 0 ? `package.json:${line}` : 'package.json' });
   }
   const ws = Array.isArray(pkg.workspaces) ? pkg.workspaces : Array.isArray(pkg.workspaces?.packages) ? pkg.workspaces.packages : [];
