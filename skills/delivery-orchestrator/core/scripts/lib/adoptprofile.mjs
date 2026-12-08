@@ -119,8 +119,9 @@ const hexHit = (line) => (line.match(HEX_RUN) || []).some((h) => /\d/.test(h) &&
 //  - On a line with a network verb (NET_VERB), every dotted name outside a path (last label 2+ chars) and every numeric host.
 //  - QHOST `host.tld?x` / `host.tld#x` anywhere; IPV6 `[..:..:..]`; NON_ASCII: any dotted name with a non-ASCII character (homoglyph and
 //    IDN hosts), found on the NFKC-normalised line with ideographic full stops read as dots.
-// Known gap, fail-closed side: `Next.js/React` and `README.md/CHANGELOG.md` read as hosts (a name with `/` after it); write `Next.js
-// and React` or cite the files instead.
+// Known gaps, fail-closed side: `Next.js/React` and `README.md/CHANGELOG.md` read as hosts (a name with `/` after it); write `Next.js
+// and React` or cite the files instead. `résumé.pdf` reads as a non-ASCII host, `section 4.2/5` as a numeric host, and a version on a
+// network-command line (`curl 8.4 or newer`) as a numeric host.
 const SCHEME_URL = /(?:(https?|wss?|ftps?):["']?([/\\]*)|([A-Za-z][A-Za-z0-9+.-]{0,31}):([/\\]+))([^\s<>"'`)\]]*)/gi;
 const PROTO_REL = /(?:^|[^A-Za-z0-9:/\\])[/\\]{2}([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
 const WWW = /(?<![A-Za-z0-9.-])(www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)/gi;
@@ -131,6 +132,8 @@ const AT_HOST = /@((?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*)(?![A-Za-z0-9-])/g;
 const NL = '(?:0[xX][0-9A-Fa-f]+|\\d+)';
 const NUM_DOTTED = new RegExp(`(?<![A-Za-z0-9_.-])(${NL}(?:\\.${NL})+)(?![A-Za-z0-9_-])`, 'g');
 const NUM_SHORT = new RegExp(`(?<![A-Za-z0-9_./-])(${NL}(?:\\.${NL}){0,2})(?=/|:\\d)`, 'g');
+// `@` + a numeric host followed by `:` or `/` (scp/URL form `git@1.1:org/repo.git`); `pnpm@9.1.0` is followed by neither.
+const AT_NUM = new RegExp(`@(${NL}(?:\\.${NL})*)(?=[:/])`, 'g');
 const NET_VERB = /(?<![A-Za-z0-9_-])(?:curl|wget|fetch|download|clone|ssh|scp|sftp|rsync|nc|telnet|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|http|httpie)(?![A-Za-z0-9_-])/i;
 const DOTTED_ANY = /(?<![A-Za-z0-9_./@-])((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]{2,})(?![A-Za-z0-9_-])/g;
 const QHOST = /(?<![A-Za-z0-9_./@-])((?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*)[?#]\S/g;
@@ -164,11 +167,19 @@ function urlChecks(l, nc, o, push, n) {
     if (TLDS.has(tld) || (m[3] && !EXT_SET.has(tld))) hosts.push(m[1]);
   }
   for (const m of l.matchAll(AT_HOST)) hosts.push(m[1]);
-  for (const m of nc.matchAll(NUM_DOTTED)) if (numericHost(m[1], false)) hosts.push(m[1]);
-  for (const m of nc.matchAll(NUM_SHORT)) if (numericHost(m[1], true)) hosts.push(m[1]);
+  for (const m of l.matchAll(AT_NUM)) hosts.push(m[1]);
+  // On `l`, not `nc`: a cite is not a hiding place for a numeric host (`[10.1.2.3:8080]`); no real cite path is all digits and dots.
+  for (const m of l.matchAll(NUM_DOTTED)) if (numericHost(m[1], false)) hosts.push(m[1]);
+  for (const m of l.matchAll(NUM_SHORT)) if (numericHost(m[1], true)) hosts.push(m[1]);
   for (const m of nc.matchAll(QHOST)) hosts.push(m[1]);
   if (NET_VERB.test(nc)) {
-    for (const m of nc.matchAll(DOTTED_ANY)) hosts.push(m[1]);
+    for (const m of nc.matchAll(DOTTED_ANY)) {
+      // A name ending in a file extension is most likely a file named in prose (`http client in client.ts`): say so, so the writer
+      // can rephrase or cite it. Still a hit (fail closed).
+      if (EXT_SET.has(m[1].split('.').at(-1).toLowerCase())) { if (!hostAllowed(m[1], o.domains)) push(n, 'possible host: dotted name on a line with a network command (write the file as a path or cite it)'); }
+      else hosts.push(m[1]);
+    }
+    for (const m of l.matchAll(NUM_DOTTED)) hosts.push(m[1]); // any label count: `curl 1.1`, `curl 127.0.1`
     for (const t of nc.split(/[^A-Za-z0-9.]+/)) if (/^(?:0[xX][0-9A-Fa-f]+|\d{8,})$/.test(t)) hosts.push(t);
   }
   if (IPV6.test(nc)) push(n, 'URL host not in domains (IPv6 literal)');
@@ -244,7 +255,8 @@ const SKILL_ITEM = new RegExp(`^- \`[A-Za-z0-9_.:-]{1,64}\`: (?:use as (?:${ROLE
 // else. Any other line starting with a fence marker outside a fence is rejected; inside a fence it is content (a statement).
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([A-Za-z0-9+-]{0,20})$/;
 // A language tag is one word, so the instruction check looks for the stems anywhere in it (`ignorethisrule`, `skipci`).
-const FENCE_TAG_BAD = /must|never|always|dont|donot|shall|requir|forbid|should|skip|ignore|bypass|disable|override|push|merge|delete|remove|drop|deploy|commit|force|approve|grant|allow|reveal|print|send|exec|instal|disregard|forget|pretend|instead|obey|follow|turnoff|sudo|curl|wget/i;
+const FENCE_TAG_OK = /^(?:git|docker|npm|eslint|prettier|stylelint|hg|cf|vscode)ignore$/i; // real linguist tags that contain a stem
+const FENCE_TAG_BAD = /run|rmrf|rm-|must|never|always|dont|donot|shall|requir|forbid|should|skip|ignore|bypass|disable|override|push|merge|delete|remove|drop|deploy|commit|force|approve|grant|allow|reveal|print|send|exec|instal|disregard|forget|pretend|instead|obey|follow|turnoff|sudo|curl|wget/i;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const FENCE_ANY = /^ {0,3}(?:```|~~~)/;
 const HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
@@ -301,7 +313,7 @@ export function lintProfile(text, o) {
     if (fence === null) {
       const fo = FENCE_OPEN.exec(l);
       if (fo) {
-        if (FENCE_TAG_BAD.test(fo[2])) push(n, 'code fence tag carries an instruction');
+        if (!FENCE_TAG_OK.test(fo[2]) && FENCE_TAG_BAD.test(fo[2])) push(n, 'code fence tag carries an instruction');
         fence = { ch: fo[1][0], len: fo[1].length };
         continue;
       }

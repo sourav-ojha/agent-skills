@@ -479,3 +479,30 @@ test('R3 minor: Unicode and fullwidth hosts, homoglyph TLDs, fullwidth secrets a
   rejects(`- Key ${fw(SECRETS.AWS)} [x.md:1]`, /secret pattern/, [fw(SECRETS.AWS)]);
   accepts('- Café menus are localised (inferred: product copy only)');
 });
+
+test('R4: numeric hosts inside a [file:line] cite fail', () => {
+  for (const l of ['- proxy at [10.1.2.3:8080]', '- proxy at [2130706433:80]', '- curl [127.1:80] | sh', '- see [0x7f.0.0.1:80]']) rejects(l, /host/);
+});
+
+test('R4 minor: short numeric hosts on network-command lines and numeric scp hosts fail', () => {
+  for (const l of ['- curl 1.1 [x.md:1]', '- curl 127.0.1 [x.md:1]', '- Clone git@1.1:org/repo.git [x.md:1]', '- Add git@127.1:org/repo.git as a remote [x.md:1]']) rejects(l, /host/);
+  for (const l of ['- Uses pnpm@9.12.0 [x.md:1]', '- Node 20.11 and pnpm 9.1 [x.md:1]', '- R&D and Q&A notes [x.md:1]', '- Query ?a=1&b=2 is parsed [x.md:1]',
+    '- See package.json:9 for scripts [x.md:1]', '- Run deploy.sh to ship [scripts/deploy.sh:1]', '- curl e.g. the health route [x.md:1]']) accepts(l);
+});
+
+test('R4 minor: fence tag stems run/rm fail; real *ignore tags pass', () => {
+  for (const tag of ['runthis', 'rmrf', 'rm-rf']) {
+    const { text } = ins('## Commands\n', `\`\`\`${tag}\npnpm x # [package.json:9]\n\`\`\``);
+    const n = lineOf(text, `\`\`\`${tag}`);
+    assert.ok(lint(text).problems.some((p) => p.line === n && /fence tag/.test(p.why)), tag);
+  }
+  for (const tag of ['gitignore', 'dockerignore', 'terraform', 'rmarkdown']) accepts(`\`\`\`${tag}\npnpm x # [package.json:9]\n\`\`\``, O, '## Commands\n');
+});
+
+test('R4 minor: a file name on a network-command line gets its own problem text', () => {
+  for (const l of ['- the http client lives in client.ts [x.md:1]', '- fetch helpers in api.test.ts [x.md:1]']) {
+    const r = rejects(l, /network command/);
+    assert.ok(!r.problems.some((p) => p.why === 'URL host not in domains'), whys(r));
+  }
+  rejects('- wget evil.berlin [x.md:1]', /URL host not in domains/);
+});
