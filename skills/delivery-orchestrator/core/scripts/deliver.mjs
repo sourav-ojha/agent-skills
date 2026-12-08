@@ -24,6 +24,7 @@ import { gitSafeOpts, verifyGitConfig, checkRepoMetadata, checkNoReplaceRefs, ch
 import { runChecks, makeCtx, computeLevel, fixItem, needsFix, ALL_CHECKS, staticReadiness } from './lib/readiness.mjs';
 import { inspect, acquire } from './lib/lock.mjs';
 import { runConfigCommand, SUBCOMMANDS } from './lib/configcmd.mjs';
+import { driftCheck, driftWarning } from './lib/adoptcheck.mjs';
 
 const BOOL = new Set(['merge', 'no-ci', 'merge-t3', 'dry-run', 'yes', 'json', 'write', 'list', 'docs', 'local']);
 const argv = process.argv.slice(2);
@@ -389,6 +390,12 @@ C.init = async () => {
   if (mergeIgnored) warnings.push(`--merge ignored: ${CONFIG_PATH} sets autonomy.level "L0" (PRs only); set autonomy.level "L1" in the config and merge it to ${base} to allow merging`);
   if (protectedBase) warnings.push(`"${base}" matches protected_branches: PRs will be opened and checked but this skill will never merge into it`);
   if (!q.merge && !protectedBase) warnings.push('merging is off for this run (config merge.mode is "pr-only" and --merge was not given)');
+  // Project profile drift (spec: warn, never block): one warning at most, and nothing here can stop init.
+  try {
+    const d = driftCheck({ git: og, base, root });
+    const w = driftWarning(d) ?? (d.problems.length ? `project profile drift could not be checked (${flat(d.problems[0], 160)}); run adopt --check` : null);
+    if (w) warnings.push(w);
+  } catch { warnings.push('project profile drift could not be checked; run adopt --check'); }
   if (q.merge && config.readiness) {
     const g = await readinessGate(config, repo.nameWithOwner, base);
     if (g.refuse) die(g.refuse);

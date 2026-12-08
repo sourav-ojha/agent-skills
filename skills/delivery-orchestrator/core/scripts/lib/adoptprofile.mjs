@@ -322,6 +322,36 @@ function fmStructure(fm, first, push) {
 }
 const HASH_LINE = /^(?:commit: [0-9a-f]{7,64}| {4}sha256: [0-9a-f]{64})$/; // exempt from the entropy/hex checks only
 
+// The profile's front matter as data, for the drift check: { ok: true, commit, docs: [{file, sha256}], skipped: [{file, reason}] } or
+// { ok: false, why } with a fixed reason (never the offending text). Same line shapes and structure as lintProfile; never throws.
+export function parseFrontMatter(text) {
+  if (typeof text !== 'string') return { ok: false, why: 'the profile is not text' };
+  const lines = text.replace(/^﻿/, '').replace(/\r\n?/g, '\n').split('\n');
+  if (lines[0] !== '---') return { ok: false, why: 'the profile has no front matter' };
+  const end = lines.indexOf('---', 1);
+  if (end < 0) return { ok: false, why: 'the front matter is not closed' };
+  const fm = lines.slice(1, end);
+  if (fm.length > 2 * 5000) return { ok: false, why: 'the front matter is too long' };
+  if (fm.some((l) => l.length > MAX_CHARS || !FM_LINES.some((re) => re.test(l)))) return { ok: false, why: 'the front matter has a line that is not commit, docs or skipped' };
+  let why = null;
+  fmStructure(fm, 2, (_, w) => { why ??= w; });
+  if (why) return { ok: false, why };
+  const commit = fm[0].slice('commit: '.length);
+  const out = { ok: true, commit: commit === 'null' ? null : commit, docs: [], skipped: [] };
+  let list = null;
+  for (let i = 1; i < fm.length; i++) {
+    if (/^docs:/.test(fm[i])) { list = out.docs; continue; }
+    if (/^skipped:/.test(fm[i])) { list = out.skipped; continue; }
+    const m = FM_FILE.exec(fm[i]);
+    if (!m || !list) continue;
+    const second = fm[i + 1];
+    if (list === out.docs) list.push({ file: m[1] ?? m[2], sha256: second.slice('    sha256: '.length) });
+    else list.push({ file: m[1] ?? m[2], reason: second.slice('    reason: '.length) });
+    i++;
+  }
+  return out;
+}
+
 export function lintProfile(text, o) {
   const fail = (why) => ({ ok: false, problems: [{ line: 0, why }], lines: 0 });
   if (typeof text !== 'string') return fail('profile must be a string');

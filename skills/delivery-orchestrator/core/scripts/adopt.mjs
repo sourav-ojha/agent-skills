@@ -4,6 +4,7 @@
 // project.md) and writes the report. It never interprets prose; repo text is data, quoted in the report and never obeyed.
 // Writes only <repo>/.factory-adopt/ (through adoptfs confineOut/writeOut), plus the metadata-only run log inside it.
 // Exit codes: 0 ok, 1 error or failed validation (finish then writes only the report's problem list), 2 usage.
+// `--check` writes nothing: it compares the committed profile on origin/<base> with the repo (lib/adoptcheck.mjs); exit 2 on drift.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -19,6 +20,7 @@ import { gateKeys } from './lib/configcmd.mjs';
 import { SCHEMA } from './lib/configschema.mjs';
 import { CONFIG_PATH } from './lib/config.mjs';
 import { renderReport } from './lib/adoptreport.mjs';
+import { driftCheck, PROFILE_PATH } from './lib/adoptcheck.mjs';
 
 const DEFAULT_OUT = '.factory-adopt';
 const AGENT_FILES = ['rules.json', 'skills.json', 'project.md'];
@@ -29,6 +31,7 @@ const PROBLEM_CAP = 50;
 const USAGE = `project adopt helper
 usage: node adopt.mjs <repo-dir> [--out .factory-adopt] [--base <branch>] [--repo <owner/name>] [--fresh] [--json]
        node adopt.mjs finish <repo-dir> [--out .factory-adopt] [--base <branch>] [--repo <owner/name>] [--json]
+       node adopt.mjs <repo-dir> --check [--base <branch>] [--json]
 
   <repo-dir>   inventory, draft config, rule and skill skeletons, static readiness. Writes inventory.json, delivery.json,
                rules.skeleton.json, skills.skeleton.json, readiness.static.json and REPORT.md under --out (which must be
@@ -37,6 +40,10 @@ usage: node adopt.mjs <repo-dir> [--out .factory-adopt] [--base <branch>] [--rep
   finish       validates rules.json (Classified[]), skills.json (SkillDecision[]) and project.md, then rewrites the outputs,
                prepends the source hashes to project.md and writes the full REPORT.md. On any problem it writes only the
                report's problem list and exits 1.
+  --check      compares the committed .factory/project.md on origin/<base> with the repo now: rule documents changed or removed
+               since its source hashes, scripts its Commands name that package.json no longer has, CI jobs it does not name.
+               Prints the drift list and exits 2 when there is drift, 0 otherwise (0 with a message when there is no profile).
+               Writes nothing.
 
 agent steps after the first run:
   1. rules.json: an array of {id, class: mechanical|scenario-checkable|judgement, reason, gate?: {kind: eslint|grep|test|other,
@@ -49,7 +56,7 @@ agent steps after the first run:
      No secrets, no values from .env files.
   4. node adopt.mjs finish <repo-dir>`;
 
-const BOOLEAN_FLAGS = new Set(['json', 'fresh', 'help']); // never take a value
+const BOOLEAN_FLAGS = new Set(['json', 'fresh', 'help', 'check']); // never take a value
 const VALUE_FLAGS = new Set(['out', 'base', 'repo']);
 
 function parseArgs(argv) {
@@ -75,11 +82,11 @@ function die(msg, code = 1) {
 const flat = (s, n = 200) => { const t = String(s).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}...` : t; };
 
 // git with the target repo's own hooks and fsmonitor disabled, a minimal environment, and no walking above the repo.
-function safeGit(root) {
+function safeGit(root, { raw = false } = {}) {
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_CEILING_DIRECTORIES: path.dirname(root) };
   return (...a) => {
     const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...a], { cwd: root, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024, env });
-    return { code: r.status ?? 1, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
+    return { code: r.status ?? 1, out: raw ? (r.stdout || '') : (r.stdout || '').trim(), err: (r.stderr || '').trim() };
   };
 }
 const ghIn = (root) => (...a) => {
@@ -110,9 +117,33 @@ let cmd = 'run';
 if (pos[0] === 'finish') { cmd = 'finish'; pos.shift(); }
 if (pos.length !== 1) die(`expected one repo directory\n${USAGE}`, 2);
 if (flags.fresh && cmd === 'finish') die('--fresh applies to the first run only', 2);
+if (flags.check && (cmd === 'finish' || flags.fresh || flags.out !== undefined || flags.repo !== undefined)) die('--check takes only <repo-dir>, --base and --json', 2);
 
 let root;
 try { root = fs.realpathSync(path.resolve(pos[0])); if (!fs.statSync(root).isDirectory()) throw new Error('not a directory'); } catch (e) { die(`repo directory ${flat(pos[0])}: ${e.code || e.message}`); }
+const defaultBase = (git) => { const r = git('symbolic-ref', '--short', 'refs/remotes/origin/HEAD'); const b = r.code === 0 ? r.out.replace(/^origin\//, '') : ''; return validRef(b) ? b : 'main'; };
+
+// ---- --check: read-only drift report (no out folder, no run log) ----
+if (flags.check) {
+  if (flags.base !== undefined && !validRef(flags.base)) die('--base is not a valid branch name', 2);
+  const checkBase = flags.base ?? defaultBase(safeGit(root));
+  const d = driftCheck({ git: safeGit(root, { raw: true }), base: checkBase, root });
+  // driftCheck details are already redacted and flattened; redacted and flattened again here (defence in depth).
+  const say = (s, n = 300) => flat(redactSecrets(String(s)), n);
+  const doc = { profile: d.profile, base: say(checkBase, 200), drift: d.drift.map((x) => ({ kind: x.kind, detail: say(x.detail) })), problems: d.problems.map((p) => say(p)) };
+  if (flags.json) console.log(JSON.stringify(doc, null, 2));
+  else {
+    for (const p of doc.problems) console.error(`adopt: ${p}`);
+    if (!d.profile) console.log(`adopt: no project profile (${PROFILE_PATH}) on origin/${doc.base}; nothing to check`);
+    else if (!doc.drift.length) console.log(`adopt: ${PROFILE_PATH} on origin/${doc.base}: no drift`);
+    else {
+      console.log(`adopt: ${PROFILE_PATH} on origin/${doc.base}: ${doc.drift.length} drift item${doc.drift.length === 1 ? '' : 's'}; re-run adopt and finish to refresh it`);
+      for (const x of doc.drift) console.log(`  - ${x.kind}: ${x.detail}`);
+    }
+  }
+  process.exit(d.drift.length ? 2 : !d.profile && d.problems.length ? 1 : 0);
+}
+
 const outArg = flags.out ?? DEFAULT_OUT;
 if (!/^[A-Za-z0-9._/-]{1,200}$/.test(outArg)) die('--out must be a plain relative path inside .factory-adopt');
 let outDir;
@@ -124,7 +155,7 @@ if (flags.base !== undefined && !validRef(flags.base)) die('--base is not a vali
 const git = safeGit(root);
 const gh = ghIn(root);
 let base = flags.base;
-if (!base) { const r = git('symbolic-ref', '--short', 'refs/remotes/origin/HEAD'); const b = r.code === 0 ? r.out.replace(/^origin\//, '') : ''; base = validRef(b) ? b : 'main'; }
+if (!base) base = defaultBase(git);
 
 let logDir = null;
 process.on('exit', (code) => { if (logDir) logEvent(logDir, 'delivery-orchestrator', runId('adopt', new Date().toISOString().slice(0, 10)), { event: `adopt-${cmd}`, ok: code === 0, ms: Date.now() - t0 }); });
