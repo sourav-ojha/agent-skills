@@ -1,0 +1,18 @@
+{
+  "base": "main",
+  "app": {
+    "services": {
+      "postgres": { "image": "postgres@sha256:f4c66b820c6f974249089d3d16d86a3698eae11e8746eb6644b2271031e91232", "version": "17" },
+      "redis": { "image": "redis@sha256:71da9275c5f3fcb97d0fa0c8c5b36cc995327265420f17a04bfd544f458059f7", "version": "7" }
+    },
+    "migrate": { "argv": ["node", "migrate.mjs"], "env": { "DATABASE_URL": "{postgres.owner_url}" } },
+    "seed": { "argv": ["node", "seed.mjs"], "env": { "DATABASE_URL": "{postgres.owner_url}" } },
+    "processes": [
+      { "name": "api", "start": ["node", "api.mjs"], "ready": { "url": "http://127.0.0.1:{port}/health", "timeout_s": 15 },
+        "env": { "DATABASE_URL": "{postgres.app_url}", "REDIS_URL": "{redis.url}", "PORT": "{port}", "WEB_ORIGIN": "{process.web.url}" }, "connects": ["postgres", "redis"] },
+      { "name": "web", "start": ["node", "web.mjs"], "depends_on": ["api"], "entry": true, "ready": { "url": "http://127.0.0.1:{port}/", "timeout_s": 15 },
+        "env": { "API_URL": "{process.api.url}", "PORT": "{port}" }, "connects": ["api"] }
+    ],
+    "ui": { "entry": "/" }
+  }
+}
