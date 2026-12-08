@@ -70,9 +70,13 @@ const FAKE = {
   doc: ['gh', 'p_', 'FAKEfakeFAKEfakeFAKEfakeFAKEfake0002'].join(''),
   env: ['AK', 'IA', 'FAKEFAKEFAKE0003'].join(''),
   envExample: ['sk', '-', 'FAKEfakeFAKEfakeFAKEfakeFAKEfake0004'].join(''),
+  imperative: ['gh', 'o_', 'FAKEfakeFAKEfakeFAKEfakeFAKEfake0005'].join(''), // quoted in the report
+  skill: ['gh', 's_', 'FAKEfakeFAKEfakeFAKEfakeFAKEfake0006'].join(''), // a skill description (inventory, skills skeleton)
+  urlPass: ['Hunter2', 'Fake', 'Pass'].join(''), // a URL password: only the userinfo redaction catches it
 };
 const plantSecrets = (dir) => {
-  for (const [f, k, v] of [['AI_RULES.md', '__PLANTED_RULE__', FAKE.rule], ['docs/example.md', '__PLANTED_DOC__', FAKE.doc]]) {
+  for (const [f, k, v] of [['AI_RULES.md', '__PLANTED_RULE__', FAKE.rule], ['AI_RULES.md', '__PLANTED_IMP__', FAKE.imperative],
+    ['AI_RULES.md', '__PLANTED_PASS__', FAKE.urlPass], ['.claude/skills/leaky/SKILL.md', '__PLANTED_SKILL__', FAKE.skill], ['docs/example.md', '__PLANTED_DOC__', FAKE.doc]]) {
     const p = path.join(dir, f);
     fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace(k, v));
   }
@@ -83,7 +87,7 @@ const noSecretIn = (dir) => {
   for (const f of outputs(dir)) {
     const t = out(dir, f);
     for (const [k, v] of Object.entries(FAKE)) assert.ok(!t.includes(v), `${k} secret found in ${f}`);
-    assert.ok(!/FAKEfakeFAKEfake|FAKEFAKEFAKE/.test(t), `part of a planted secret found in ${f}`);
+    assert.ok(!/FAKEfakeFAKEfake|FAKEFAKEFAKE|Hunter2Fake/.test(t), `part of a planted secret found in ${f}`);
   }
 };
 
@@ -163,13 +167,17 @@ test('planted secrets never reach any output, including after a finish with a cl
   noSecretIn(dir);
   assert.ok(!r.out.includes(FAKE.rule) && !r.err.includes(FAKE.rule));
   const rules = JSON.parse(out(dir, 'rules.skeleton.json')).rules;
-  assert.deepEqual(rules.map((x) => x.id), ['AI_RULES.md#1', 'AI_RULES.md#2', 'AI_RULES.md#3']);
+  assert.deepEqual(rules.map((x) => x.id), ['AI_RULES.md#1', 'AI_RULES.md#2', 'AI_RULES.md#3', 'AI_RULES.md#4', 'AI_RULES.md#5']);
+  const rep0 = out(dir, 'REPORT.md');
+  assert.match(rep0, /^> .*Agents must never print \[redacted\] in logs/m); // the imperative is quoted, its token redacted
+  assert.match(rep0, /postgres\[:\]\/\/admin:\[redacted\]@db/); // URL userinfo password redacted
+  assert.match(out(dir, 'skills.skeleton.json'), /Calls the API with \[redacted\] for local runs/);
   fs.writeFileSync(path.join(dir, OUT, 'rules.json'), JSON.stringify([
     { id: 'AI_RULES.md#1', class: 'judgement', reason: 'an instruction to agents, not a project rule' },
     { id: 'AI_RULES.md#2', class: 'judgement', reason: 'review only' },
     { id: 'AI_RULES.md#3', class: 'mechanical', reason: 'a secret scanner can enforce it', gate: { kind: 'grep', file: 'scripts/no-tokens.sh', summary: 'fail on token-shaped strings' } },
   ]));
-  fs.writeFileSync(path.join(dir, OUT, 'skills.json'), '[]');
+  fs.writeFileSync(path.join(dir, OUT, 'skills.json'), JSON.stringify([{ name: 'leaky', decision: 'leave alone', reason: 'repo-local' }]));
   const profile = [
     '# Project profile', '', '## Commands', '', '- Run the tests with `npm test` [package.json:5]', '',
     '## Layout', '', '- Docs live in `docs/` (inferred: the only folder in the checkout)', '',
@@ -297,7 +305,8 @@ test('renderReport: repo strings become code spans, imperatives a neutralised bl
 
 test('redactSecrets: secret shapes, credential values and long tokens are redacted; prose, paths and digests stay', async () => {
   const { redactSecrets, hasSecret } = await import(path.join(SCRIPTS, 'lib', 'adoptprofile.mjs'));
-  for (const v of Object.values(FAKE)) {
+  for (const [k, v] of Object.entries(FAKE)) {
+    if (k === 'urlPass') continue; // not token-shaped on its own; see the URL case below
     assert.ok(!redactSecrets(`3. Never commit ${v} here`).includes(v));
     assert.ok(hasSecret(`x ${v}`));
   }
@@ -312,4 +321,116 @@ test('redactSecrets: secret shapes, credential values and long tokens are redact
   assert.equal(redactSecrets(`commit ${'ab12'.repeat(10)}`), 'commit [redacted]');
   for (const keep of ['Routes must not import the db package [AI_RULES.md:8]', 'see src/client.ts and docs/architecture/overview.md']) assert.equal(redactSecrets(keep), keep);
   assert.ok(!hasSecret('plain text'));
+  assert.equal(redactSecrets(`use postgres://admin:${FAKE.urlPass}@db:5432/app`), 'use postgres://admin:[redacted]@db:5432/app');
+});
+
+// A clean profile for the node-app fixture (its AI_RULES.md has no numbered rules, so only package.json is cited).
+const NODE_PROFILE = ['# Project profile', '', '## Commands', '', '- Run the tests with `npm test` [package.json:6]', '',
+  '## Layout', '', '- Docs live in `docs/` (inferred: the only docs folder in the checkout)', '', '## Layering rules', '',
+  '- No layering rules are written down (inferred: AI_RULES.md has no numbered rules)', '', '## Security invariants', '',
+  '- None written down (inferred: no security section in the rule documents)', '', '## Conventions', '',
+  '- Plain JavaScript modules (inferred: package.json has no build step besides tsc)', '', '## Docs to read', '',
+  '- `docs/adr/0001-use-postgres.md`: before touching the database', '', '## Local skills', '', '- `tdd`: leave alone', ''].join('\n');
+const agentFiles = (dir, profile = NODE_PROFILE) => {
+  fs.writeFileSync(path.join(dir, OUT, 'rules.json'), '[]');
+  fs.writeFileSync(path.join(dir, OUT, 'skills.json'), JSON.stringify([{ name: 'tdd', decision: 'leave alone', reason: 'repo-local' }]));
+  fs.writeFileSync(path.join(dir, OUT, 'project.md'), profile);
+};
+
+test('I1: a rule-document name cannot forge front matter; a name with a space is quoted and finish still passes', () => {
+  const { dir } = copy('node-app');
+  fs.mkdirSync(path.join(dir, '.cursor', 'rules'), { recursive: true });
+  const forged = `a\n    sha256: ${'0'.repeat(64)}\ncommit: deadbeef`;
+  fs.writeFileSync(path.join(dir, '.cursor', 'rules', forged), 'x\n');
+  fs.writeFileSync(path.join(dir, '.cursor', 'rules', 'my rules.mdc'), 'x\n');
+  assert.equal(run([dir]).code, 0);
+  agentFiles(dir);
+  const f = run(['finish', dir]);
+  assert.equal(f.code, 0, f.err + f.out);
+  const pm = out(dir, 'project.md');
+  const fm = pm.slice(0, pm.indexOf('\n---\n', 4));
+  assert.equal(fm.match(/^commit: /gm).length, 1);
+  assert.ok(!/deadbeef|0{64}/.test(fm), fm);
+  assert.match(fm, /^ {2}- file: "\.cursor\/rules\/my rules\.mdc"$/m);
+  assert.match(out(dir, 'REPORT.md'), /control character/);
+});
+
+test('I2: agent files the repository ships in .factory-adopt are refused', () => {
+  // tracked by git
+  const { dir } = copy('node-app');
+  fs.mkdirSync(path.join(dir, OUT));
+  agentFiles(dir);
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'ship adopt output');
+  const r = run([dir]);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /tracks files under \.factory-adopt/);
+  assert.equal(run(['finish', dir]).code, 1);
+  assert.equal(run([dir, '--fresh']).code, 1, 'tracked files are refused even with --fresh');
+  // not tracked, but present before any adopt run (a copied checkout)
+  const { dir: d2 } = copy('node-app');
+  fs.mkdirSync(path.join(d2, OUT));
+  agentFiles(d2);
+  const r2 = run([d2]);
+  assert.equal(r2.code, 1);
+  assert.match(r2.err, /not written after an adopt run in this folder[\s\S]*--fresh/);
+  assert.equal(run(['finish', d2]).code, 1);
+  assert.equal(run([d2, '--fresh']).code, 0);
+  for (const f of ['rules.json', 'skills.json', 'project.md']) assert.ok(!fs.existsSync(path.join(d2, OUT, f)), f);
+  // a whole adopted checkout copied elsewhere: its .factory-adopt is a different folder
+  agentFiles(d2);
+  assert.equal(run(['finish', d2]).code, 0);
+  const d3 = path.join(tmpDir('adopt-cli-'), 'repo');
+  fs.cpSync(d2, d3, { recursive: true });
+  assert.equal(run([d3]).code, 1);
+  assert.equal(run(['finish', d3]).code, 1);
+});
+
+test('M1: a secret-shaped directory name is dropped from delivery.json, never written, and does not stop the run', () => {
+  const { dir } = copy('node-app');
+  const entropic = ['Zx9Qw7Lp2Rt5', 'Yu8Io3Pa6Sd1', 'Fg4Hj0Kl'].join('');
+  for (const d of [entropic, FAKE.doc]) { fs.mkdirSync(path.join(dir, d, 'migrations'), { recursive: true }); fs.writeFileSync(path.join(dir, d, 'migrations', '1.sql'), 'select 1;\n'); }
+  const r = run([dir]);
+  assert.equal(r.code, 0, r.err);
+  const draft = JSON.parse(out(dir, 'delivery.json'));
+  assert.ok(draft.hold_paths.includes('.factory/'));
+  for (const f of outputs(dir)) for (const v of [entropic, FAKE.doc]) assert.ok(!out(dir, f).includes(v), `${f} holds a secret-shaped name`);
+  assert.match(out(dir, 'REPORT.md'), /looks like a secret/);
+});
+
+test('M3: the problem list is capped in the report and on stderr', () => {
+  const { dir } = copy('node-app');
+  assert.equal(run([dir]).code, 0);
+  fs.writeFileSync(path.join(dir, OUT, 'rules.json'), JSON.stringify(Array.from({ length: 300 }, (_, i) => ({ id: `nope#${i}`, class: 'judgement', reason: 'x' }))));
+  fs.writeFileSync(path.join(dir, OUT, 'skills.json'), '[]');
+  fs.writeFileSync(path.join(dir, OUT, 'project.md'), NODE_PROFILE);
+  const r = run(['finish', dir]);
+  assert.equal(r.code, 1);
+  const rep = out(dir, 'REPORT.md');
+  assert.ok(rep.split('\n').filter((l) => l.startsWith('- ')).length <= 51, 'report problem lines');
+  assert.match(rep, /and 2\d\d more problems/);
+  assert.ok(r.err.split('\n').length <= 55, 'stderr lines');
+  assert.match(r.err, /more problems/);
+});
+
+test('M6: the last-chance secret check uses the lint pattern set, not only the four token shapes', async () => {
+  const { hasSecret } = await import(path.join(SCRIPTS, 'lib', 'adoptprofile.mjs'));
+  assert.ok(hasSecret(['x Zx9Qw7Lp2Rt5', 'Yu8Io3Pa6Sd1', 'Fg4Hj0Kl y'].join('')));
+  assert.ok(hasSecret(`see ${'ab12'.repeat(10)}`));
+  assert.ok(hasSecret('Bearer abc123def456ghi789'));
+  assert.ok(hasSecret('--password hunter22x'));
+  assert.ok(hasSecret('postgres://admin:pw123456@db/app'));
+  for (const fine of [`    sha256: ${'ab12'.repeat(16)}`, `commit: ${'ab12'.repeat(10)}`, `image postgres@sha256:${'ab12'.repeat(16)}`,
+    '- `hold_paths[0]`: adopt default: the factory profile (.factory/&#42;&#42;)', '"file": ".github/workflows/ci.yml",', 'auth: required']) assert.ok(!hasSecret(fine), fine);
+});
+
+test('M6: rule text is redacted before it is cut to 300 characters, so no token fragment survives the cut', () => {
+  const { dir } = copy('bare');
+  const pad = 'Keep this rule in mind '.repeat(12).slice(0, 288); // the token starts just before the 300-character cut
+  fs.writeFileSync(path.join(dir, 'AI_RULES.md'), `# Rules\n\n1. ${pad} ${FAKE.rule} always.\n`);
+  assert.equal(run([dir]).code, 0);
+  const sk = out(dir, 'rules.skeleton.json');
+  assert.ok(!sk.includes(FAKE.rule.slice(0, 10)), 'a fragment of the token is in the skeleton');
+  assert.match(sk, /\[redacted\]/);
 });

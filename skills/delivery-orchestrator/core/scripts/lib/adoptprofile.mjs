@@ -263,9 +263,41 @@ const HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
 const H2 = /^ {0,3}##[ \t]+(.*)$/;
 const h2Text = (s) => { let t = s.trimEnd(); const u = t.replace(/#+$/, ''); if (u !== t && (u === '' || /[ \t]$/.test(u))) t = u.trimEnd(); return t; };
 const tableSep = (l) => { const t = l.trim(); return t.includes('|') && t.includes('---') && /^[|: \t-]+$/.test(t); };
-// Front matter holds only what sourceHashes records: commit, docs[{file, sha256}], skipped[{file, reason}].
-const FM_LINES = [/^commit: (?:null|[0-9a-f]{7,64})$/, /^docs:(?: \[\])?$/, /^skipped:(?: \[\])?$/, /^ {2}- file: [A-Za-z0-9_./@+-]{1,200}$/,
-  /^ {4}sha256: [0-9a-f]{64}$/, /^ {4}reason: [A-Za-z0-9 :._()/-]{1,80}$/];
+// Front matter holds only what sourceHashes records: commit, docs[{file, sha256}], skipped[{file, reason}]. A file name is either
+// plain (the character set below) or a double-quoted string with no quote, backslash, control or format character (adopt quotes
+// names with spaces; names with control characters are never written). See fmStructure for the required order.
+const FM_FILE = /^ {2}- file: (?:([A-Za-z0-9_./@+-]{1,200})|"([^"\\\p{C}]{1,200})")$/u;
+const FM_SHA = /^ {4}sha256: [0-9a-f]{64}$/;
+const FM_REASON = /^ {4}reason: [A-Za-z0-9 :._()/-]{1,80}$/;
+const FM_COMMIT = /^commit: (?:null|[0-9a-f]{7,64})$/;
+const FM_LINES = [FM_COMMIT, /^docs:(?: \[\])?$/, /^skipped:(?: \[\])?$/, FM_FILE, FM_SHA, FM_REASON];
+// Structure, not only line shapes: exactly `commit`, then `docs` (`docs: []`, or `docs:` and file/sha256 pairs), then `skipped`
+// (`skipped: []`, or `skipped:` and file/reason pairs), then the closing `---`. No key twice, no file twice. `fm` is the lines
+// between the `---` markers; `first` the 1-based line number of fm[0]. Pushes the first deviation only.
+function fmStructure(fm, first, push) {
+  const why = (k, w) => push(first + k, `front matter structure: ${w}`);
+  let i = 0;
+  if (!FM_COMMIT.test(fm[0] ?? '')) return why(0, 'line 2 must be the one commit line');
+  i = 1;
+  const files = new Set();
+  for (const [key, second, what] of [['docs', FM_SHA, 'sha256'], ['skipped', FM_REASON, 'reason']]) {
+    if (fm[i] === `${key}: []`) { i++; continue; }
+    if (fm[i] !== `${key}:`) return why(i, `expected ${key}: next`);
+    i++;
+    let n = 0;
+    while (i < fm.length && /^ {2}- file: /.test(fm[i])) {
+      const m = FM_FILE.exec(fm[i]);
+      if (!m) return why(i, 'file entry is not a plain or quoted name');
+      const name = m[1] ?? m[2];
+      if (files.has(name)) return why(i, 'a file is listed twice');
+      files.add(name);
+      if (!second.test(fm[i + 1] ?? '')) return why(i + 1, `each file needs exactly one ${what} line after it`);
+      i += 2; n++;
+    }
+    if (!n) return why(i, `${key}: with no entries must be written ${key}: []`);
+  }
+  if (i < fm.length) return why(i, 'nothing may follow skipped');
+}
 const HASH_LINE = /^(?:commit: [0-9a-f]{7,64}| {4}sha256: [0-9a-f]{64})$/; // exempt from the entropy/hex checks only
 
 export function lintProfile(text, o) {
@@ -292,6 +324,7 @@ export function lintProfile(text, o) {
         if (!contentChecks(l, i + 1, o, push, { hashLine: HASH_LINE.test(l) })) continue;
         if (!FM_LINES.some((re) => re.test(l)) || (/^ {4}reason: /.test(l) && INSTRUCTION.test(l))) push(i + 1, 'front matter allows only commit, docs (file, sha256) and skipped (file, reason)');
       }
+      fmStructure(lines.slice(1, end), 2, push);
     }
   }
 
@@ -393,18 +426,23 @@ export function sourceHashes(root, docs, commit) {
 const REDACTED = '[redacted]';
 const CRED_KV = /(["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*(?:=>|:=|=|:)[ \t]*)(["']?)([^\s"'`,;)\]}]+)/g;
 const TOKEN = /[A-Za-z0-9+/_.-]{24,}/g;
+// `scheme://user:password@`: the password part (the lint rejects any userinfo; here only the secret half is removed).
+const URL_CRED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/]{1,128}:)(?!\[redacted\]@)[^\s@/]{1,256}@/g;
+// A 64-hex run right after `sha256:` is an image digest or our own hash: public, kept.
+const isDigest = (h, off, all) => h.length === 64 && all.slice(Math.max(0, off - 7), off) === 'sha256:';
 const globalOf = (re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`);
 function redactLine(l) {
   if (l.length > MAX_CHARS * 4) return '[line redacted: too long to check]';
   let s = l;
   if (/-----BEGIN [A-Z ]*PRIVATE KEY/.test(s)) return '[line redacted: private key]';
   for (const [, re] of SECRET_PATTERNS) s = s.replace(globalOf(re), REDACTED);
+  s = s.replace(URL_CRED, `$1${REDACTED}@`);
   s = s.replace(globalOf(BEARER), `Bearer ${REDACTED}`);
   for (const re of CRED_VALUE) s = s.replace(globalOf(re), REDACTED);
   s = s.replace(CRED_KV, (m, q, key, sep, q2, v) => (CRED_KEY.test(key) && !EXT.test(key) && !v.startsWith('[redacted') ? `${q}${key}${q}${sep}${q2}${REDACTED}` : m));
   s = s.replace(TOKEN, (t) => (highEntropy(t) ? REDACTED : t));
   // an image digest (`sha256:<64 hex>`) is public and kept; any other long hex run is redacted
-  s = s.replace(HEX_RUN, (h, off, all) => (/\d/.test(h) && /[a-f]/i.test(h) && !(h.length === 64 && all.slice(Math.max(0, off - 7), off) === 'sha256:') ? REDACTED : h));
+  s = s.replace(HEX_RUN, (h, off, all) => (/\d/.test(h) && /[a-f]/i.test(h) && !isDigest(h, off, all) ? REDACTED : h));
   s = s.replace(globalOf(UUID), REDACTED);
   const stripped = s.replace(MARKUP, '');
   const nf = s.normalize('NFKC').replace(MARKUP, '');
@@ -416,7 +454,16 @@ function redactLine(l) {
 export function redactSecrets(text) {
   return String(text).split('\n').map(redactLine).join('\n');
 }
-// True when text holds a secret shape (the four patterns or a private-key header) on any line: the last check before a write.
+// The last check before a write: true when any line holds a secret shape the lint rejects: the four patterns or a private-key header,
+// a bearer token, a `--password v`-style value, URL userinfo with a password, a high-entropy token, a long hex run (not an image digest
+// and not our own `commit:`/`sha256:` hash lines) or a UUID. Credential-looking `key: value` pairs are not checked here: the report's
+// own prose (`auth`, `session`) would trip it, and repo text has already been through redactSecrets.
 export function hasSecret(text) {
-  return String(text).split('\n').some((l) => SECRET_PATTERNS.some(([, re]) => re.test(l)));
+  return String(text).split('\n').some((l) => {
+    if (SECRET_PATTERNS.some(([, re]) => re.test(l)) || BEARER.test(l) || CRED_VALUE.some((re) => re.test(l))) return true;
+    if (new RegExp(URL_CRED.source).test(l)) return true;
+    if (/^(?:commit: [0-9a-f]{7,64}| {4}sha256: [0-9a-f]{64})$/.test(l)) return false;
+    if (highEntropy(l) || UUID.test(l)) return true;
+    return [...l.matchAll(HEX_RUN)].some((m) => /\d/.test(m[0]) && /[a-f]/i.test(m[0]) && !isDigest(m[0], m.index, l));
+  });
 }

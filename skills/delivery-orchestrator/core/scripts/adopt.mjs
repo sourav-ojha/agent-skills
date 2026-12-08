@@ -22,6 +22,10 @@ import { renderReport } from './lib/adoptreport.mjs';
 
 const DEFAULT_OUT = '.factory-adopt';
 const AGENT_FILES = ['rules.json', 'skills.json', 'project.md'];
+// Written by every run: the out folder's own device and inode. A folder the repository shipped (or a copy of an adopted checkout)
+// has another identity, so agent files in it are not trusted as this agent's work.
+const MARKER = '.adopt-run.json';
+const PROBLEM_CAP = 50;
 const USAGE = `project adopt helper
 usage: node adopt.mjs <repo-dir> [--out .factory-adopt] [--base <branch>] [--repo <owner/name>] [--fresh] [--json]
        node adopt.mjs finish <repo-dir> [--out .factory-adopt] [--base <branch>] [--repo <owner/name>] [--json]
@@ -132,9 +136,78 @@ function readLive() {
   try { const doc = JSON.parse(r.text); return doc && typeof doc === 'object' && !Array.isArray(doc) ? { exists: true, doc } : { exists: true, error: 'not a JSON object' }; } catch { return { exists: true, error: 'not valid JSON' }; }
 }
 
+// ---- out folder identity (M5) and provenance (I2) ----
+const idOf = (st) => ({ dev: String(st.dev), ino: String(st.ino) });
+let outId = null; // recorded after the folder exists and was confined; every later write and unlink checks it
+function checkOut() {
+  let st;
+  try { st = fs.lstatSync(outDir, { bigint: true }); } catch (e) { die(`${outRel} disappeared while adopt ran: ${e.code || e.message}`); }
+  let real = null;
+  try { real = fs.realpathSync(outDir); } catch { /* reported below */ }
+  const id = idOf(st);
+  if (real !== outDir || !st.isDirectory() || (outId && (id.dev !== outId.dev || id.ino !== outId.ino))) die(`${outRel} was replaced or redirected while adopt ran; refusing to write`);
+  return id;
+}
+// Files under the out folder that git tracks: adopt output must never be repository content.
+function trackedOut() {
+  const r = git('ls-files', '-z', '--', outRel);
+  return r.code === 0 ? r.out.split('\0').filter(Boolean) : [];
+}
+// True when the marker names this very folder (same device and inode), i.e. an adopt run created or adopted it here.
+function markerValid() {
+  let st;
+  try { st = fs.lstatSync(outDir, { bigint: true }); } catch { return false; }
+  const r = readText(root, `${outRel}/${MARKER}`, { maxBytes: 4096 });
+  if (!r.ok) return false;
+  try { const m = JSON.parse(r.text); const id = idOf(st); return m && m.dev === id.dev && m.ino === id.ino; } catch { return false; }
+}
+const presentAgentFiles = () => AGENT_FILES.filter((f) => { try { fs.lstatSync(path.join(outDir, f)); return true; } catch { return false; } });
+function refuseShipped() {
+  const tracked = trackedOut();
+  if (tracked.length) die(`the repository tracks files under ${outRel}/ (${tracked.slice(0, 5).map((f) => flat(f, 80)).join(', ')}${tracked.length > 5 ? ', ...' : ''}); adopt output must not be repository content. Remove it from git and from the folder, then run adopt again`);
+}
+
+// Strings in the draft that redaction would change look like secrets (a token-shaped directory name in hold_paths): that key or list
+// item is dropped and reported, never written and never fatal. Cites follow the renumbered list items.
+const leafs = (v) => (typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(leafs) : v && typeof v === 'object' ? [...Object.keys(v), ...Object.values(v).flatMap(leafs)] : []);
+const secretish = (v) => leafs(v).some((x) => redactSecrets(x) !== x || hasSecret(x));
+function dropSecretish(draft) {
+  const doc = draft.doc;
+  const drop = (key) => { draft.dropped.push({ key, why: 'the value looks like a secret (a token-shaped name); not written, add it by hand if it is real' }); delete draft.cites[key]; };
+  for (const list of ['hold_paths', 'local_checks']) {
+    if (!Array.isArray(doc[list])) continue;
+    const keep = [];
+    const cites = {};
+    doc[list].forEach((x, i) => {
+      if (secretish(x)) { drop(`${list}[${i}]`); return; }
+      if (draft.cites[`${list}[${i}]`] !== undefined) cites[`${list}[${keep.length}]`] = draft.cites[`${list}[${i}]`];
+      delete draft.cites[`${list}[${i}]`];
+      keep.push(x);
+    });
+    doc[list] = keep;
+    Object.assign(draft.cites, cites);
+  }
+  for (const [k, v] of Object.entries(doc)) {
+    if (k === 'hold_paths' || k === 'local_checks') continue;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      for (const [k2, v2] of Object.entries(v)) {
+        if (v2 && typeof v2 === 'object' && !Array.isArray(v2) && k === 'app' && k2 === 'services') { for (const k3 of Object.keys(v2)) if (secretish([k3, v2[k3]])) { delete v2[k3]; drop(`app.services.${k3}`); } continue; }
+        if (secretish([k2, v2])) { delete v[k2]; drop(`${k}.${k2}`); }
+      }
+    } else if (secretish([k, v])) { delete doc[k]; drop(k); }
+  }
+}
+
+// Front matter names: plain when they fit the lint's plain set, else double-quoted; a name with a control or format character, a
+// quote or a backslash is not written at all (it could forge lines) and is reported instead.
+const FM_PLAIN = /^[A-Za-z0-9_./@+-]{1,200}$/;
+const fmName = (f) => (typeof f !== 'string' ? null : FM_PLAIN.test(f) ? f : /^[^"\\\p{C}]{1,200}$/u.test(f) ? `"${f}"` : null);
+
 async function analyse() {
   const inv = { ...inventory(root), root: '.' };
   const draft = await draftConfig(inv, { gh, repo: flags.repo, base });
+  dropSecretish(draft);
+  for (const f of inv.ruleDocs.filter((d) => fmName(d) === null)) draft.unsupported.push(`rule document ${JSON.stringify(f)}: its name has a control character, quote or backslash, so it is not recorded in the profile's source hashes (a change to it will not show as drift); rename it`);
   const rules = extractRules(root, inv.ruleDocs);
   const ctx = makeCtx({ root, config: null, base, git, gh, repo: flags.repo });
   ctx.draft = draft.doc;
@@ -168,21 +241,34 @@ function baseOutputs(a) {
   };
 }
 
-// Confine again right before writing (the folder may have been swapped since the first check), refuse any secret shape, then write.
-function writeAll(files) {
+// Confine again right before writing (the folder may have been swapped since the first check), refuse any secret shape, record the
+// folder's identity, remove the agent files for --fresh, then write each file after re-checking that identity. The marker is
+// rewritten each time so it always names this folder.
+function writeAll(files, { fresh = false } = {}) {
   for (const [n, t] of Object.entries(files)) if (hasSecret(t)) die(`refusing to write ${n}: it would contain a secret-shaped string`);
   try { fs.mkdirSync(outDir, { recursive: true }); outDir = confineOut(root, outArg); } catch (e) { die(flat(e.message)); }
+  outId = checkOut();
   logDir = outDir;
-  for (const [n, t] of Object.entries(files)) { try { writeOut(outDir, n, t); } catch (e) { die(`cannot write ${n}: ${flat(e.message)}`); } }
+  if (fresh) {
+    for (const f of AGENT_FILES) {
+      const p = path.join(outDir, f);
+      checkOut();
+      try { if (fs.lstatSync(p).isDirectory()) die(`${f} in ${outRel} is a directory; remove it by hand`); fs.unlinkSync(p); } catch (e) { if (e.code !== 'ENOENT') die(`cannot remove ${f}: ${flat(e.message)}`); }
+    }
+  }
+  const all = { ...files, [MARKER]: json({ note: 'written by adopt; names this folder so agent files can be told apart from repository content', ...outId }) };
+  for (const [n, t] of Object.entries(all)) { checkOut(); try { writeOut(outDir, n, t); } catch (e) { die(`cannot write ${n}: ${flat(e.message)}`); } }
 }
 
 const FM_END = /^---\n[\s\S]*?\n---\n/;
 function frontMatter(h) {
+  const docs = h.docs.filter((d) => fmName(d.file) !== null);
+  const skipped = h.skipped.filter((d) => fmName(d.file) !== null);
   const l = ['---', `commit: ${h.commit ?? 'null'}`];
-  l.push(h.docs.length ? 'docs:' : 'docs: []');
-  for (const d of h.docs) l.push(`  - file: ${d.file}`, `    sha256: ${d.sha256}`);
-  l.push(h.skipped.length ? 'skipped:' : 'skipped: []');
-  for (const s of h.skipped) l.push(`  - file: ${s.file}`, `    reason: ${s.reason}`);
+  l.push(docs.length ? 'docs:' : 'docs: []');
+  for (const d of docs) l.push(`  - file: ${fmName(d.file)}`, `    sha256: ${d.sha256}`);
+  l.push(skipped.length ? 'skipped:' : 'skipped: []');
+  for (const s of skipped) l.push(`  - file: ${fmName(s.file)}`, `    reason: ${String(s.reason).replace(/[^A-Za-z0-9 :._()/-]+/g, ' ').trim().slice(0, 80) || 'unreadable'}`);
   l.push('---', '');
   return l.join('\n');
 }
@@ -199,16 +285,13 @@ const readAgentJson = (name, problems) => {
 };
 
 async function runDefault() {
-  if (flags.fresh) {
-    for (const f of AGENT_FILES) {
-      const p = path.join(outDir, f);
-      try { if (fs.lstatSync(p).isDirectory()) die(`${f} in ${outRel} is a directory; remove it by hand`); fs.unlinkSync(p); } catch (e) { if (e.code !== 'ENOENT') die(`cannot remove ${f}: ${flat(e.message)}`); }
-    }
-  }
+  refuseShipped();
+  const present = presentAgentFiles();
+  if (present.length && !flags.fresh && !markerValid()) die(`${present.join(', ')} in ${outRel} were not written after an adopt run in this folder; they may come from the repository or another checkout. Remove them, or run again with --fresh to delete them`);
   const a = await analyse();
   const files = baseOutputs(a);
   files['REPORT.md'] = renderReport({ stage: 'draft', out: outRel, inventory: a.inv, draft: a.draft, rules: a.rules, readiness: a.readiness, live: a.live });
-  writeAll(files);
+  writeAll(files, { fresh: flags.fresh });
   const steps = [
     `classify the rules in ${outRel}/rules.skeleton.json into ${outRel}/rules.json`,
     `decide each skill in ${outRel}/skills.skeleton.json into ${outRel}/skills.json`,
@@ -226,6 +309,8 @@ async function runDefault() {
 
 async function runFinish() {
   try { const st = fs.lstatSync(outDir); if (!st.isDirectory()) throw new Error('not a directory'); } catch { die(`${outRel} does not exist: run "node adopt.mjs <repo-dir>" first`); }
+  refuseShipped();
+  if (!markerValid()) die(`no adopt run is recorded in this ${outRel} (missing marker, or the folder was copied from elsewhere): run "node adopt.mjs <repo-dir>" first, with --fresh if it holds agent files you did not write`);
   const problems = [];
   const classified = readAgentJson('rules.json', problems);
   const decisions = readAgentJson('skills.json', problems);
@@ -248,7 +333,8 @@ async function runFinish() {
   }
   if (problems.length) {
     writeAll({ 'REPORT.md': renderReport({ stage: 'failed', out: outRel, problems }) });
-    for (const p of problems) console.error(`adopt: ${flat(redactSecrets(p), 300)}`);
+    for (const p of problems.slice(0, PROBLEM_CAP)) console.error(`adopt: ${flat(redactSecrets(p), 300)}`);
+    if (problems.length > PROBLEM_CAP) console.error(`adopt: ... and ${problems.length - PROBLEM_CAP} more problems (see the report)`);
     die(`finish failed with ${problems.length} problem${problems.length === 1 ? '' : 's'}; see ${outRel}/REPORT.md`);
   }
   const files = baseOutputs(a);
