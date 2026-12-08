@@ -175,7 +175,10 @@ export function inventory(root) {
   const set = new Set(files);
   const rd = (rel) => { const r = readText(root, rel); return r.ok ? r.text : null; };
   const missing = [];
-  const inv = { root, git: gitDir(root), packageManager: null, workspaces: [], scripts: [], workflows: [], compose: null, envNames: [], localSkills: [], localAgents: [], ruleDocs: [], adrs: [], missing, truncated };
+  // dirs: every directory that holds a listed file (structure only, no content), for hold_paths (migrations, auth, deploy).
+  const dirs = new Set();
+  for (const f of files) { const parts = f.split('/'); for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/')); }
+  const inv = { root, git: gitDir(root), packageManager: null, workspaces: [], scripts: [], workflows: [], compose: null, envNames: [], localSkills: [], localAgents: [], ruleDocs: [], adrs: [], dirs: [...dirs].sort(), missing, truncated };
 
   // package.json
   const pt = set.has('package.json') ? rd('package.json') : null;

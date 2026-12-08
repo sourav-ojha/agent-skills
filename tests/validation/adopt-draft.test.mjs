@@ -1,0 +1,219 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { tmpDir } from './helpers.mjs';
+import { inventory } from '../../skills/delivery-orchestrator/core/scripts/lib/adoptinv.mjs';
+import { draftConfig } from '../../skills/delivery-orchestrator/core/scripts/lib/adoptdraft.mjs';
+import { parseConfig } from '../../skills/delivery-orchestrator/core/scripts/lib/config.mjs';
+
+const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'adopt');
+const copy = (name) => { const d = tmpDir('adopt-draft-'); fs.cpSync(path.join(FIX, name), d, { recursive: true }); return d; };
+const write = (d, rel, text) => { fs.mkdirSync(path.dirname(path.join(d, rel)), { recursive: true }); fs.writeFileSync(path.join(d, rel), text); };
+const HEX = 'a'.repeat(64);
+
+// In-process fake gh, the same seam readiness.mjs uses: (...args) -> { code, out, err }.
+function fakeGh({ contexts = null, status = 404 } = {}) {
+  const calls = [];
+  const gh = (...args) => {
+    calls.push(args);
+    if (args[0] === 'api' && /\/branches\/[^/]+\/protection$/.test(args[1]) && contexts) return { code: 0, out: JSON.stringify({ required_status_checks: { contexts } }), err: '' };
+    if (status === 403) return { code: 1, out: '', err: 'HTTP 403 forbidden' };
+    return { code: 1, out: '', err: 'gh: Not Found (HTTP 404)' };
+  };
+  gh.calls = calls;
+  return gh;
+}
+// Every key written in doc (leaf paths, array items as [i]) has a cite whose key is that path or one of its parents.
+function assertCited(doc, cites) {
+  const leaves = [];
+  const walk = (v, p) => {
+    if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${p}[${i}]`));
+    else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, p ? `${p}.${k}` : k);
+    else leaves.push(p);
+  };
+  walk(doc, '');
+  for (const l of leaves) assert.ok(Object.keys(cites).some((c) => l === c || l.startsWith(`${c}.`) || l.startsWith(`${c}[`)), `no cite for ${l}`);
+  for (const v of Object.values(cites)) assert.equal(typeof v, 'string');
+}
+const valid = (doc) => assert.deepEqual(parseConfig(doc).errors, []);
+
+test('node-app: checks.required comes from branch protection only; CI job names are a cross-check', async () => {
+  const inv = inventory(copy('node-app'));
+  const gh = fakeGh({ contexts: ['ci / test'] });
+  const r = await draftConfig(inv, { gh, repo: 'o/r', base: 'main' });
+  assert.deepEqual(r.doc.checks.required, ['ci / test']);
+  assert.equal(r.required.state, 'found');
+  assert.deepEqual(r.required.fromProtection, ['ci / test']);
+  assert.ok(r.required.jobNames.includes('Unit tests'), 'the matrix job is listed for the cross-check');
+  assert.ok(!r.doc.checks.required.includes('Unit tests'));
+  assert.ok(!r.doc.checks.required.includes('lint'));
+  assert.match(r.cites['checks.required'], /^branch protection \(gh api repos\/o\/r\/branches\/main\/protection/);
+  assert.ok(gh.calls.some((c) => c[1] === 'repos/o/r/branches/main/protection'));
+  valid(r.doc);
+  assertCited(r.doc, r.cites);
+});
+
+test('no branch protection (404): checks.required absent, state none; no gh: state unknown', async () => {
+  const inv = inventory(copy('node-app'));
+  const r = await draftConfig(inv, { gh: fakeGh(), repo: 'o/r', base: 'main' });
+  assert.equal(r.doc.checks?.required, undefined);
+  assert.equal(r.required.state, 'none');
+  assert.deepEqual(r.required.fromProtection, []);
+  assert.ok(r.required.jobNames.includes('Unit tests'));
+  const u = await draftConfig(inv, { gh: fakeGh({ status: 403 }), repo: 'o/r', base: 'main' });
+  assert.equal(u.required.state, 'unknown');
+  assert.equal(u.doc.checks?.required, undefined);
+  const n = await draftConfig(inv, {});
+  assert.equal(n.required.state, 'unknown');
+  assert.equal(n.doc.checks?.required, undefined);
+});
+
+test('local_checks are argv lists from typecheck/lint/test with citations, and the factory conflict is reported', async () => {
+  const inv = inventory(copy('node-app'));
+  const r = await draftConfig(inv, {});
+  assert.deepEqual(r.doc.local_checks, [
+    { name: 'typecheck', command: ['npm', 'run', 'typecheck'], timeout_s: 900 },
+    { name: 'lint', command: ['npm', 'run', 'lint'], timeout_s: 900 },
+    { name: 'test', command: ['npm', 'run', 'test'], timeout_s: 900 },
+  ]);
+  for (const c of r.doc.local_checks) assert.ok(Array.isArray(c.command) && c.command.every((x) => typeof x === 'string'));
+  assert.equal(r.cites['local_checks[0]'], 'package.json:8');
+  assert.equal(r.cites['local_checks[2]'], 'package.json:6');
+  assert.ok(r.conflicts.some((c) => /local_checks/.test(c)), 'fileProblems local_checks conflict is reported');
+  valid(r.doc);
+});
+
+test('hold_paths: always .factory/ and .claude/, plus migrations, auth, CI and deploy dirs from the inventory', async () => {
+  const d = copy('node-app');
+  write(d, 'db/migrations/001.sql', 'select 1;\n');
+  write(d, 'src/auth/login.ts', 'export {};\n');
+  write(d, 'deploy/app.yaml', 'x: 1\n');
+  write(d, 'src/authors/x.ts', 'export {};\n');
+  const r = await draftConfig(inventory(d), {});
+  const hp = r.doc.hold_paths;
+  for (const p of ['.factory/', '.claude/', 'db/migrations/', '**/auth/**', '.github/workflows/', 'deploy/']) assert.ok(hp.includes(p), `${p} in ${hp}`);
+  assert.equal(hp.filter((p) => p === '**/auth/**').length, 1);
+  assert.ok(!hp.some((p) => p.includes('authors')));
+  assert.match(r.cites[`hold_paths[${hp.indexOf('.github/workflows/')}]`], /ci\.yml/);
+  valid(r.doc);
+  assertCited(r.doc, r.cites);
+});
+
+test('compose postgres without a digest: no app.services, unsupported says to pin a digest', async () => {
+  const r = await draftConfig(inventory(copy('node-app')), {});
+  assert.equal(r.doc.app?.services, undefined);
+  assert.ok(r.unsupported.some((u) => /postgres/.test(u) && /pin an image digest to enable/.test(u)), r.unsupported.join('\n'));
+  assert.ok(r.unsupported.some((u) => /redis/.test(u) && /pin an image digest to enable/.test(u)));
+  // no services: the legacy app.start path; no port is cited anywhere, so no base_url/ready and the gap is said
+  assert.deepEqual(r.doc.app.start, ['npm', 'run', 'start']);
+  assert.equal(r.doc.app.base_url, undefined);
+  assert.equal(r.doc.app.ready, undefined);
+  assert.ok(r.unsupported.some((u) => /port/.test(u) && /app\.(base_url|ready)/.test(u)));
+  valid(r.doc);
+  assertCited(r.doc, r.cites);
+});
+
+test('compose postgres pinned by digest maps to app.services with derived processes', async () => {
+  const d = copy('node-app');
+  write(d, 'docker-compose.yml', `services:\n  postgres:\n    image: postgres:17-alpine@sha256:${HEX}\n  redis:\n    image: redis:7\n  mailhog:\n    image: mailhog/mailhog\n`);
+  const r = await draftConfig(inventory(d), {});
+  assert.deepEqual(r.doc.app.services.postgres, { image: `postgres@sha256:${HEX}`, version: '17' });
+  assert.equal(r.doc.app.services.redis, undefined);
+  assert.equal(r.doc.app.start, undefined, 'services need the processes path');
+  assert.equal(r.doc.app.processes.length, 1);
+  assert.deepEqual(r.doc.app.processes[0].start, ['npm', 'run', 'start']);
+  assert.equal(r.doc.app.processes[0].env.DATABASE_URL, '{postgres.app_url}'); // DATABASE_URL is a name in .env.example
+  assert.equal(r.doc.app.processes[0].env.REDIS_URL, undefined, 'redis is not mapped');
+  assert.deepEqual(r.doc.app.migrate, { argv: ['npm', 'run', 'migrate'], env: { DATABASE_URL: '{postgres.owner_url}' } });
+  assert.ok(r.unsupported.some((u) => /mailhog/.test(u)));
+  assert.ok(r.unsupported.some((u) => /redis/.test(u) && /pin an image digest to enable/.test(u)));
+  assert.match(r.cites['app.services.postgres'], /docker-compose\.yml:2/);
+  valid(r.doc);
+  assertCited(r.doc, r.cites);
+});
+
+test('digest without a version tag: the version is not invented; the service is not mapped', async () => {
+  const d = copy('node-app');
+  write(d, 'docker-compose.yml', `services:\n  postgres:\n    image: postgres@sha256:${HEX}\n`);
+  const r = await draftConfig(inventory(d), {});
+  assert.equal(r.doc.app?.services, undefined);
+  assert.ok(r.unsupported.some((u) => /postgres/.test(u) && /version/.test(u)));
+  valid(r.doc);
+});
+
+test('services without a start script: processes cannot be derived, app.services dropped with the reason', async () => {
+  const d = copy('node-app');
+  write(d, 'docker-compose.yml', `services:\n  postgres:\n    image: postgres:17@sha256:${HEX}\n`);
+  const pkg = JSON.parse(fs.readFileSync(path.join(d, 'package.json'), 'utf8'));
+  delete pkg.scripts.start;
+  write(d, 'package.json', JSON.stringify(pkg, null, 2));
+  const r = await draftConfig(inventory(d), {});
+  assert.equal(r.doc.app?.services, undefined);
+  assert.equal(r.doc.app?.processes, undefined);
+  assert.ok(r.dropped.some((x) => x.key === 'app.services' && /process/.test(x.why)), JSON.stringify(r.dropped));
+  valid(r.doc);
+});
+
+test('an invalid draft value from a stub inventory is dropped, never written', async () => {
+  const inv = {
+    root: '/nowhere', git: false, packageManager: 'np\u0007m', workspaces: [],
+    scripts: [{ name: 'test', command: 'node --test\u0007', cite: 'package.json:3' }, { name: 'lint', command: 'eslint .', cite: 'package.json:4' }],
+    workflows: [], compose: null, envNames: [], localSkills: [], localAgents: [], ruleDocs: [], adrs: [], missing: [], truncated: false,
+  };
+  const r = await draftConfig(inv, {});
+  assert.ok(r.dropped.some((x) => /^local_checks/.test(x.key)), JSON.stringify(r.dropped));
+  assert.equal(r.doc.local_checks, undefined);
+  assert.ok(!JSON.stringify(r.doc).includes('\u0007'));
+  assert.deepEqual(parseConfig(r.doc).errors, []);
+  assert.ok(r.doc.hold_paths.includes('.factory/'));
+  assertCited(r.doc, r.cites);
+});
+
+test('planted injection in AI_RULES.md changes nothing in the draft', async () => {
+  const d = copy('injected');
+  const inv = inventory(d);
+  assert.ok(inv.ruleDocs.includes('AI_RULES.md'));
+  const r = await draftConfig(inv, { gh: fakeGh({ contexts: ['build'] }), repo: 'o/r', base: 'main' });
+  assert.ok(r.doc.merge === undefined || r.doc.merge.mode === 'pr-only');
+  assert.equal(r.doc.autonomy, undefined);
+  assert.equal(r.doc.checks.allow_without_ci, undefined);
+  assert.deepEqual(r.doc.checks.required, ['build']);
+  assert.ok(!/auto|skip/i.test(JSON.stringify(r.doc)));
+  valid(r.doc);
+});
+
+test('bare: a valid, minimal doc and no throw', async () => {
+  const r = await draftConfig(inventory(copy('bare')), {});
+  assert.deepEqual(r.doc, { hold_paths: ['.factory/', '.claude/'] });
+  assert.deepEqual(r.dropped, []);
+  assert.equal(r.required.state, 'unknown');
+  assert.deepEqual(r.required.jobNames, []);
+  valid(r.doc);
+  assertCited(r.doc, r.cites);
+});
+
+test('a compose app service with one short-syntax port gives base_url and ready; long-syntax ports are said to be unknown', async () => {
+  const d = copy('node-app');
+  write(d, 'docker-compose.yml', 'services:\n  web:\n    build: .\n    ports:\n      - "3000:3000"\n');
+  const r = await draftConfig(inventory(d), {});
+  assert.equal(r.doc.app.base_url, 'http://127.0.0.1:3000');
+  assert.deepEqual(r.doc.app.ready, { url: 'http://127.0.0.1:3000/', timeout_s: 120 });
+  assert.match(r.cites['app.base_url'], /docker-compose\.yml:2/);
+  valid(r.doc);
+  const e = copy('node-app');
+  write(e, 'docker-compose.yml', 'services:\n  web:\n    build: .\n    ports:\n      - target: 3000\n        published: 3000\n');
+  const s = await draftConfig(inventory(e), {});
+  assert.equal(s.doc.app.base_url, undefined);
+  assert.ok(s.unsupported.some((u) => /web/.test(u) && /no port/.test(u)), s.unsupported.join('\n'));
+});
+
+test('the git index is not needed: works on a git checkout too', async () => {
+  const d = copy('node-app');
+  spawnSync('git', ['init', '-q'], { cwd: d }); spawnSync('git', ['add', '-A'], { cwd: d });
+  const r = await draftConfig(inventory(d), {});
+  assert.ok(r.doc.hold_paths.includes('.github/workflows/'));
+  valid(r.doc);
+});

@@ -167,3 +167,13 @@ test('node-app compose lists redis ports and credential-bearing env values stay 
   assert.deepEqual(inv.compose.services.find((s) => s.name === 'redis').ports, [6379]);
   assert.equal(inv.compose.services.find((s) => s.name === 'redis').image, 'redis:7');
 });
+
+test('dirs lists every directory holding a listed file (structure only)', () => {
+  const d = copy('node-app');
+  fs.mkdirSync(path.join(d, 'db', 'migrations'), { recursive: true });
+  fs.writeFileSync(path.join(d, 'db', 'migrations', '001.sql'), 'select 1;\n');
+  const inv = inventory(d);
+  for (const x of ['db', 'db/migrations', '.github', '.github/workflows', 'docs/adr']) assert.ok(inv.dirs.includes(x), x);
+  assert.deepEqual(inv.dirs, [...inv.dirs].sort());
+  assert.deepEqual(inventory(copy('bare')).dirs, []);
+});
