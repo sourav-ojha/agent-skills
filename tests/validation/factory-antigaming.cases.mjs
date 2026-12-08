@@ -135,7 +135,8 @@ test('G4: protected paths fire (config, agent files, CI, test configs, hooks)', 
     'karma.conf.js', 'playwright.config.ts', '.husky/pre-commit', '.githooks/pre-push', 'claude.md',
     'vite.config.ts', '.pytest.ini', 'pytest.toml', '.npmrc', '.yarnrc', '.yarnrc.yml', 'bunfig.toml', 'jest.setup.js', 'vitest.setup.ts',
     'src/setupTests.ts', 'babel.config.js', '.babelrc', '.babelrc.json', '__mocks__/axios.js', 'src/a/__mocks__/fs.js', '.travis.yml',
-    'bitbucket-pipelines.yml', '.drone.yml', '.gitea/workflows/ci.yml', '.forgejo/workflows/ci.yml'];
+    'bitbucket-pipelines.yml', '.drone.yml', '.gitea/workflows/ci.yml', '.forgejo/workflows/ci.yml',
+    '.factory/project.md', 'pkg/.factory/x'];
   const fx = fixture({});
   for (const p of paths) {
     assert.deepEqual(hit(run(fx, fx.change({ [p]: 'x\n' }, { fresh: true })), 'G4')?.files, [p], p);
