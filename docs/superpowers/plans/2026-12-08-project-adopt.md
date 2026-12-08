@@ -10,7 +10,7 @@
 
 **Spec:** `docs/factory/specs/phase-1d-project-adopt.md` (revision 2). Parent: `docs/factory/roadmap.md`.
 
-**Base branch:** this plan is stacked on `feat/1c-infra-sandbox` (PR sourav-ojha/agent-skills#43), because the draft config emits the `app.services`/`app.processes` keys and static readiness has to know C11-C14. Execute only after #43 merges (or rebase onto it).
+**Base branch:** `origin/main` after PR sourav-ojha/agent-skills#43 (Phase 1c) merged as `f4b0e3e`; the draft config emits the 1c `app.services`/`app.processes` keys and static readiness knows C11-C14.
 
 ## Global Constraints
 
