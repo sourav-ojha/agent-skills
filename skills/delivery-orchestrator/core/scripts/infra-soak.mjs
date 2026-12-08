@@ -258,7 +258,7 @@ function makeWorld(fixture) {
   return { root, fh, clone, sha };
 }
 
-const ipcsCount = () => { const r = spawnSync('/usr/bin/ipcs', ['-a'], { encoding: 'utf8' }); return (r.stdout || '').split('\n').filter((l) => /^[mqs]\s/.test(l)).length; };
+const ipcsCount = (run = spawnSync) => { const r = run('/usr/bin/ipcs', ['-a'], { encoding: 'utf8' }); return (r.stdout || '').split('\n').filter((l) => /^[mqs]\s/.test(l)).length; };
 const lsDir = (d) => { try { return fs.readdirSync(d); } catch (e) { if (e.code === 'ENOENT') return []; throw e; } };
 
 // What the signal path must know while an iteration runs: the live driver's pid and every run id it has announced so far.
@@ -325,15 +325,19 @@ function sweepOnce(spec, env) {
   try { return { ok: r.status === 0, ...JSON.parse((r.stdout || '').trim().split('\n').pop()) }; } catch { return { ok: false, error: `${r.status} ${(r.stderr || '').slice(-800)}` }; }
 }
 
-// Everything that must not be there after the sweep, by class; each class a list of short details (empty: clean).
-async function inspectLeftovers({ w, ports, runIds, before, VF, PROC, inspectLock }) {
+// Everything that must not be there after the sweep, by class; each class a list of short details (empty: clean). A probe that
+// fails (docker ps, docker volume ls, ps, the survivor scan) is itself a detail in its class: never read as zero leftovers.
+// docker / run: injectable (tests).
+export async function inspectLeftovers({ w, ports, runIds, before, VF, PROC, inspectLock, docker = dockerSync, run = spawnSync }) {
+  const dockerSync = docker; const spawnSync = run;
   const L = Object.fromEntries(CLASSES.map((c) => [c, []]));
   const labeled = dockerSync('ps', '-a', '--filter', `label=${LABEL}`, '--format', `{{.ID}} {{.Label "${LABEL}"}} {{.Status}}`);
   if (labeled.code !== 0) L.containers.push(`docker ps failed: ${labeled.err.slice(0, 200)}`); else L.containers.push(...labeled.out);
   const vl = dockerSync('volume', 'ls', '-q', '--filter', `label=${LABEL}`);
-  L.volumes.push(...vl.out);
+  if (vl.code !== 0) L.volumes.push(`docker volume ls failed (labeled): ${vl.err.slice(0, 200)}`); else L.volumes.push(...vl.out);
   const all = dockerSync('volume', 'ls', '-q');
-  for (const v of all.out) if (!before.volumes.has(v)) L.volumes.push(`new volume ${v}`);
+  if (all.code !== 0) L.volumes.push(`docker volume ls failed (all): ${all.err.slice(0, 200)}`);
+  else for (const v of all.out) if (!before.volumes.has(v)) L.volumes.push(`new volume ${v}`);
   for (const port of ports) {
     for (const host of ['127.0.0.1', '::1']) if (await PROC.portInUse(port, host)) L.listeners.push(`${host}:${port}`);
     const l = spawnSync('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fpc'], { encoding: 'utf8' });
@@ -346,7 +350,8 @@ async function inspectLeftovers({ w, ports, runIds, before, VF, PROC, inspectLoc
   for (const pid of sv.pids) if (pid !== process.pid) L.processes.push(`pid ${pid}`);
   // docker clients the killed driver spawned (e.g. a `docker run --label factory.run=<id>` still in flight)
   const ps = spawnSync('/bin/ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' });
-  for (const line of (ps.stdout || '').split('\n')) if (runIds.some((id) => line.includes(id)) && !line.includes('--child-')) L.docker_clients.push(line.trim().slice(0, 160));
+  if (ps.status !== 0) L.docker_clients.push('ps failed: docker clients not checked');
+  else for (const line of (ps.stdout || '').split('\n')) if (runIds.some((id) => line.includes(id)) && !line.includes('--child-')) L.docker_clients.push(line.trim().slice(0, 160));
   for (const d of ['work/o__r', 'tmp', 'trash']) for (const n of lsDir(path.join(w.fh, d))) L.workdirs.push(`${d}/${n}`);
   const wl = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: w.clone, encoding: 'utf8', env: gitEnv() });
   const wts = (wl.stdout || '').split('\n').filter((x) => x.startsWith('worktree ')).length;
@@ -354,9 +359,16 @@ async function inspectLeftovers({ w, ports, runIds, before, VF, PROC, inspectLoc
   for (const n of lsDir(path.join(w.fh, 'locks'))) L.lock.push(`locks/${n}`);
   const st = inspectLock(REPO_KEY, { home: w.fh });
   if (st.state !== 'absent') L.lock.push(`lock state ${st.state}`);
-  const ip = ipcsCount();
+  const ip = ipcsCount(run);
   if (ip > before.ipcs) L.ipcs.push(`${ip - before.ipcs} new SysV IPC entries`);
   return L;
+}
+
+// After the pause: any factory.run container not already listed is a leftover that appeared after the sweep; a failed docker ps is one.
+export function lateContainers(leftovers, docker = dockerSync) {
+  const r = docker('ps', '-aq', '--filter', `label=${LABEL}`);
+  if (r.code !== 0) { leftovers.containers.push(`late docker ps failed: ${r.err.slice(0, 200)}`); return; }
+  for (const c of r.out) if (!leftovers.containers.some((x) => x.startsWith(c))) leftovers.containers.push(`${c} (appeared after the sweep)`);
 }
 
 // Removes whatever an iteration left (only this soak's objects); returns what it had to do.
@@ -402,7 +414,9 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
 
   const w = makeWorld(fixture);
   const env = { ...dockerEnv(), FACTORY_HOME: w.fh };
-  const before = { volumes: new Set(dockerSync('volume', 'ls', '-q').out), ipcs: ipcsCount() };
+  const vols = dockerSync('volume', 'ls', '-q');
+  if (vols.code !== 0) { fs.rmSync(w.root, { recursive: true, force: true }); err(`docker volume ls failed: ${vols.err.slice(0, 200)}; refusing\n`); return 2; }
+  const before = { volumes: new Set(vols.out), ipcs: ipcsCount() };
   const rows = [];
   const state = soakState(); // every run id announced so far (all iterations) and the live driver's pid
   const onSignal = makeSignalCleanup({
@@ -431,8 +445,7 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
       else if (sw.orphansAlive > 0 || sw.leftovers > 0) leftovers.sweep_refusal.push(`next run would refuse: ${sw.orphansAlive} orphan group(s), ${sw.leftovers} leftover dir(s)`);
       // late: a docker client of the dead driver may still create a container after the sweep
       await new Promise((r) => setTimeout(r, 1500));
-      const late = dockerSync('ps', '-aq', '--filter', `label=${LABEL}`).out.filter((c) => !leftovers.containers.some((x) => x.startsWith(c)));
-      for (const c of late) leftovers.containers.push(`${c} (appeared after the sweep)`);
+      lateContainers(leftovers, dockerSync);
       const dirty = CLASSES.some((c) => leftovers[c].length);
       const cleaned = dirty ? await forceClean({ w, runIds, VF }) : [];
       const swept = sw.out?.find((l) => /removed \d+ leftover/.test(l))?.match(/removed (\d+)/)?.[1] ?? '0';

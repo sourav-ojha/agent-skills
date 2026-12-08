@@ -169,3 +169,25 @@ test('signal path: the driver pid and run ids are known while it runs; SIGINT ki
   await term('SIGTERM')();
   assert.deepEqual(codes, [130, 143]);
 });
+
+// Review M-1: a probe that fails must read as a leftover (the iteration is dirty), never as zero leftovers.
+test('leftover probes: a failed docker ps, docker volume ls, ps or late docker ps is counted, not read as clean', async (t) => {
+  const fs = await import('node:fs'); const os = await import('node:os');
+  const fh = fs.mkdtempSync(path.join(os.tmpdir(), 'soak-probe-'));
+  t.after(() => fs.rmSync(fh, { recursive: true, force: true }));
+  const w = { fh, clone: fh };
+  const base = { w, ports: [], runIds: ['v-soak1'], before: { volumes: new Set(), ipcs: 0 }, VF: { survivorPids: () => ({ ok: true, pids: new Set() }) }, PROC: { portInUse: async () => false }, inspectLock: () => ({ state: 'absent' }) };
+  const okRun = (cmd) => ({ status: 0, stdout: cmd === 'git' ? 'worktree /x\n' : '' });
+  const clean = await S.inspectLeftovers({ ...base, docker: () => ({ code: 0, out: [], err: '' }), run: okRun });
+  assert.deepEqual(Object.entries(clean).filter(([, v]) => v.length), [], 'all probes succeed and find nothing: clean');
+  const bad = await S.inspectLeftovers({ ...base, docker: () => ({ code: 1, out: [], err: 'daemon gone' }), run: (cmd) => (cmd === '/bin/ps' ? { status: 1, stdout: '' } : okRun(cmd)) });
+  assert.match(bad.containers.join(), /docker ps failed/);
+  assert.equal(bad.volumes.filter((x) => /docker volume ls failed/.test(x)).length, 2, 'the labeled and the full volume list');
+  assert.match(bad.docker_clients.join(), /ps failed/);
+  const L = { containers: [] };
+  S.lateContainers(L, () => ({ code: 1, out: [], err: 'x' }));
+  assert.match(L.containers.join(), /late docker ps failed/);
+  const L2 = { containers: ['abc123 v-soak1 Up'] };
+  S.lateContainers(L2, () => ({ code: 0, out: ['abc123', 'def456'], err: '' }));
+  assert.deepEqual(L2.containers, ['abc123 v-soak1 Up', 'def456 (appeared after the sweep)']);
+});
