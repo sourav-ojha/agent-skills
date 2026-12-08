@@ -152,3 +152,22 @@ test('config: app.start combined with app.services or app.migrate is a config er
   assert.ok(parse({ start, base_url: 'http://127.0.0.1:3000', migrate: { argv: ['node', 'm.js'] } }).some((e) => /app\.start and app\.migrate cannot both be set/.test(e)));
   assert.deepEqual(parse({ start, base_url: 'http://127.0.0.1:3000' }).filter((e) => /cannot both be set/.test(e)), [], 'legacy start alone is fine');
 });
+
+// Final re-review N-2: the parser accepts exactly the versions the runtime check can match (one shared pattern), so a version such
+// as "16-bookworm" is a config error, not an InfraFault on every verification.
+test('config: app.services.*.version uses the runtime check\'s pattern (digits and dots only)', async () => {
+  const SV = await import(path.join(LIB, 'services.mjs'));
+  const CF = await import(path.join(LIB, 'config.mjs'));
+  const verErr = (name, image, version) => parseConfig({ app: { processes: [{ name: 'api', start: ['node', 'a.js', '{port}'], ready: { url: '/health' }, entry: true }], migrate: { argv: ['node', 'm.js'] }, services: { [name]: { image, version } } } }).errors.filter((e) => /\.version/.test(e));
+  for (const bad of ['16-bookworm', '18beta1', '7.2-rc', '17.', '.17', 'v17', '1'.repeat(21)]) {
+    const errs = verErr('postgres', PG, bad);
+    assert.equal(errs.length, 1, `${bad} must be rejected at parse`);
+    assert.match(errs[0], /digits and dots/, 'the message names the allowed pattern');
+    assert.equal(SV.versionMatches(bad, '17.2'), false);
+  }
+  for (const [name, image, good, server] of [['postgres', PG, '17', '17.2 (Debian 17.2-1.pgdg120+1)'], ['redis', RD, '7.2', '7.2.5'], ['postgres', PG, '17.2', '17.2']]) {
+    assert.deepEqual(verErr(name, image, good), [], `${good} parses`);
+    assert.equal(SV.versionMatches(good, server), true, `${good} matches ${server} at runtime`);
+  }
+  assert.equal(CF.SERVICE_VERSION, SV.SERVICE_VERSION, 'one shared pattern');
+});

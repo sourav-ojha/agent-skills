@@ -18,7 +18,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { DIGEST_IMAGE } from './config.mjs';
+import { DIGEST_IMAGE, SERVICE_VERSION } from './config.mjs';
+export { SERVICE_VERSION };
 import { factoryHome } from './factoryhome.mjs';
 
 export class InfraFault extends Error {
@@ -234,7 +235,7 @@ export async function provisionServices(specs, { runId, docker, home = homeTag()
 // True when every dotted component of the configured version equals the server's ("17" matches 17.2; "7.2" matches 7.2.5, not 7.4).
 export function versionMatches(want, actual) {
   const v = typeof actual === 'string' ? actual.match(/^\d+(?:\.\d+)*/)?.[0] : null;
-  if (!v || typeof want !== 'string' || !/^\d+(?:\.\d+)*$/.test(want)) return false;
+  if (!v || typeof want !== 'string' || !SERVICE_VERSION.test(want)) return false;
   const a = v.split('.');
   return want.split('.').every((x, i) => a[i] !== undefined && Number(a[i]) === Number(x));
 }

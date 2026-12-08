@@ -57,6 +57,9 @@ export function defaults() {
 
 // ---- Phase 1c: services, migrate/seed phases and processes ----
 export const DIGEST_IMAGE = /^[a-z0-9][a-z0-9._/-]{0,199}@sha256:[0-9a-f]{64}$/;
+// app.services.*.version: digits and dots only, at most 20 characters ("17", "7.2"). The runtime version check (services.mjs
+// versionMatches) uses this same pattern, so a version the parser accepts is always one the check can match.
+export const SERVICE_VERSION = /^(?=.{1,20}$)\d+(?:\.\d+)*$/;
 const SERVICE_KEYS = { postgres: ['image', 'version', 'extensions'], redis: ['image', 'version'] };
 const PROC_NAME = /^[a-z][a-z0-9_-]{0,31}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -110,8 +113,8 @@ function parseServices(v, errs) {
     const o = {};
     if (typeof s.image === 'string' && DIGEST_IMAGE.test(s.image)) o.image = s.image;
     else errs.push(`${at}.image: an image pinned by digest, name@sha256:<64 hex digits> (a tag such as postgres:17 can be re-pointed, so it is not accepted)`);
-    if (typeof s.version === 'string' && /^[0-9][0-9A-Za-z.-]{0,19}$/.test(s.version)) o.version = s.version;
-    else errs.push(`${at}.version: the major version as a string, such as "17"`);
+    if (typeof s.version === 'string' && SERVICE_VERSION.test(s.version)) o.version = s.version;
+    else errs.push(`${at}.version: the server version as a string of digits and dots, such as "17" or "7.2" (no suffix such as -bookworm or beta1; the image digest is the pin)`);
     if (s.extensions !== undefined) {
       if (name !== 'postgres') errs.push(`${at}.extensions: only postgres has extensions`);
       else if (!Array.isArray(s.extensions) || s.extensions.length > 20 || s.extensions.some((x) => typeof x !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(x))) errs.push(`${at}.extensions: a list of up to 20 extension names`);
