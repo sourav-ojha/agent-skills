@@ -1,0 +1,11 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: hunter2-secret
+  redis:
+    image: redis:7
+    ports:
+      - 6379:6379
