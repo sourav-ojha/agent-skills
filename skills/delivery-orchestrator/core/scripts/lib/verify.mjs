@@ -42,6 +42,7 @@ import { cliCommandProblem } from './config.mjs';
 import { infraPlan, UiConfigError, startOrder, connectPortsFor, originOf, resolveProcessEnv, resolveProcessStart, resolveProcessReady, resolvePhase, phaseNetwork } from './infraplan.mjs';
 import { InfraFault, provisionServices, dockerCli, listLabeled, sweepContainers } from './services.mjs';
 import { FEATURE_ID } from './queue.mjs';
+import { labelCleanup } from './infrachecks.mjs';
 import { factoryHome, repoKey as repoKeyOf } from './factoryhome.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -417,7 +418,7 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
   // Once a builder phase (migrate, seed, a process) has run against the services, a later service fault (template snapshot, the
   // per-run reset) may be the builder's doing (a filled tmpfs, a killed server): it is the builder's outcome (blocked), never an
   // InfraFault hold, unless a re-probe shows Docker itself unreachable (spec "Fault handling"). Its text stays driver-side.
-  let builderTouched = false; const serviceFaults = [];
+  let builderTouched = false; const serviceFaults = []; let unregisterExit = null;
   const onEither = async (port) => (await s.portInUse(port, '127.0.0.1')) || (await s.portInUse(port, '::1'));
   const listening = async () => {
     if (isCli) return false;
@@ -535,7 +536,7 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
     try { await sweepContainers({ docker: s.docker, runId }); } catch (e) { problems.push(e?.message ?? String(e)); }
     let left = null;
     try { left = await listLabeled({ docker: s.docker, runId }); } catch (e) { problems.push(e?.message ?? String(e)); }
-    if (left && left.length === 0) return null;
+    if (left && left.length === 0) { if (unregisterExit) { try { unregisterExit(); } catch { /* best effort */ } unregisterExit = null; } return null; }
     return `service containers of this verification could not be removed (${left ? left.length : 'unknown number'} left)${problems.length ? `: ${problems.join('; ').slice(0, 500)}` : ''}`;
   };
   const stopRunning = async (profile) => {
@@ -556,6 +557,9 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
     if (hasSvc) {
       runId = `v-${crypto.randomBytes(10).toString('hex')}`;
       s.recordRunId(runId);
+      // Final review m-5: as readiness does, an exit or signal removes this run's labeled containers (sync, best effort), so a
+      // killed verification does not leave them running until a later start sweep. Dropped once teardown confirms none is left.
+      unregisterExit = (s.registerExitCleanup || proc.registerCleanup)(labelCleanup(runId, s.syncSpawn));
       svc = await s.provision(plan.services, { runId, docker: s.docker });
       for (const h of liveServices()) await h.bootstrap();
       await placePorts();

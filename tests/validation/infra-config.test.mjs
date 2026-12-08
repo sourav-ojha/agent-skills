@@ -142,3 +142,13 @@ test('the spec example config parses with no errors', async () => {
   assert.deepEqual(errors, []);
   assert.equal(config.app.processes.find((p) => p.entry).name, 'web');
 });
+
+// Final review m-6: services or migrate with the legacy app.start is a parse error (not a plan-time throw per verification).
+test('config: app.start combined with app.services or app.migrate is a config error', () => {
+  const PGX = `postgres@sha256:${'a'.repeat(64)}`;
+  const parse = (app) => parseConfig({ app }).errors;
+  const start = ['node', 'api.js'];
+  assert.ok(parse({ start, base_url: 'http://127.0.0.1:3000', services: { postgres: { image: PGX, version: '17' } } }).some((e) => /app\.start and app\.services cannot both be set/.test(e)));
+  assert.ok(parse({ start, base_url: 'http://127.0.0.1:3000', migrate: { argv: ['node', 'm.js'] } }).some((e) => /app\.start and app\.migrate cannot both be set/.test(e)));
+  assert.deepEqual(parse({ start, base_url: 'http://127.0.0.1:3000' }).filter((e) => /cannot both be set/.test(e)), [], 'legacy start alone is fine');
+});

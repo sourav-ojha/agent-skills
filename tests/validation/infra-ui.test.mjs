@@ -76,7 +76,7 @@ function seams(w, { docker = createFakeDocker(), log = [], over = {} } = {}) {
     survivors: async () => 0,
     runApiScenario: async () => ({ status: 'pass' }),
     browserStatus: () => ({ ok: true }),
-    recordGroup: () => {}, forgetGroup: () => {}, recordMarker: () => {},
+    recordGroup: () => {}, forgetGroup: () => {}, recordMarker: () => {}, registerExitCleanup: () => () => {}, // fake docker: no real exit-time docker call
     makeRunTemp: () => fs.mkdtempSync(path.join(w.fhReal, 'tmp-')),
     serverArgv: () => ['/bin/echo'], profileText: () => '(version 1)\n',
     runUiScenario: async (sc, ctx) => {

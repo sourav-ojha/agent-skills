@@ -88,6 +88,7 @@ function seams({ docker = createFakeDocker(), log = [], ready = () => true, phas
     runSandboxed: async (argv, o) => { const k = kindOf(argv); log.push([k, argv, o]); return phase(k, argv, o); },
     startSandboxed: (argv, o) => { const name = argv[1].replace('.js', ''); const g = 7001 + procs.length; const h = { pid: g, pgid: g, name, up: true, argv, o }; procs.push(h); log.push(['start', name, o]); return h; },
     recordGroup: (g) => log.push(['record', g]),
+    registerExitCleanup: (fn) => { log.push(['exitCleanup', fn]); return () => log.push(['unexit']); },
     forgetGroup: (g) => log.push(['forget', g]),
     waitReady: async (r, h) => { log.push(['ready', h.name, r]); return ready(h.name, r); },
     alive: (h) => !!h?.up,
@@ -676,4 +677,29 @@ test('m-2: sweepMarkers scans only markers under FACTORY_HOME/tmp; one elsewhere
   assert.equal(fs.existsSync(inside), false);
   assert.equal(fs.existsSync(outside), true, 'never removed');
   h2.release();
+});
+
+// Final review m-5: a verification with services registers an exit-time removal of its run's labeled containers right after the run
+// id is recorded (before any container starts), as readiness does; it is dropped once teardown confirmed nothing is left.
+test('m-5: exit-time container cleanup registered after recordRunId, before provision; dropped after a clean teardown; kept when containers remain', async (t) => {
+  const w = world(t);
+  const { s, log } = seams();
+  const spawned = [];
+  s.syncSpawn = (bin, args) => { spawned.push([bin, ...args]); return { stdout: args[0] === 'ps' ? 'aaaaaaaaaaaa\n' : '' }; };
+  const r = await VF.verifyFeature(w.args(), s);
+  assert.equal(r.verdict, 'pass');
+  const kinds = log.map((e) => e[0]);
+  assert.ok(kinds.indexOf('runId') < kinds.indexOf('exitCleanup') && kinds.indexOf('exitCleanup') < kinds.indexOf('provision'), kinds.join(','));
+  assert.ok(kinds.lastIndexOf('rm') < kinds.indexOf('unexit'), 'dropped only after the services are removed');
+  const runId = of(log, 'runId')[0][1];
+  of(log, 'exitCleanup')[0][1](); // what a SIGINT / exit would run
+  assert.deepEqual(spawned[0], ['docker', 'ps', '-aq', '--filter', `label=factory.run=${runId}`]);
+  assert.deepEqual(spawned[1], ['docker', 'rm', '-f', '-v', 'aaaaaaaaaaaa']);
+  // containers that cannot be removed: the exit cleanup stays registered (the run fails closed)
+  const w2 = world(t);
+  const b = seams();
+  b.docker.cfg.rmFails = { has: () => true, add() {} };
+  await assert.rejects(VF.verifyFeature(w2.args(), b.s));
+  assert.equal(of(b.log, 'exitCleanup').length, 1);
+  assert.equal(of(b.log, 'unexit').length, 0, 'kept: the next exit still tries');
 });

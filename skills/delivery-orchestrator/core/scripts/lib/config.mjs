@@ -302,6 +302,9 @@ export function parseConfig(raw) {
         if (Array.isArray(raw.app.seed)) { const l = strList(raw.app.seed, 'app.seed', errs, 30); if (!l.length) errs.push('app.seed: an argument list such as ["npm","run","seed"], or {"argv":[...],"env":{...}}'); else cfg.app.seed = l; }
         else { const sd = phaseCmd(raw.app.seed, 'app.seed', errs, phaseScope); if (sd) cfg.app.seed = sd; }
       }
+      // Final review m-6: services and migrate exist only on the processes path; with the legacy app.start every verification would
+      // throw at plan time (a hold per feature), so the combination is a config error here.
+      if (raw.app.start !== undefined && raw.app.start !== null) for (const k of ['services', 'migrate']) if (raw.app[k] !== undefined && raw.app[k] !== null) errs.push(`app.start and app.${k} cannot both be set; app.${k} needs app.processes (replace app.start with a processes list)`);
       if (raw.app.processes !== undefined && raw.app.processes !== null) {
         if (raw.app.start !== undefined && raw.app.start !== null) errs.push('app.start and app.processes cannot both be set; use processes for a multi-process app');
         const ps = parseProcesses(raw.app.processes, services, errs); if (ps) cfg.app.processes = ps;

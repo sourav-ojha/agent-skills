@@ -169,14 +169,16 @@ test('C13: literal ports in start argv fail; placeholders and env-read ports pas
   for (const argv of good) assert.equal(ic.literalPortIn(argv), -1, argv.join(' '));
 });
 
-test('C13: names the offending process; legacy app.start is checked; no start is a skip', async () => {
+test('C13: names the offending process; legacy app.start with services is a config error; no start is a skip', async () => {
   const procs = [{ name: 'api', start: ['node', 'server.mjs', '--port', '3000'], ready: { url: 'http://127.0.0.1:{port}/' } }];
   const r = mkRepo({ app: APP({ processes: procs }) });
   try { const o = await only(r, 'C13'); assert.equal(o.C13.status, 'fail'); assert.match(o.C13.reason, /process "api" start element 3/); assert.match(rd.fixItem('C13', o.C13).help, /PORT environment variable|\{port\}/); } finally { r.cleanup(); }
   const ok = mkRepo({ app: APP() });
   try { assert.equal((await only(ok, 'C13')).C13.status, 'pass'); } finally { ok.cleanup(); }
-  const legacy = mkRepo({ app: { services: { postgres: { image: PG, version: '17' } }, start: ['node', 'server.mjs', '-p', '3000'], base_url: 'http://localhost:3000', ready: { url: 'http://localhost:3000/', timeout_s: 5 } } });
-  try { const o = await only(legacy, 'C13'); assert.equal(o.C13.status, 'fail'); assert.match(o.C13.reason, /app\.start/); } finally { legacy.cleanup(); }
+  // final review m-6: services with the legacy app.start is now a config error (C1 fails on it; no readiness repo can be made)
+  const { parseConfig } = await import(path.join(REPO, 'skills', 'delivery-orchestrator', 'core', 'scripts', 'lib', 'config.mjs'));
+  const legacy = parseConfig({ app: { services: { postgres: { image: PG, version: '17' } }, start: ['node', 'server.mjs', '-p', '3000'], base_url: 'http://localhost:3000', ready: { url: 'http://localhost:3000/', timeout_s: 5 } } });
+  assert.ok(legacy.errors.some((e) => /app\.start and app\.services cannot both be set/.test(e)), legacy.errors.join('; '));
 });
 
 test('C14: the app reaches ready with the services and without outside credentials; everything is cleaned up', async () => {
