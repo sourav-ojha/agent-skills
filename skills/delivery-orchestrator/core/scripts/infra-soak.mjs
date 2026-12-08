@@ -26,8 +26,10 @@
 //
 // Safety: it only ever lists or removes containers and volumes labeled factory.run, and refuses to start while any factory.run
 // container already exists (another factory or test run on this machine: its FACTORY_HOME locks are not visible here, so the
-// startup sweep could not spare it). It never names another container to docker. FACTORY_HOME is a private temp dir of at most
-// 34 bytes; everything is removed in a finally (and on SIGINT/SIGTERM). Needs Docker running, the fixture's images present
+// startup sweep could not spare it). That check is made at start only: do not start a factory run or a gated Docker test while the
+// soak runs, or its sweep removes their containers. It never names another container to docker. FACTORY_HOME is a private temp dir of at most
+// 34 bytes; everything is removed in a finally, and on SIGINT/SIGTERM (the live driver is SIGKILLed first; the running
+// iteration's run ids are known as the driver announces them). Needs Docker running, the fixture's images present
 // locally (`deliver prepare`) and the macOS sandbox. Exit: 0 no leftover and every kill delivered, 1 a leftover or a kill not
 // delivered (the summary says which), 2 usage error or a precondition refused.
 import fs from 'node:fs';
@@ -259,11 +261,36 @@ function makeWorld(fixture) {
 const ipcsCount = () => { const r = spawnSync('/usr/bin/ipcs', ['-a'], { encoding: 'utf8' }); return (r.stdout || '').split('\n').filter((l) => /^[mqs]\s/.test(l)).length; };
 const lsDir = (d) => { try { return fs.readdirSync(d); } catch (e) { if (e.code === 'ENOENT') return []; throw e; } };
 
-// Runs one driver with its kill target; resolves { delivered, outcome, trace, info, stderr, ms }.
-function driveOnce(spec, env) {
+// What the signal path must know while an iteration runs: the live driver's pid and every run id it has announced so far.
+export const soakState = () => ({ current: null, runIds: new Set() });
+// driveOnce hooks that keep a soakState current: the pid from the spawn (cleared at exit), each run id as its INFO line arrives.
+export const trackDriver = (state) => ({
+  onStart: (pid) => { state.current = pid; },
+  onExit: () => { state.current = null; },
+  onRunId: (id) => { state.runIds.add(id); },
+});
+// SIGINT / SIGTERM: SIGKILL the live driver (otherwise it keeps creating containers, or spins in its kill-point block, against a
+// FACTORY_HOME that is being removed), then clean every run id seen so far, the running iteration's included. Runs once (a second
+// Ctrl-C while cleaning is ignored); exits 130 (SIGINT) or 143 (SIGTERM).
+export function makeSignalCleanup({ state, clean, exit = (c) => process.exit(c), kill = (pid, sg) => process.kill(pid, sg), err = (m) => process.stderr.write(m) }) {
+  let busy = false;
+  return (sg) => async () => {
+    if (busy) return;
+    busy = true;
+    err(`infra-soak: ${sg}: cleaning up\n`);
+    if (state.current) { try { kill(state.current, 'SIGKILL'); } catch { /* gone */ } }
+    try { await clean([...state.runIds]); } catch (e) { err(`infra-soak: cleanup: ${e.message}\n`); }
+    exit(sg === 'SIGTERM' ? 143 : 130);
+  };
+}
+
+// Runs one driver with its kill target; resolves { delivered, outcome, trace, info, stderr, ms }. hooks: onStart(pid), onRunId(id)
+// (as each INFO line arrives), onExit. argv: the child's arguments (tests give a fake driver).
+export function driveOnce(spec, env, hooks = {}, argv = [SELF, '--child-driver', JSON.stringify(spec)]) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const child = spawn(process.execPath, [SELF, '--child-driver', JSON.stringify(spec)], { env, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, argv, { env, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+    hooks.onStart?.(child.pid);
     const trace = []; const info = []; let killedAt = null; let done = null; let buf = ''; let stderr = '';
     child.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
     child.stdout.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
@@ -272,7 +299,11 @@ function driveOnce(spec, env) {
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i); buf = buf.slice(i + 1);
-        if (line.startsWith('INFO ')) { try { info.push(JSON.parse(line.slice(5))); } catch { /* ignore */ } } else if (line.startsWith('KILL ')) {
+        if (line.startsWith('INFO ')) {
+          let x = null;
+          try { x = JSON.parse(line.slice(5)); } catch { /* ignore */ }
+          if (x) { info.push(x); if (typeof x.runId === 'string') hooks.onRunId?.(x.runId); }
+        } else if (line.startsWith('KILL ')) {
           if (killedAt === null) { killedAt = line.slice(5); try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ } }
         } else if (line.startsWith('DONE ')) done = line.slice(5);
         else trace.push(line);
@@ -281,6 +312,7 @@ function driveOnce(spec, env) {
     const timer = setTimeout(() => { if (killedAt === null) { killedAt = 'timeout'; try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ } } }, CHILD_TIMEOUT_MS);
     child.on('exit', (code, signal) => {
       clearTimeout(timer);
+      hooks.onExit?.();
       const delivered = killedAt !== null && killedAt !== 'timeout' && signal === 'SIGKILL';
       const outcome = delivered ? 'killed' : killedAt === 'timeout' ? 'timeout' : done ? `done:${done}` : `exit:${code ?? signal}`;
       resolve({ delivered, outcome, killedAt, trace, info, stderr, ms: Date.now() - t0, pid: child.pid });
@@ -371,15 +403,18 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
   const w = makeWorld(fixture);
   const env = { ...dockerEnv(), FACTORY_HOME: w.fh };
   const before = { volumes: new Set(dockerSync('volume', 'ls', '-q').out), ipcs: ipcsCount() };
-  const rows = []; const allRunIds = [];
-  let current = null;
-  const onSignal = (sg) => async () => {
-    err(`infra-soak: ${sg}: cleaning up\n`);
-    try { if (current) process.kill(current, 'SIGKILL'); } catch { /* gone */ }
-    try { await forceClean({ w, runIds: allRunIds, VF }); } catch { /* best effort */ }
-    fs.rmSync(w.root, { recursive: true, force: true });
-    process.exit(130);
-  };
+  const rows = [];
+  const state = soakState(); // every run id announced so far (all iterations) and the live driver's pid
+  const onSignal = makeSignalCleanup({
+    state, err,
+    clean: async (ids) => {
+      await forceClean({ w, runIds: ids, VF });
+      // a docker client the killed driver had in flight may still create a container: one more pass after a pause
+      await new Promise((r) => setTimeout(r, 1500));
+      await forceClean({ w, runIds: ids, VF });
+      fs.rmSync(w.root, { recursive: true, force: true });
+    },
+  });
   const handlers = ['SIGINT', 'SIGTERM'].map((sg) => [sg, onSignal(sg)]);
   for (const [sg, h] of handlers) process.on(sg, h);
   log(`infra-soak: ${args.runs} runs, FACTORY_HOME ${w.fh} (${Buffer.byteLength(w.fh)} bytes)\n${HEADER}\n`);
@@ -387,9 +422,8 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
     for (let i = args.from - 1; i < args.from - 1 + args.runs; i++) {
       const target = killPlan(i);
       const spec = { fixture, fh: w.fh, clone: w.clone, sha: w.sha, feature: `FEATURE-${i + 1}`, target };
-      const d = await driveOnce(spec, env);
+      const d = await driveOnce(spec, env, trackDriver(state));
       const runIds = d.info.filter((x) => x.runId).map((x) => x.runId);
-      allRunIds.push(...runIds);
       const ports = [...new Set(d.info.filter((x) => Number.isInteger(x.port) && x.port > 0).map((x) => x.port))];
       const sw = sweepOnce({ fixture, fh: w.fh, clone: w.clone }, env);
       const leftovers = await inspectLeftovers({ w, ports, runIds, before, VF, PROC, inspectLock });
@@ -410,7 +444,7 @@ export async function main(argv, { log = (m) => process.stdout.write(m), err = (
     }
   } finally {
     for (const [sg, h] of handlers) process.off(sg, h);
-    try { await forceClean({ w, runIds: allRunIds, VF }); } catch (e) { err(`final cleanup: ${e.message}\n`); }
+    try { await forceClean({ w, runIds: [...state.runIds], VF }); } catch (e) { err(`final cleanup: ${e.message}\n`); }
     fs.rmSync(w.root, { recursive: true, force: true });
   }
   const s = summarize(rows);

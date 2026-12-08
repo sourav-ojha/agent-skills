@@ -141,3 +141,31 @@ test('the factory start sweep the soak calls is exported', () => {
   assert.equal(typeof F.dockerSweep, 'function');
   assert.equal(typeof F.verifySeamsFor, 'function');
 });
+
+// Review I-1: Ctrl-C or SIGTERM mid-iteration. The driver's pid is known from its spawn and each run id as its INFO line arrives (not
+// when the iteration ends), so the signal path kills the driver and cleans exactly the running iteration's factory.run objects.
+test('signal path: the driver pid and run ids are known while it runs; SIGINT kills it and cleans those run ids; once only; SIGTERM exits 143', async (t) => {
+  const fs = await import('node:fs'); const os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'soak-sig-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, 'driver.mjs');
+  fs.writeFileSync(fake, "import fs from 'node:fs';\nfs.writeSync(3, 'PHASE provision enter 1\\nINFO {\"runId\":\"v-soak1\"}\\nINFO {\"port\":41234}\\n');\nsetInterval(() => {}, 1000);\n");
+  const state = S.soakState();
+  const run = S.driveOnce({}, process.env, S.trackDriver(state), [fake]);
+  const t0 = Date.now();
+  while (state.runIds.size === 0) { if (Date.now() - t0 > 10000) throw new Error('no run id while the driver runs'); await new Promise((r) => setTimeout(r, 20)); }
+  assert.ok(Number.isInteger(state.current) && state.current > 1, 'the driver pid is set while it runs');
+  const cleaned = []; const codes = [];
+  const handler = S.makeSignalCleanup({ state, clean: async (ids) => { cleaned.push(ids); }, exit: (c) => codes.push(c), err: () => {} });
+  const onInt = handler('SIGINT');
+  await Promise.all([onInt(), onInt()]); // a second Ctrl-C while cleaning does nothing
+  const d = await run;
+  assert.equal(d.outcome, 'exit:SIGKILL', 'the driver was killed by the signal path');
+  assert.deepEqual(cleaned, [['v-soak1']]);
+  assert.deepEqual(codes, [130]);
+  assert.equal(state.current, null, 'cleared when the driver exits');
+  assert.deepEqual(d.info.filter((x) => x.port).map((x) => x.port), [41234]);
+  const term = S.makeSignalCleanup({ state: S.soakState(), clean: async () => {}, exit: (c) => codes.push(c), err: () => {} });
+  await term('SIGTERM')();
+  assert.deepEqual(codes, [130, 143]);
+});
