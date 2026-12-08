@@ -35,6 +35,7 @@ Order follows dependencies: nothing relies on a later phase. Autonomy levels are
 | 0 | Foundations | Detailed | Everything |
 | 1a | Verification gate: driver, isolation, API checks | Detailed | Trustworthy merges for API work; gates `--merge-t3` |
 | 1b | Verification gate: UI evaluator ([spec](specs/phase-1b-ui-evaluator.md), [plan](../superpowers/plans/2026-11-28-ui-evaluator.md); not built) | Detailed | Trustworthy merges for UI work |
+| 1c | Verification gate: services (Postgres, Redis), migrations, several processes ([spec](specs/phase-1c-infra-sandbox.md); built, exit open) | Detailed | Trustworthy merges for apps with a database |
 | 2 | Run control (minimal) | Detailed | Long unattended runs (L0, L1) |
 | 3 | Lean test gate | Outline | Fewer, stronger tests |
 | 4 | Efficiency | Outline | Lower tokens per merged PR |
@@ -56,6 +57,14 @@ Spec: [specs/phase-1-verification-gate.md](specs/phase-1-verification-gate.md). 
 
 A non-LLM factory driver runs builder, scenario author and evaluator as separate sessions under an explicit trust model. Hidden scenarios live outside the repo. API scenarios run as executable checks by the driver (1a); a fresh-context LLM evaluator drives UI scenarios (1b). Anti-gaming checks on the diff, verdicts bound to the merged commit and enforced by a `factory/verified` status, and a seeded benchmark (fixture app; stub, wrong-behaviour, edge, test-edit and isolation cases).
 Exit: the spec's 1a and 1b criteria (1a requires every held-out API bad case caught; 1b at least 90% for UI).
+
+### Phase 1c — Services and several processes
+
+Status: built on `feat/1c-infra-sandbox` (Docker provider; the native fallback, Slice E, is not built). **Exit still open:** criteria 1, 3 and 4 (fixture) are met, but two runs are pending. The model-backed bench (held-out api scenarios authored by a model, and the ui bench within its Wilson interval) has not run, and neither has the OffenFlow `dev` dry run. Both need the user's go-ahead (model spend; OffenFlow config). Record: [spikes/infra-exit-2026-12-08.md](spikes/infra-exit-2026-12-08.md).
+
+Spec: [specs/phase-1c-infra-sandbox.md](specs/phase-1c-infra-sandbox.md) (its "Deviations (implementation)" section lists where the code differs).
+
+Each verification provisions its own Postgres and Redis containers (pinned by digest, version checked), migrates twice, snapshots a template, and per scenario run clones the database, restarts Redis, seeds, and starts every app process in its own sandbox. Crash cleanup covers containers, process groups and run temps. Readiness C11 to C14.
 
 ### Phase 2 — Run control (minimal)
 

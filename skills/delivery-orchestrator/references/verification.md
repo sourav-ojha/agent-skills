@@ -262,14 +262,127 @@ Started by the driver at `ci_passed`, for the commit CI passed (`ci_sha`), after
 
 A throw means the driver holds the feature (`hold_kind: verification`); no fix round is used.
 
-**With `app.services` (Phase 1c, migrate twice).** After setup, `app.migrate` runs in the sandbox as the database owner (network:
-the Postgres port only). A failed or timed-out first run blocks every scenario (family `setup`), like a failed setup. If it succeeds,
-**the same command runs a second time** (same sandbox profile and env) on the migrated database, before the template snapshot:
-deploys run migrations again on every release, so a migration must be safe to repeat. A second run that fails or times out is a
-**`fail` verdict**, not a hold and not a setup block: no scenario runs (each is recorded `blocked`), the verdict file carries
-`migrate_rerun: "fail"`, and the builder's brief is the one fixed line `app.migrate fails when it runs again on an already migrated
-database` (no output, exit code or timing). This is one extra migrate per verification, outside the per-scenario-run overhead that
-exit criterion 4 of the 1c spec gates. Readiness C12 checks the same on the base only; this check covers the feature branch.
+## Services, migrations and several processes (Phase 1c)
+
+Spec: `docs/factory/specs/phase-1c-infra-sandbox.md` (its "Deviations (implementation)" section lists where the code differs).
+Exit record: `docs/factory/spikes/infra-exit-2026-12-08.md`.
+
+### Config
+
+All of it is read from `.product/delivery.json` on `origin/<base>`, like every app command ([config.md](config.md)):
+- `app.services`: `postgres` and/or `redis`, each `{ image: "<name>@sha256:<64 hex>", version }` (`extensions` for postgres, from a
+  fixed allowlist). The digest is the pin. After start, the driver checks the server's version against `version`: postgres
+  `SHOW server_version`, redis `INFO server`. Every dotted component must match, so `"17"` matches 17.2. A mismatch is a
+  driver-side fault (hold `infra`).
+- `app.migrate`: `{ argv, env }`. `app.seed`: a list or `{ argv, env }`.
+- `app.processes`: 1-10 of `{ name, start, ready, env?, depends_on?, entry?, connects? }`, with exactly one `entry`.
+- `app.start` cannot be combined with `app.processes`, `app.services` or `app.migrate`: each combination is a config error.
+
+Placeholders, resolved per run by the driver:
+- `{port}`: the process's own port, only inside that process.
+- `{process.NAME.url}`: another process's URL.
+- `{postgres.owner_url}`: the database owner. Only `app.migrate` and `app.seed` get it; a runtime process never does.
+- `{postgres.app_url}` and `{redis.url}`: the non-owner app role and the Redis builder user.
+
+`{{` and `}}` are literal braces. Any other `{...}` is a config error. Every URL uses `127.0.0.1`.
+
+### Lifecycle (`verifyFeature`, multi-process path)
+
+1. Preflight: Docker reachable (otherwise hold `docker`). The lock seams must exist (`recordRunId`, `recordGroup`, `forgetGroup`);
+   without them verification refuses before anything starts.
+2. Worktree and run temp. The run temp is recorded in the lock as a marker before use (see "Crash cleanup" below).
+3. The run id `v-<hex>` is recorded in the lock, and an exit-time removal of its containers is registered. Then the services are
+   provisioned:
+   - one container each: `--pull never`, read-only, cap-drop ALL, tmpfs data, published on `127.0.0.1` only
+   - labels `factory.run=<run id>` and `factory.home=<hash of FACTORY_HOME>`
+   - then the version check, and bootstrap: roles `app_owner` and `app_user` (no superuser rights), the database, the allowed
+     extensions, and the Redis ACL user `app`
+
+   Provisioning happens before `app.setup`; setup's `registries` network denies every localhost port.
+4. `app.setup` in the sandbox, as before.
+5. `app.migrate`, as the owner, with network access to the Postgres port only.
+   - A failure or timeout makes every scenario `blocked` (family `setup`).
+   - If it succeeds, it runs a second time on the migrated database (same command, sandbox and env). A failure there is a `fail`
+     verdict: no scenario runs, the verdict carries `migrate_rerun: "fail"`, and the builder sees one fixed line, `app.migrate
+     fails when it runs again on an already migrated database`. Deploys run migrations again on every release, so a migration
+     must be safe to repeat.
+
+   This second run is one extra migrate per verification, outside the per-scenario-run overhead gate. Readiness C12 checks the
+   same on the base only.
+6. The template snapshot is taken once: superuser-owned, `datallowconn=false`, CONNECT revoked.
+7. Each scenario run (two per scenario):
+   1. Clone the database from the template and assert `pg_db_role_setting` is empty. Restart Redis: data, scripts and functions
+      are gone, and the ACL is re-applied.
+   2. Run `app.seed`.
+   3. Start each process in `depends_on` order, each in its own sandbox, and record its process group in the lock. Wait until it
+      is ready.
+   4. Run the scenario against the **entry** process: API scenarios and `ui` start URLs use the entry process's origin.
+   5. Stop the processes in reverse order and forget their groups. Run the after-phase check: no listener on any run port, on
+      either loopback, and no survivor.
+8. Teardown: the containers are removed (`rm -f -v`), then the run id's label is checked again. A container left behind is an
+   escape: no verdict is kept. Then the final checks and the verdict.
+
+### Sandbox per process
+
+| What | Binds | Connects to (localhost ports) |
+|---|---|---|
+| `app.setup` | nothing | none on localhost (`registries`: TCP 80/443 elsewhere) |
+| `app.migrate` | nothing | Postgres only |
+| `app.seed` | nothing | the configured services |
+| a process | its own `{port}` only | the processes and services in its `connects`; without `connects`, every other process and no service |
+
+The Docker daemon sockets, and ports 2375 and 2376, are always denied. Each sandboxed phase gets `TMPDIR` inside the run temp.
+
+### Faults and holds (what the operator sees)
+
+| Hold kind | When | What to do |
+|---|---|---|
+| `docker` | `app.services` is set and Docker cannot be reached | start Docker, then `deliver retry <ID>` |
+| `infra` | a driver-side service fault (a missing image, a container that never gets ready, a version mismatch, a failed admin query) on both attempts of one verification, before any builder phase touched the services | read the reason in the driver's run log (`<ID> infra fault: ...`, redacted), fix it (often `deliver prepare`), then `deliver retry <ID>` |
+| `infra_limit` | the feature already had 2 `infra` holds; the next verification does not run | fix the cause, then `deliver retry <ID>`: this resets the count |
+
+A service fault after a builder phase used the services (a clone or a restart that fails while the daemon still answers) is the
+builder's outcome: a `blocked` run, not a hold. Its reason is also logged driver-side (`<ID> service fault: ...`). No fault text
+ever reaches the builder's brief.
+
+### `deliver prepare`
+
+`docker run` never pulls. `deliver prepare` pulls the images named in the base config, by digest, and checks the digest of what it
+got. Run it once per image change. A missing image is an `infra` fault that names this command.
+
+### Crash cleanup and the startup Docker sweep
+
+- **The lock records:**
+  - each verification's run id, before any container starts
+  - each app process group, right after its spawn
+  - each run temp, as a marker
+- **At the next `factory run` start:**
+  - recorded groups are killed if their leader is still the same process
+  - every process whose `TMPDIR` or `HOME` is inside a recorded run temp is killed (markers under `<FACTORY_HOME>/tmp` only;
+    another marker is a leftover and stops the run)
+  - leftover work dirs are removed, or counted as leftovers when a process still uses them
+- **On exit or a signal,** a verification removes its own containers by run id.
+- **The startup Docker sweep** (`factory run`, after the lock, before any work) removes `factory.run` containers and dangling
+  volumes that meet all of these:
+  - their `factory.home` is this FACTORY_HOME's hash
+  - no live lock under this FACTORY_HOME records their run id (re-checked right before each removal)
+- **What the sweep never removes:**
+  - another FACTORY_HOME's objects
+  - unlabeled containers
+  - an object labeled `factory.run` without `factory.home` (an older version left it). The run refuses until a person removes it,
+    and the message gives the docker commands.
+
+  Limit: only the locks under this FACTORY_HOME are visible, so two drivers that share a FACTORY_HOME must not run their sweeps
+  across each other's repositories without their locks. That is the normal case, because the locks are per repository under the
+  same home.
+- **Probes and soak.** The threat probes, the gated real-Docker tests and the crash soak (`infra-soak.mjs`) each use their own
+  FACTORY_HOME and remove only their own containers. The soak refuses to start while any `factory.run` container exists.
+
+### Readiness
+
+C11 to C14 apply when `app.services` is configured ([readiness.md](readiness.md)). A config with `app.processes` but no
+`app.services` cannot reach level 4 today: C6 needs `app.start`, and the C6-C8 waiver applies only with services and processes
+together. That fails closed (merge refused under `readiness.min_level: 4`); it is a known gap, recorded in the spec deviations.
 
 ## Verdict file
 
