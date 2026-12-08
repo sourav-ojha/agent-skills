@@ -25,8 +25,9 @@ function fixture() {
 }
 
 test('isCredentialName', () => {
-  for (const n of ['.env', '.env.local', 'a/.env.prod', '.npmrc', 'x/id_rsa', 'id_rsa.pub', 'k.pem', 'k.key', 'a.p12', 'credentials.json']) assert.equal(isCredentialName(n), true, n);
-  for (const n of ['.env.example', 'a/.env.sample', 'src/a.js', 'README.md', 'environment.md']) assert.equal(isCredentialName(n), false, n);
+  for (const n of ['.env', '.env.local', 'a/.env.prod', '.npmrc', 'x/id_rsa', 'id_rsa.pub', 'k.pem', 'k.key', 'a.p12', 'credentials.json',
+    '.envrc', 'a/.envrc', 'prod.env', 'config/staging.env', 'AuthKey_X.p8', 'release.jks', 'app/debug.keystore', 'prod.env.bak']) assert.equal(isCredentialName(n), true, n);
+  for (const n of ['.env.example', 'a/.env.sample', 'src/a.js', 'README.md', 'environment.md', 'env.md', 'src/env.ts', 'docs/keystore.md']) assert.equal(isCredentialName(n), false, n);
 });
 
 test('readText refuses unsafe files and reads safe ones', () => {

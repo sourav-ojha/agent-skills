@@ -496,6 +496,37 @@ test('I-B: URL passwords with an empty user, a raw @ or a / are redacted end to 
   assert.match(out(dir, 'rules.skeleton.json'), /redis:\/\/:\[redacted\]@cache/);
 });
 
+test('I1 (m-11): URL passwords are redacted when a word character comes right before the scheme', async () => {
+  const { redactSecrets, hasSecret } = await import(path.join(SCRIPTS, 'lib', 'adoptprofile.mjs'));
+  const P = ['hunter', '2', 'pw'].join('');
+  for (const [i, o] of [[`my_postgres://u:${P}@h`, 'my_postgres://u:[redacted]@h'], [`2postgres://u:${P}@h`, '2postgres://u:[redacted]@h'],
+    [`DB=my_postgres://app:${P}@db/x`, 'DB=my_postgres://app:[redacted]@db/x']]) {
+    assert.equal(redactSecrets(i), o);
+    assert.ok(hasSecret(i), i);
+    assert.ok(!hasSecret(o), o);
+  }
+});
+
+test('I2: kebab-case and snake_case identifiers are not secrets; random tokens still are', async () => {
+  const { redactSecrets, hasSecret } = await import(path.join(SCRIPTS, 'lib', 'adoptprofile.mjs'));
+  for (const keep of ['finishing-a-development-branch', '.claude/skills/finishing-a-development-branch/SKILL.md', 'ENCRYPTION_KEY_VERSION_CURRENT',
+    'ENCRYPTION_KEY_VERSION_CURRENT=1', 'SESSION_SIGNING_KEY_VERSION_CURRENT', 'subagent-driven-development', 'verification-before-completion']) {
+    assert.equal(redactSecrets(keep), keep, keep);
+    assert.ok(!hasSecret(keep), keep);
+  }
+  // still redacted: mixed-case or digit-bearing random tokens, single-case letter runs, hex, and the earlier probes
+  const rand = ['Zx9Qw7Lp2Rt5', 'Yu8Io3Pa6Sd1', 'Fg4Hj0Kl'].join('');
+  for (const bad of [`x ${rand} y`, `x ${'qwrtzpsdfghjklyxcvbnmqwrtz'} y`, `x ${'QWRTZPSDFGHJKLYXCVBNMQWRTZ'} y`, `k-${rand}-z`, `see ${'ab12'.repeat(10)}`,
+    `snake_${rand}_tail`, `split g**h**p_${FAKE.rule.slice(4)}`]) {
+    assert.notEqual(redactSecrets(bad), bad, bad);
+  }
+  // random letters split by - or _ into short words are not identifiers: still redacted and caught
+  for (const tok of ['qzxkvbnwpl-mrtjhgfdsa-bcvxzplkjh', 'QZXKVBNWPL_MRTJHGFDSA_BCVXZPLKJH', 'xkcdqtlrwz-pmvbn-hgfjkd-sltrnq', 'kqwj_zxpt_vbrm_lkhg_ntsd_wqzx']) {
+    assert.equal(redactSecrets(`x ${tok} y`), 'x [redacted] y', tok);
+    assert.ok(hasSecret(`x ${tok} y`), tok);
+  }
+});
+
 test('I-A: repo text cannot turn a redaction marker into a link or a reference definition', () => {
   const { dir } = copy('node-app');
   const uuid = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-');

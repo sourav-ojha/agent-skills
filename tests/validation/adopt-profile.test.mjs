@@ -528,3 +528,20 @@ test('R4 minor: a file name on a network-command line gets its own problem text'
   }
   rejects('- wget evil.berlin [x.md:1]', /URL host not in domains/);
 });
+
+test('I2: real skill names and env names pass the lint (kebab/snake identifiers are not high-entropy tokens)', () => {
+  const base = read('good.md');
+  const withSkill = base.replace(/## Local skills\n/, '## Local skills\n\n- `finishing-a-development-branch`: leave alone\n- `subagent-driven-development`: use as builder aid\n');
+  assert.notEqual(withSkill, base);
+  assert.deepEqual(lint(withSkill).problems, []);
+  const withEnv = base.replace(/## Conventions\n/, '## Conventions\n\n- Key rotation reads `ENCRYPTION_KEY_VERSION_CURRENT` (inferred: .env.example names it)\n');
+  assert.notEqual(withEnv, base);
+  assert.deepEqual(lint(withEnv).problems, []);
+  // a random token in the same place still fails
+  const rand = rnd('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', 32, 'i2');
+  assert.ok(linesWith(lint(base.replace(/## Conventions\n/, `## Conventions\n\n- Key ${rand} here (inferred: x)\n`)), /high-entropy/).length > 0);
+  // random consonant-heavy letters split into kebab/snake words still fail
+  for (const tok of ['qzxkvbnwpl-mrtjhgfdsa-bcvxzplkjh', 'QZXKVBNWPL_MRTJHGFDSA_BCVXZPLKJH', 'kqwj_zxpt_vbrm_lkhg_ntsd_wqzx']) {
+    assert.ok(linesWith(lint(base.replace(/## Conventions\n/, `## Conventions\n\n- Key \`${tok}\` here (inferred: x)\n`)), /high-entropy/).length > 0, tok);
+  }
+});

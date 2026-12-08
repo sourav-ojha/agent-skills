@@ -86,9 +86,17 @@ const entropy = (s) => {
   for (const n of c.values()) { const p = n / s.length; h -= p * Math.log2(p); }
   return h;
 };
-// The only exemption from the entropy rule: a letters-only piece shaped like a real camelCase/PascalCase identifier (2+ humps of 2-16
-// letters). All-lowercase/all-uppercase runs and random mixed case do not have that shape and are checked like anything else.
-const identifierLike = (s) => /^[a-z]{2,16}(?:[A-Z][a-z]{1,15})+$/.test(s) || /^(?:[A-Z][a-z]{1,15}){2,}$/.test(s);
+// The only exemption from the entropy rule: a letters-only piece shaped like a real identifier: camelCase/PascalCase (2+ humps of 2-16
+// letters), or kebab-case/snake_case words of 1-16 letters, all one case, that read like words (`finishing-a-development-branch`,
+// `ENCRYPTION_KEY_VERSION_CURRENT`): at least a quarter of the letters are vowels and no word has 5 consonants in a row (`y` counts as
+// a vowel there). Random letters split by `-`/`_` (`qzxkvbnwpl-mrtjhgfdsa-...`) fail that and stay checked. Unbroken single-case runs,
+// random mixed case and anything with a digit are checked like anything else.
+const wordLike = (s) => {
+  const letters = s.replace(/[-_]/g, '');
+  return (letters.match(/[aeiou]/gi) || []).length * 4 >= letters.length && !s.split(/[-_]/).some((w) => /[bcdfghjklmnpqrstvwxz]{5}/i.test(w));
+};
+const identifierLike = (s) => /^[a-z]{2,16}(?:[A-Z][a-z]{1,15})+$/.test(s) || /^(?:[A-Z][a-z]{1,15}){2,}$/.test(s)
+  || ((/^[a-z]{1,16}(?:[-_][a-z]{1,16})+$/.test(s) || /^[A-Z]{1,16}(?:[-_][A-Z]{1,16})+$/.test(s)) && wordLike(s));
 // A single-case letters-only run of 24+ is never an ordinary word in profile prose: it is a hit whatever its entropy (a random
 // 26-letter alphabet string often stays under 4.0 bits).
 const pieceHit = (p) => p.length >= 24 && (/^(?:[a-z]+|[A-Z]+)$/.test(p) || (!identifierLike(p) && entropy(p) >= 4.0));
@@ -487,8 +495,9 @@ const TOKEN = /[A-Za-z0-9+/_.-]{24,}/g;
 // `?` or `#` in a hand-written password (`P@ss/w0rd`) is covered. Fail closed: a query `@` after the host (`u:p@h/db?x=y@z`) and
 // comma-joined URLs are redacted together. Quadratic in the worst case, so it only runs on capped lines: redactLine replaces lines
 // over 1200 characters whole, and hasSecret uses URL_CRED_CAPPED.
-const URL_CRED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S*)@(?=[^\s@]*(?:\s|$))/g;
-const URL_CRED_CAPPED = /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S{0,1200})@(?=[^\s@]{0,1200}(?:\s|$))/g;
+// No `\b` before the scheme: `my_postgres://` and `2postgres://` are found too (the scheme match then starts at the first letter).
+const URL_CRED = /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S*)@(?=[^\s@]*(?:\s|$))/g;
+const URL_CRED_CAPPED = /([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s:@/?#]{0,128}:)(\S{0,1200})@(?=[^\s@]{0,1200}(?:\s|$))/g;
 // A 64-hex run right after `sha256:` is an image digest or our own hash: public, kept.
 const isDigest = (h, off, all) => h.length === 64 && all.slice(Math.max(0, off - 7), off) === 'sha256:';
 const globalOf = (re) => new RegExp(re.source, `${re.flags.replace('g', '')}g`);
@@ -507,9 +516,12 @@ function redactLine(l) {
   s = s.replace(globalOf(UUID), REDACTED);
   const stripped = s.replace(MARKUP, '');
   const nf = s.normalize('NFKC').replace(MARKUP, '');
+  // Same split as the lint's contentChecks: the four patterns on every copy (the `_`-removed ones catch `g_h_p_...` splits); the
+  // entropy rule only on copies that keep `_` (removing it joins snake_case names into one long single-case run).
   for (const v of [stripped, stripped.replace(/_/g, ''), nf, nf.replace(/_/g, '')]) {
-    if (SECRET_PATTERNS.some(([, re]) => re.test(v)) || highEntropy(v)) return '[line redacted: possible secret]';
+    if (SECRET_PATTERNS.some(([, re]) => re.test(v))) return '[line redacted: possible secret]';
   }
+  if (highEntropy(stripped) || highEntropy(nf)) return '[line redacted: possible secret]';
   return s;
 }
 export function redactSecrets(text) {

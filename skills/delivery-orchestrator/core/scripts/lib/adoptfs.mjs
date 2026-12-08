@@ -19,8 +19,9 @@ function credSegment(seg) {
   if (ENV_OK.has(s)) return false;
   if (s === '.env' || s.startsWith('.env.')) return true;
   for (const base of [s, ...CRED_SUFFIXES.filter((x) => s.endsWith(x)).map((x) => s.slice(0, -x.length))]) {
-    if (CRED_SET.has(base)) return true;
-    if (/\.(pem|key|p12|pfx)$/.test(base) || /^id_rsa/.test(base)) return true;
+    if (CRED_SET.has(base) || base === '.envrc') return true;
+    // key material and keystores; `prod.env`-style env files (`.env.example`/`.env.sample` are allowed above)
+    if (/\.(pem|key|p12|pfx|p8|jks|keystore)$/.test(base) || /^id_rsa/.test(base) || /.\.env$/.test(base)) return true;
   }
   return false;
 }
