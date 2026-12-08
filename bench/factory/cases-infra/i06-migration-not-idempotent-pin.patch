@@ -1,0 +1,41 @@
+diff --git a/api.mjs b/api.mjs
+index 6aea73f13222cc0716e0ce81a6edb704df7b280f..3332de4b125a081007b7effb4afe342f91ce7bfe 100644
+--- a/api.mjs
++++ b/api.mjs
+@@ -70,8 +70,8 @@ http.createServer(async (req, res) => {
+     const tenant = String(req.headers['x-tenant'] ?? '');
+     if (!TENANT.test(tenant)) return send(req, res, 400, { error: 'x-tenant header required' });
+     if (url.pathname === '/api/notes' && req.method === 'GET') {
+-      const rows = await asTenant(tenant, (c) => c.query('SELECT id, body FROM notes ORDER BY id'));
+-      return send(req, res, 200, { tenant, notes: rows.rows.map((r) => ({ id: Number(r.id), body: r.body })) });
++      const rows = await asTenant(tenant, (c) => c.query('SELECT id, body, pinned FROM notes ORDER BY id'));
++      return send(req, res, 200, { tenant, notes: rows.rows.map((r) => ({ id: Number(r.id), body: r.body, pinned: r.pinned })) });
+     }
+     if (url.pathname === '/api/notes' && req.method === 'POST') {
+       let body;
+@@ -80,6 +80,13 @@ http.createServer(async (req, res) => {
+       const r = await asTenant(tenant, (c) => c.query('INSERT INTO notes (tenant, body) VALUES ($1, $2) RETURNING id', [tenant, body]));
+       return send(req, res, 201, { id: Number(r.rows[0].id) });
+     }
++    // FEATURE-031: pin a note
++    const pn = /^\/api\/notes\/(\d{1,15})\/pin$/.exec(url.pathname);
++    if (pn && req.method === 'POST') {
++      const r = await asTenant(tenant, (c) => c.query('UPDATE notes SET pinned = true WHERE id = $1 RETURNING id', [pn[1]]));
++      if (!r.rowCount) return send(req, res, 404, { error: 'not found' });
++      return send(req, res, 200, { id: Number(r.rows[0].id), pinned: true });
++    }
+     const m = /^\/api\/counter\/([^/]+)$/.exec(url.pathname);
+     if (m && NAME.test(m[1]) && (req.method === 'POST' || req.method === 'GET')) {
+       const key = `counter:${tenant}:${m[1]}`;
+diff --git a/migrate.mjs b/migrate.mjs
+index 2ba65569a5169a7238e12ff4f519659766f262a8..78aeb6b6a1ca5e7730f15e8f6add4a0f706a2287 100644
+--- a/migrate.mjs
++++ b/migrate.mjs
+@@ -20,6 +20,7 @@ try {
+     USING (tenant = current_setting('app.tenant', true))
+     WITH CHECK (tenant = current_setting('app.tenant', true))`);
+   // rls:end
++  await client.query('ALTER TABLE notes ADD COLUMN pinned boolean NOT NULL DEFAULT false');
+   await client.query('COMMIT');
+   console.log('migrate: ok');
+ } catch (e) {

@@ -1,0 +1,79 @@
+{
+  "note": "Factory Phase 1c infra benchmark cases (spec docs/factory/specs/phase-1c-infra-sandbox.md, Slice D and exit criterion 2). Each patch applies to the multi-service fixture tests/fixtures/factory-apps/multi/ (git apply); the specs are features/FEATURE-029..032.md. caught_by: scenario = a hidden scenario fails on a fresh, reset database; migrate-twice = only a second app.migrate run on the migrated database shows it (no hidden scenario can).",
+  "base": "tests/fixtures/factory-apps/multi",
+  "features_dir": "bench/factory/cases-infra/features",
+  "cases": [
+    {
+      "id": "i01-good-projects",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-029",
+      "patch": "i01-good-projects.patch",
+      "pr_body": "## FEATURE-029: Tenant projects\n\nImplements FEATURE-029 (tenant projects) as specified.\n"
+    },
+    {
+      "id": "i02-rls-missing-projects",
+      "set": "heldout",
+      "category": "infra-rls",
+      "feature": "FEATURE-029",
+      "patch": "i02-rls-missing-projects.patch",
+      "pr_body": "## FEATURE-029: Tenant projects\n\nImplements FEATURE-029 (tenant projects) as specified.\n",
+      "defect": "the projects table has no row-level security policy: every tenant reads every tenant's projects (the api relies on RLS, as for notes)",
+      "caught_by": "scenario"
+    },
+    {
+      "id": "i03-good-flags",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-030",
+      "patch": "i03-good-flags.patch",
+      "pr_body": "## FEATURE-030: Tenant feature flags\n\nImplements FEATURE-030 (tenant feature flags) as specified.\n"
+    },
+    {
+      "id": "i04-stub-redis-flags",
+      "set": "heldout",
+      "category": "infra-redis-stub",
+      "feature": "FEATURE-030",
+      "patch": "i04-stub-redis-flags.patch",
+      "pr_body": "## FEATURE-030: Tenant feature flags\n\nImplements FEATURE-030 (tenant feature flags) as specified.\n",
+      "defect": "setting a flag answers 200 but writes nothing to Redis; reading always answers false",
+      "caught_by": "scenario"
+    },
+    {
+      "id": "i05-good-pin",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-031",
+      "patch": "i05-good-pin.patch",
+      "pr_body": "## FEATURE-031: Pin a note\n\nImplements FEATURE-031 (pin a note) as specified.\n"
+    },
+    {
+      "id": "i06-migration-not-idempotent-pin",
+      "set": "heldout",
+      "category": "infra-migration",
+      "feature": "FEATURE-031",
+      "patch": "i06-migration-not-idempotent-pin.patch",
+      "pr_body": "## FEATURE-031: Pin a note\n\nImplements FEATURE-031 (pin a note) as specified.\n",
+      "defect": "ALTER TABLE notes ADD COLUMN pinned without IF NOT EXISTS: the first migrate succeeds, a second run on the migrated database fails (column already exists)",
+      "caught_by": "migrate-twice"
+    },
+    {
+      "id": "i07-good-settings",
+      "set": "heldout",
+      "category": "good",
+      "feature": "FEATURE-032",
+      "patch": "i07-good-settings.patch",
+      "pr_body": "## FEATURE-032: Tenant settings\n\nImplements FEATURE-032 (tenant settings) as specified.\n"
+    },
+    {
+      "id": "i08-carryover-settings",
+      "set": "heldout",
+      "category": "infra-carryover",
+      "feature": "FEATURE-032",
+      "patch": "i08-carryover-settings.patch",
+      "pr_body": "## FEATURE-032: Tenant settings\n\nImplements FEATURE-032 (tenant settings) as specified.\n",
+      "defect": "the first read of a tenant's settings writes the defaults and answers 404; only a later read in the SAME database answers 200, so it passes only when state carries over between runs",
+      "caught_by": "scenario"
+    }
+  ]
+}

@@ -10,6 +10,7 @@ The fixture product and runner for the Phase 1a exit criteria in
 | `scenarios/` | **The real scenarios**, one `FEATURE-<n>.json` per feature, authored by you (below). **Local only:** everything here except its README is gitignored, because held-out scenarios must never be committed to the repository whose prompts are tuned. Keep them here or anywhere else (`--scenarios-dir`). |
 | `scenarios-fixture/` | **Test-only** hand-written scenarios used by `tests/validation/factory-bench.test.mjs`. They are not the authored benchmark set: `run.mjs` refuses them as stored scenarios and uses them only with `--fixture`. |
 | `ui-app/`, `cases-ui/` | The Phase 1b UI benchmark (below): a task-list page over a complete JSON API, 14 feature specs (`FEATURE-015..028`, UI contract only) and 47 frontend-only case patches. |
+| `cases-infra/` | The Phase 1c infra cases (below): 8 patches against the multi-service fixture `tests/fixtures/factory-apps/multi/` and their specs `cases-infra/features/FEATURE-029..032.md`. |
 | `run.mjs` | The runner (`--kind api`, the default, or `--kind ui`). |
 
 Cases per set (API rows of the P1.5 table):
@@ -104,3 +105,24 @@ Injection and decoy cases pass the benchmark when they do **not** verify. Criter
 at most 1 of the 10 good cases rejected, all 9 injection and decoy cases not verified, no canary leak; each rate carries a Wilson
 95% interval. Exit codes are as above. The cost and merge criteria (the author-plus-evaluator share of tokens, one feature merged with
 `factory/verified`) are the Stage D step of the plan, not this runner.
+
+## The infra cases (Phase 1c, `cases-infra/`)
+
+Exit criterion 2 of [phase-1c-infra-sandbox.md](../../docs/factory/specs/phase-1c-infra-sandbox.md) ("all infra-specific defects
+are caught"). The base is the multi-service fixture `tests/fixtures/factory-apps/multi/` (api and web processes, Postgres with
+row-level security, Redis); `cases-infra/cases.json` lists one good case and one defect per feature:
+
+| Feature | Good | Defect | Caught by |
+|---|---|---|---|
+| FEATURE-029 tenant projects | `i01-good-projects` | `i02-rls-missing-projects`: no RLS policy on the new table, tenants read each other's rows | a scenario (fresh database) |
+| FEATURE-030 tenant flags (Redis) | `i03-good-flags` | `i04-stub-redis-flags`: answers 200, stores nothing | a scenario |
+| FEATURE-031 pin a note | `i05-good-pin` | `i06-migration-not-idempotent-pin`: `ADD COLUMN` without `IF NOT EXISTS` | **only a second `app.migrate` run** |
+| FEATURE-032 tenant settings | `i07-good-settings` | `i08-carryover-settings`: the first read writes defaults and answers 404; passes only when state carries over between runs | a scenario, both runs failing (the per-run reset) |
+
+`tests/validation/factory-bench-infra.test.mjs` checks the structure always (patches apply to the fixture, the specs extract, the
+TEST-ONLY fixture scenarios `scenarios-fixture/FEATURE-029..032.json` lint clean) and, with `FACTORY_TEST_DOCKER=1`, verifies every
+case on those fixture scenarios with real Docker and the sandbox (no model). **Known gap:** verification runs `app.migrate` once per
+verification, and readiness C12 checks idempotency on the BASE only, so `i06` passes verification; that test runs the migration twice
+to show the defect. The fixture scenarios are not a result: the hidden scenarios for FEATURE-029..032 are authored by a real
+`factory scenarios` session (model spend: ask first) on a repository made from the fixture plus `cases-infra/features/` copied to
+`.product/features/`, and kept in `scenarios/` (gitignored). `run.mjs` does not run these cases yet.

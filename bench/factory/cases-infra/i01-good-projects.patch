@@ -1,0 +1,45 @@
+diff --git a/api.mjs b/api.mjs
+index 6aea73f13222cc0716e0ce81a6edb704df7b280f..974859cafa04e325bef88111ed20cb06829c343c 100644
+--- a/api.mjs
++++ b/api.mjs
+@@ -80,6 +80,18 @@ http.createServer(async (req, res) => {
+       const r = await asTenant(tenant, (c) => c.query('INSERT INTO notes (tenant, body) VALUES ($1, $2) RETURNING id', [tenant, body]));
+       return send(req, res, 201, { id: Number(r.rows[0].id) });
+     }
++    // FEATURE-029: tenant projects (row-level security does the tenant filtering, as for notes)
++    if (url.pathname === '/api/projects' && req.method === 'GET') {
++      const rows = await asTenant(tenant, (c) => c.query('SELECT id, name FROM projects ORDER BY id'));
++      return send(req, res, 200, { tenant, projects: rows.rows.map((r) => ({ id: Number(r.id), name: r.name })) });
++    }
++    if (url.pathname === '/api/projects' && req.method === 'POST') {
++      let name;
++      try { name = JSON.parse(await readBody(req)).name; } catch { return send(req, res, 400, { error: 'invalid json' }); }
++      if (typeof name !== 'string' || !name.trim() || name.length > 100) return send(req, res, 400, { error: 'name required' });
++      const r = await asTenant(tenant, (c) => c.query('INSERT INTO projects (tenant, name) VALUES ($1, $2) RETURNING id', [tenant, name.trim()]));
++      return send(req, res, 201, { id: Number(r.rows[0].id), name: name.trim() });
++    }
+     const m = /^\/api\/counter\/([^/]+)$/.exec(url.pathname);
+     if (m && NAME.test(m[1]) && (req.method === 'POST' || req.method === 'GET')) {
+       const key = `counter:${tenant}:${m[1]}`;
+diff --git a/migrate.mjs b/migrate.mjs
+index 2ba65569a5169a7238e12ff4f519659766f262a8..90b89713ba2eaa339023733cba3c10b94179e2ac 100644
+--- a/migrate.mjs
++++ b/migrate.mjs
+@@ -20,6 +20,17 @@ try {
+     USING (tenant = current_setting('app.tenant', true))
+     WITH CHECK (tenant = current_setting('app.tenant', true))`);
+   // rls:end
++  await client.query(`CREATE TABLE IF NOT EXISTS projects (
++    id bigserial PRIMARY KEY,
++    tenant text NOT NULL,
++    name text NOT NULL
++  )`);
++  // projects: tenant-scoped by row-level security, like notes
++  await client.query('ALTER TABLE projects ENABLE ROW LEVEL SECURITY');
++  await client.query('DROP POLICY IF EXISTS projects_tenant ON projects');
++  await client.query(`CREATE POLICY projects_tenant ON projects
++    USING (tenant = current_setting('app.tenant', true))
++    WITH CHECK (tenant = current_setting('app.tenant', true))`);
+   await client.query('COMMIT');
+   console.log('migrate: ok');
+ } catch (e) {
