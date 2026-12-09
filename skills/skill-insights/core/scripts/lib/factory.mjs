@@ -66,7 +66,7 @@ export function briefGroup(s) {
 const groupKey = (s) => (s.role === 'builder' ? (briefGroup(s) ? `builder/${briefGroup(s)}` : 'builder') : s.role);
 // Records can be hand-edited (--dir mode reads the project tree): each count is clamped to [0, MAX_SAFE_INTEGER].
 const cnt = (v) => (Number.isFinite(v) && v > 0 ? Math.min(v, Number.MAX_SAFE_INTEGER) : 0);
-const recordedTokens = (s) => Math.min(Number.MAX_SAFE_INTEGER, s.tokens !== undefined ? cnt(s.tokens) : cnt(s.in) + cnt(s.out) + cnt(s.cache_create));
+const recordedTokens = (s) => Math.min(Number.MAX_SAFE_INTEGER, Number.isFinite(s.tokens) ? cnt(s.tokens) : cnt(s.in) + cnt(s.out) + cnt(s.cache_create));
 // The record's project hash and skill stamps ({name: {version, sha}}), re-validated: Task 3 refuses mixed projects and equal stamps.
 const PROJECT = /^[0-9a-f]{6,64}$/;
 const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -90,7 +90,8 @@ const sessionsOf = (r) => (Array.isArray(r?.sessions) ? r.sessions : []).filter(
 // subagents: [{entries}], folder} for every recorded id whose transcript was found (already deduped). windowTurns: usage turns of
 // transcripts whose id is in no record, {id, folder, ts, tokens, cache_read}. A row's coverage is linked / (linked + unlinked +
 // missing): unlinked turns are those inside its window in a folder where one of its ids was found (each turn goes to one feature,
-// the one that started last), missing is the recorded tokens of sessions without a transcript. An id listed by several records is
+// the one that started last), missing is the recorded tokens of sessions without a transcript plus the shortfall (recorded minus
+// linked, short_ids) of sessions whose transcript holds fewer tokens than recorded. An id listed by several records is
 // counted once, in the record that ended last; each of those rows counts it in shared_ids.
 export function attributeFeatures(records, byId, windowTurns) {
   const recs = records || [];
@@ -107,7 +108,7 @@ export function attributeFeatures(records, byId, windowTurns) {
   const folders = recs.map(() => new Set());
   const rows = recs.map((r, i) => {
     const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, verdict: r.verdict ?? null, outcome: r.outcome ?? null,
-      tokens: 0, cache_read: 0, stages: zeroStages(), fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, shared_ids: 0, coverage: null };
+      tokens: 0, cache_read: 0, stages: zeroStages(), fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, short_ids: 0, shared_ids: 0, coverage: null };
     const seen = new Set();
     for (const s of sessionsOf(r)) {
       const id = typeof s.id === 'string' && s.id ? s.id : null;
@@ -128,7 +129,11 @@ export function attributeFeatures(records, byId, windowTurns) {
         if (group === 'fix' || group === 'continue') addTo(row.fix_split, splitStages(p.entries, { subagentRole: p.sub, subagent: p.subagent }));
         for (const e of p.entries || []) if (e.usage) row.cache_read += cnt(e.usage.cacheRead);
       }
-      row.linked_tokens += total; (row.by_role_group[key] ||= []).push(total);
+      // A transcript cut short (crash, truncation) links less than the driver recorded for the session: both are in + out + cache_create
+      // of the same API usage, so the shortfall is counted as missing and coverage can only drop. More than recorded is kept as measured.
+      const short = Math.max(0, recordedTokens(s) - total);
+      if (short > 0) { row.short_ids++; row.missing_tokens += short; }
+      row.linked_tokens += total; (row.by_role_group[key] ||= []).push(total + short);
     }
     return row;
   });

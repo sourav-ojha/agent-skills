@@ -55,7 +55,15 @@ test('S2 classifyCommand: test, lint, typecheck, build or null, first match in t
   table.push(['echo lint', null], ['git commit -m "fix lint"', null], ['npm install mocha', null], ['cat test.md', null], ['echo "npm test"', null],
     ['git log --grep=jest', null], ['grep -r typecheck src', null], ['cat lint-report.txt', null], ["git commit -m 'run tests; npm test'", null],
     ['cd app && npm test', 'test'], ['CI=1 npx vitest run', 'test'], ['FOO=bar npm run lint', 'lint'], ['npm ci; npm run build', 'build'],
-    ['git status | grep x', null], ['python -m pytest', 'test'], ['ls || npx tsc -p .', 'typecheck']);
+    ['git status | grep x', null], ['python -m pytest', 'test'], ['ls || npx tsc -p .', 'typecheck'],
+    // wrappers, subshells, loops, workspace flags and local bins (fix round 2)
+    ['sudo npm test', 'test'], ['timeout 300 node --test x', 'test'], ['time npm test', 'test'], ['env CI=1 npm test', 'test'],
+    ['for f in a b; do node --test $f; done', 'test'], ['cd app && (npm run test)', 'test'], ['pnpm --filter web typecheck', 'typecheck'],
+    ['pnpm --filter web test', 'test'], ['pnpm --filter web exec vitest run', 'test'], ['pnpm -C app test', 'test'], ['npm --prefix app test', 'test'],
+    ['npm -w pkg run lint', 'lint'], ['yarn workspace web tsc', 'typecheck'], ['npx -p typescript tsc', 'typecheck'], ['./node_modules/.bin/vitest run', 'test'],
+    ['node_modules/.bin/tsc -p .', 'typecheck'], ['npm run test -- --watch=false', 'test'], ['FOO=1 npm test', 'test'], ['npm t', 'test'], ['npx playwright test', 'test'],
+    ['if true; then npm run lint; fi', 'lint'], ['{ npm run build; }', 'build'], ['nice -n 5 npm test', 'test'], ['npm run test:unit', 'test'],
+    ['grep -r "npm test"', null], ['pnpm install mocha', null], ['yarn add -D eslint', null], ['sudo cat test.md', null], ['env | grep lint', null]);
   for (const [cmd, want] of table) assert.equal(classifyCommand(cmd), want, cmd);
   assert.equal(classifyCommand(undefined), null);
 });
@@ -249,6 +257,8 @@ test('S13 M3 negative, NaN or huge recorded tokens are clamped: coverage stays w
   assert.equal(row.missing_tokens, 0); assert.equal(row.coverage, 1);
   const [big] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [S('builder', 'a', 1), S('builder', 'm', 1e308, { out: 1e308 })])], byId, []);
   assert.ok(Number.isSafeInteger(big.missing_tokens) && big.coverage > 0 && big.coverage <= 1);
+  const [fb] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [S('builder', 'm', 500, { tokens: null }), S('author', 'n', 0, { tokens: 'x', out: 7 })])], byId, []);
+  assert.equal(fb.missing_tokens, 507, 'a non-numeric tokens field falls back to in + out + cache_create');
 });
 
 test('S14 I5 rows carry the records project hash and skill stamps, validated; an unknown-role subagent is check or build', () => {
@@ -264,7 +274,8 @@ test('S14 I5 rows carry the records project hash and skill stamps, validated; an
 
 test('S15 I1 I2 symlinked or unreadable transcripts never count: they are missing, coverage only drops', () => {
   const f = fixture();
-  const base = JSON.parse(run(f, '--json').out).rows.find((x) => x.feature === 'FEATURE-1');
+  const baseRows = JSON.parse(run(f, '--json').out).rows;
+  const base = baseRows.find((x) => x.feature === 'FEATURE-1'); const base2 = baseRows.find((x) => x.feature === 'FEATURE-2');
   const outside = path.join(f.root, 'outside'); fs.mkdirSync(outside);
   fs.writeFileSync(path.join(outside, 'agent-x.jsonl'), jl([asst('o1', 8, U(123456))]));
   fs.writeFileSync(path.join(outside, 'lnk.jsonl'), jl([asst('o2', 9, U(234567))]));
@@ -275,18 +286,30 @@ test('S15 I1 I2 symlinked or unreadable transcripts never count: they are missin
   fs.writeFileSync(path.join(one, 'garbage.jsonl'), 'not json {{{\n\u0000\u0001\u0002\n');
   fs.mkdirSync(path.join(one, 'subonly', 'subagents'), { recursive: true });
   fs.writeFileSync(path.join(one, 'subonly', 'subagents', 'agent-s.jsonl'), jl([asst('so1', 9, U(5))]));
+  // I-B: links under ids that ARE found (FEATURE-2's a and d): a symlinked agent file in a real subagents folder, a symlinked subagents folder.
+  fs.symlinkSync(path.join(outside, 'agent-x.jsonl'), path.join(one, 'a', 'subagents', 'agent-evil.jsonl'));
+  fs.mkdirSync(path.join(one, 'd')); fs.symlinkSync(outside, path.join(one, 'd', 'subagents'));
+  // I-C: usage lines that count no tokens, and a transcript cut after its first turn (6 of 900 recorded tokens).
+  fs.writeFileSync(path.join(one, 'zero.jsonl'), jl([asst('zz1', 9, U(0, 0, 0, 0))]));
+  fs.writeFileSync(path.join(one, 'nousage.jsonl'), jl([{ type: 'assistant', timestamp: T(9), message: { id: 'nu1', usage: {}, content: [] } }]));
+  fs.writeFileSync(path.join(one, 'cronly.jsonl'), jl([asst('cr1', 9, U(0, 0, 0, 5000))]));
+  fs.writeFileSync(path.join(one, 'trunc.jsonl'), jl([asst('tr1', 9, U(6))]) + '{"type":"assistant","timestamp":"2026-12-09T10:1');
   const recFile = path.join(f.fh, 'records', 'o__r.jsonl');
   const recs = fs.readFileSync(recFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  for (const id of ['gone', 'lnk', 'empty', 'garbage', 'subonly']) recs[0].sessions.push(S('builder', id, 900, { brief: 'build' }));
+  for (const id of ['gone', 'lnk', 'empty', 'garbage', 'subonly', 'zero', 'nousage', 'cronly', 'trunc']) recs[0].sessions.push(S('builder', id, 900, { brief: 'build' }));
   fs.writeFileSync(recFile, jl(recs));
   const r = run(f, '--json');
   assert.equal(r.code, 0, r.err);
-  const row = JSON.parse(r.out).rows.find((x) => x.feature === 'FEATURE-1');
-  assert.equal(row.linked_tokens, base.linked_tokens, 'nothing linked from a symlink, an empty, a garbage or a subagent-only transcript');
+  const rows = JSON.parse(r.out).rows;
+  const row = rows.find((x) => x.feature === 'FEATURE-1'); const row2 = rows.find((x) => x.feature === 'FEATURE-2');
+  assert.equal(row.linked_tokens, base.linked_tokens + 6, 'nothing linked from a symlink, an empty, garbage, zero-token or subagent-only transcript; trunc links its 6');
   assert.equal(row.unlinked_tokens, base.unlinked_tokens);
-  assert.equal(row.missing_ids, base.missing_ids + 5);
-  assert.equal(row.missing_tokens, base.missing_tokens + 4500);
+  assert.equal(row.missing_ids, base.missing_ids + 8);
+  assert.equal(row.short_ids, 1, 'the truncated transcript is short of its recorded tokens');
+  assert.equal(row.missing_tokens, base.missing_tokens + 8 * 900 + 894, 'the shortfall of the truncated transcript counts as missing');
   assert.ok(row.coverage < base.coverage);
+  assert.equal(row2.linked_tokens, base2.linked_tokens, 'no symlinked subagent file or folder under a found id is read');
+  assert.deepEqual(row2.stages, base2.stages);
   assert.doesNotMatch(r.out, /123456|234567/, 'tokens from outside the projects dir never appear');
 });
 

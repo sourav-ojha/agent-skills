@@ -155,13 +155,13 @@ function loadById(ids) {
     if (!names.some((e) => (e.isFile() && e.name.endsWith('.jsonl') && ids.has(e.name.slice(0, -6))) || (e.isDirectory() && ids.has(e.name)))) continue;
     const folder = hash(p.name);
     // Only real files and directories are read (Dirent and lstat types: a symlink is never followed out of the projects dir). A
-    // recorded id is found only when its main transcript has at least one usage turn; an empty, corrupt or subagent-only id stays
+    // recorded id is found only when its main transcript counts tokens (in + out + cache_create > 0); an empty, corrupt, zero-usage or subagent-only id stays
     // missing (its recorded tokens already include its subagents), so a gap can only lower coverage.
     const sessions = []; const found = new Set();
     for (const e of names) {
       if (e.isFile() && e.name.endsWith('.jsonl')) {
         const id = e.name.slice(0, -6); const s = read(path.join(dir, e.name));
-        if (s) { sessions.push({ project: folder, sessionId: id, id, entries: s.entries }); if (ids.has(id) && s.entries.some((x) => x.usage)) found.add(id); }
+        if (s) { sessions.push({ project: folder, sessionId: id, id, entries: s.entries }); if (ids.has(id) && s.entries.some((x) => x.usage && turnTokens(x.usage) > 0)) found.add(id); }
       } else if (e.isDirectory()) {
         const subDir = path.join(dir, e.name, 'subagents');
         try { if (!fs.lstatSync(subDir).isDirectory()) continue; } catch { continue; }
