@@ -8,6 +8,7 @@ const WRITERS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const fileKey = (f) => crypto.createHash('sha1').update(f).digest('hex').slice(0, 12);
 
 const num = (n) => (Number.isFinite(n) ? n : 0);
+const blockKey = (e) => e.tid ?? JSON.stringify([e.skill, e.tool, e.check, e.fileKey, e.read?.file]);
 // Same pattern the driver's run records use for a session's model; anything else is dropped.
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
 const size = (c) => (typeof c === 'string' ? c.length : JSON.stringify(c ?? '').length);
@@ -51,10 +52,16 @@ export function parseSession(text) {
         if (b.type === 'tool_result') mine.push({ ts, bytes: size(b.content), ...(b.tool_use_id ? { tid: String(b.tool_use_id) } : {}), ...(b.is_error ? { error: true } : {}) });
       }
     }
+    // One message can span several lines (one per content block, each repeating the usage), and a streamed block can repeat.
+    // Keep every distinct tool block (by tool id) and the usage once (the latest).
     if (o.type === 'assistant' && m.id) {
       const prev = byMsg.get(m.id);
-      if (prev) { prev.forEach((e) => { e.dead = true; }); }
-      byMsg.set(m.id, mine);
+      if (prev) {
+        const now = new Set(mine.filter((e) => !e.usage).map(blockKey));
+        const hasUsage = mine.some((e) => e.usage);
+        for (const e of prev) if (e.usage ? hasUsage : now.has(blockKey(e))) e.dead = true;
+        byMsg.set(m.id, [...prev.filter((e) => !e.dead), ...mine]);
+      } else byMsg.set(m.id, mine);
     }
     entries.push(...mine);
   }

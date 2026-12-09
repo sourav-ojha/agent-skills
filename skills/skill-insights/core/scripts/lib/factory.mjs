@@ -64,7 +64,23 @@ export function briefGroup(s) {
   return FIX_BRIEFS.includes(s.brief) ? 'fix' : null;
 }
 const groupKey = (s) => (s.role === 'builder' ? (briefGroup(s) ? `builder/${briefGroup(s)}` : 'builder') : s.role);
-const recordedTokens = (s) => (Number.isFinite(s.tokens) ? Math.max(0, s.tokens) : num(s.in) + num(s.out) + num(s.cache_create));
+// Records can be hand-edited (--dir mode reads the project tree): each count is clamped to [0, MAX_SAFE_INTEGER].
+const cnt = (v) => (Number.isFinite(v) && v > 0 ? Math.min(v, Number.MAX_SAFE_INTEGER) : 0);
+const recordedTokens = (s) => Math.min(Number.MAX_SAFE_INTEGER, s.tokens !== undefined ? cnt(s.tokens) : cnt(s.in) + cnt(s.out) + cnt(s.cache_create));
+// The record's project hash and skill stamps ({name: {version, sha}}), re-validated: Task 3 refuses mixed projects and equal stamps.
+const PROJECT = /^[0-9a-f]{6,64}$/;
+const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const VERSION = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/;
+const SHA12 = /^[0-9a-f]{12}$/;
+function stamps(v) {
+  const out = {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  for (const [name, st] of Object.entries(v).slice(0, 20)) {
+    if (!SKILL_NAME.test(name) || !st || typeof st !== 'object' || typeof st.sha !== 'string' || !SHA12.test(st.sha)) continue;
+    out[name] = { version: typeof st.version === 'string' && VERSION.test(st.version) ? st.version : null, sha: st.sha };
+  }
+  return out;
+}
 const zeroStages = () => Object.fromEntries(STAGES.map((k) => [k, 0]));
 const addTo = (a, b) => { for (const k of STAGES) a[k] += b[k]; };
 const sumStages = (s) => STAGES.reduce((t, k) => t + s[k], 0);
@@ -90,7 +106,7 @@ export function attributeFeatures(records, byId, windowTurns) {
   });
   const folders = recs.map(() => new Set());
   const rows = recs.map((r, i) => {
-    const row = { run: r.run ?? null, feature: r.feature ?? null, criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, verdict: r.verdict ?? null, outcome: r.outcome ?? null,
+    const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, verdict: r.verdict ?? null, outcome: r.outcome ?? null,
       tokens: 0, cache_read: 0, stages: zeroStages(), fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, shared_ids: 0, coverage: null };
     const seen = new Set();
     for (const s of sessionsOf(r)) {
@@ -106,11 +122,11 @@ export function attributeFeatures(records, byId, windowTurns) {
       folders[i].add(t.folder);
       const group = s.role === 'builder' ? briefGroup(s) : null;
       let total = 0;
-      for (const p of [{ entries: t.entries, sub: null }, ...(Array.isArray(t.subagents) ? t.subagents : []).map((x) => ({ entries: x.entries, sub: subagentRole(x.entries) }))]) {
-        const st = sessionStages(p.entries, { role: s.role, group, subagentRole: p.sub });
+      for (const p of [{ entries: t.entries, sub: null, subagent: false }, ...(Array.isArray(t.subagents) ? t.subagents : []).map((x) => ({ entries: x.entries, sub: subagentRole(x.entries), subagent: true }))]) {
+        const st = sessionStages(p.entries, { role: s.role, group, subagentRole: p.sub, subagent: p.subagent });
         addTo(row.stages, st); total += sumStages(st);
-        if (group === 'fix' || group === 'continue') addTo(row.fix_split, splitStages(p.entries, { subagentRole: p.sub }));
-        for (const e of p.entries || []) if (e.usage) row.cache_read += num(e.usage.cacheRead);
+        if (group === 'fix' || group === 'continue') addTo(row.fix_split, splitStages(p.entries, { subagentRole: p.sub, subagent: p.subagent }));
+        for (const e of p.entries || []) if (e.usage) row.cache_read += cnt(e.usage.cacheRead);
       }
       row.linked_tokens += total; (row.by_role_group[key] ||= []).push(total);
     }
@@ -121,10 +137,11 @@ export function attributeFeatures(records, byId, windowTurns) {
     if (owner.has(w.id)) continue;
     let best = -1;
     recs.forEach((_, i) => { const [a, b] = wins[i]; if (folders[i].has(w.folder) && w.ts >= a && w.ts <= b && (best < 0 || a > wins[best][0])) best = i; });
-    if (best >= 0) rows[best].unlinked_tokens += num(w.tokens);
+    if (best >= 0) rows[best].unlinked_tokens += cnt(w.tokens);
   }
   for (const row of rows) {
-    row.tokens = row.linked_tokens + row.missing_tokens;
+    row.missing_tokens = Math.min(Number.MAX_SAFE_INTEGER, row.missing_tokens);
+    row.tokens = Math.min(Number.MAX_SAFE_INTEGER, row.linked_tokens + row.missing_tokens);
     const d = row.linked_tokens + row.unlinked_tokens + row.missing_tokens;
     row.coverage = d > 0 ? row.linked_tokens / d : null;
   }

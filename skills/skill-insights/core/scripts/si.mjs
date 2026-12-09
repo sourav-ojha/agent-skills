@@ -154,17 +154,22 @@ function loadById(ids) {
     let names; try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     if (!names.some((e) => (e.isFile() && e.name.endsWith('.jsonl') && ids.has(e.name.slice(0, -6))) || (e.isDirectory() && ids.has(e.name)))) continue;
     const folder = hash(p.name);
+    // Only real files and directories are read (Dirent and lstat types: a symlink is never followed out of the projects dir). A
+    // recorded id is found only when its main transcript has at least one usage turn; an empty, corrupt or subagent-only id stays
+    // missing (its recorded tokens already include its subagents), so a gap can only lower coverage.
     const sessions = []; const found = new Set();
     for (const e of names) {
       if (e.isFile() && e.name.endsWith('.jsonl')) {
         const id = e.name.slice(0, -6); const s = read(path.join(dir, e.name));
-        if (s) { sessions.push({ project: folder, sessionId: id, id, entries: s.entries }); if (ids.has(id)) found.add(id); }
+        if (s) { sessions.push({ project: folder, sessionId: id, id, entries: s.entries }); if (ids.has(id) && s.entries.some((x) => x.usage)) found.add(id); }
       } else if (e.isDirectory()) {
-        let subs; try { subs = fs.readdirSync(path.join(dir, e.name, 'subagents'), { withFileTypes: true }); } catch { continue; }
+        const subDir = path.join(dir, e.name, 'subagents');
+        try { if (!fs.lstatSync(subDir).isDirectory()) continue; } catch { continue; }
+        let subs; try { subs = fs.readdirSync(subDir, { withFileTypes: true }); } catch { continue; }
         for (const f of subs) {
           if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
-          const s = read(path.join(dir, e.name, 'subagents', f.name));
-          if (s) { sessions.push({ project: folder, sessionId: `${e.name}/${f.name}`, id: e.name, sub: true, entries: s.entries }); if (ids.has(e.name)) found.add(e.name); }
+          const s = read(path.join(subDir, f.name));
+          if (s) sessions.push({ project: folder, sessionId: `${e.name}/${f.name}`, id: e.name, sub: true, entries: s.entries });
         }
       }
     }
@@ -172,6 +177,7 @@ function loadById(ids) {
     for (const id of found) if (!byId.has(id)) byId.set(id, { entries: [], subagents: [], folder });
     for (const s of dedupeSessions(sessions)) {
       if (ids.has(s.id)) {
+        if (!found.has(s.id)) continue;
         const t = byId.get(s.id);
         if (s.sub) t.subagents.push({ entries: s.entries }); else t.entries = t.entries.concat(s.entries);
       } else for (const e of s.entries) if (e.usage) windowTurns.push({ id: s.id, folder, ts: e.ts, tokens: turnTokens(e.usage), cache_read: e.usage.cacheRead });
@@ -223,7 +229,10 @@ async function runsFactory() {
   let authorNote = null;
   let readAuthorSessions = null;
   if (opt.repo !== undefined) {
-    try { ({ readAuthorSessions } = await import(new URL('../../../delivery-orchestrator/core/scripts/lib/usage.mjs', import.meta.url))); } catch { authorNote = 'author sessions not joined: the delivery-orchestrator skill is not installed beside skill-insights'; }
+    try { ({ readAuthorSessions } = await import(new URL('../../../delivery-orchestrator/core/scripts/lib/usage.mjs', import.meta.url))); } catch (e) {
+      authorNote = e?.code === 'ERR_MODULE_NOT_FOUND' ? 'author sessions not joined: the delivery-orchestrator skill is not installed beside skill-insights' : 'author sessions not joined: the delivery-orchestrator usage reader failed to load';
+    }
+    if (typeof readAuthorSessions !== 'function') { readAuthorSessions = null; authorNote ||= 'author sessions not joined: the delivery-orchestrator usage reader has no readAuthorSessions'; }
   }
   const key = opt.repo !== undefined ? String(opt.repo).replace(/\//g, '__') : null;
   const attrRecs = records.map((r) => ({ ...r, sessions: [...(Array.isArray(r.sessions) ? r.sessions : []), ...(readAuthorSessions && typeof r.feature === 'string' ? readAuthorSessions(fh, key, r.feature).map((a) => ({ role: 'author', id: a.id, tokens: a.tokens })) : [])] }));
@@ -256,7 +265,8 @@ async function runsFactory() {
 }
 
 if (cmd === 'export') { exportBundle(); process.exit(0); }
-if (cmd === 'runs-factory') { await runsFactory(); process.exit(0); }
+// Exit only after stdout has drained: a pipe on macOS is asynchronous, and process.exit would cut a large --json at 64 KiB.
+if (cmd === 'runs-factory') { await runsFactory(); await new Promise((r) => process.stdout.write('', r)); process.exit(0); }
 const sessions = host === 'antigravity' ? await loadAgySessions() : loadSessions();
 if (!sessions.length) { console.log('no sessions found (0 sessions in range)'); process.exit(0); }
 

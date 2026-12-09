@@ -51,6 +51,11 @@ test('S2 classifyCommand: test, lint, typecheck, build or null, first match in t
   const table = [['node --test x', 'test'], ['npx vitest', 'test'], ['npm run lint', 'lint'], ['npx tsc --noEmit', 'typecheck'], ['git status', null],
     ['pnpm test', 'test'], ['yarn run test', 'test'], ['pytest -q', 'test'], ['go test ./...', 'test'], ['cargo test', 'test'], ['node scripts/run-tests.mjs quick', 'test'],
     ['npm run typecheck', 'typecheck'], ['npx eslint .', 'lint'], ['npm run build', 'build'], ['ls', null], ['', null]];
+  // Only a command position counts: start of a shell segment (after ; && || |), after env assignments or npx; quoted text never.
+  table.push(['echo lint', null], ['git commit -m "fix lint"', null], ['npm install mocha', null], ['cat test.md', null], ['echo "npm test"', null],
+    ['git log --grep=jest', null], ['grep -r typecheck src', null], ['cat lint-report.txt', null], ["git commit -m 'run tests; npm test'", null],
+    ['cd app && npm test', 'test'], ['CI=1 npx vitest run', 'test'], ['FOO=bar npm run lint', 'lint'], ['npm ci; npm run build', 'build'],
+    ['git status | grep x', null], ['python -m pytest', 'test'], ['ls || npx tsc -p .', 'typecheck']);
   for (const [cmd, want] of table) assert.equal(classifyCommand(cmd), want, cmd);
   assert.equal(classifyCommand(undefined), null);
 });
@@ -72,7 +77,8 @@ test('S4 subagents take the stage of the implementer role file they read, else t
   assert.deepEqual(sessionStages(qa, { role: 'builder', group: 'build', subagentRole: 'qa' }), st({ test: 70 }));
   for (const r of ['security', 'database']) assert.deepEqual(sessionStages(rev, { role: 'builder', group: 'build', subagentRole: r }), st({ review: 70 }), r);
   for (const r of ['architect', 'software-engineer']) assert.deepEqual(sessionStages(rev, { role: 'builder', group: 'build', subagentRole: r }), st({ build: 70 }), r);
-  assert.deepEqual(sessionStages(none, { role: 'builder', group: 'build', subagentRole: null }), st({ orient: 10, test: 0, check: 20, build: 40 }));
+  assert.deepEqual(sessionStages(none, { role: 'builder', group: 'build', subagentRole: null }), st({ orient: 10, check: 20, build: 40 }), 'main thread');
+  assert.deepEqual(sessionStages(none, { role: 'builder', group: 'build', subagentRole: null, subagent: true }), st({ check: 20, build: 50 }), 'orient is main-thread only');
   assert.deepEqual(sessionStages(rev, { role: 'builder', group: 'fix', subagentRole: 'reviewer' }), st({ fix: 70 }));
 });
 
@@ -89,6 +95,7 @@ test('S6 percentile is nearest rank; empty is null', () => {
   assert.equal(percentile(xs, 0.9), 9);
   assert.equal(percentile([...xs].reverse(), 0.5), 5);
   assert.equal(percentile([7], 0.9), 7);
+  assert.equal(percentile([1, 2, 3, 4, 5, 6], 0.9), 6, 'nearest rank (ceil), not rounding');
   assert.equal(percentile([], 0.5), null);
 });
 
@@ -217,4 +224,79 @@ test('S11 CLI text: existing table, then the two stage tables and the attributio
   const written = fs.readFileSync(out, 'utf8');
   assert.equal(JSON.parse(written).rows.length, 2);
   assert.deepEqual(leaks(f, written), []);
+});
+
+// ---- fix round 1 ----
+const msgLine = (id, min, use, content) => ({ type: 'assistant', timestamp: T(min), message: { id, model: 'claude-sonnet-5', usage: use, content } });
+
+test('S12 I3 a message split over several lines keeps every tool block and its usage once', () => {
+  const e = entries([
+    msgLine('x1', 1, U(100), [tu('Bash', { command: 'npm test' }, 't1')]), msgLine('x1', 1, U(100), [tu('Read', { file_path: FILE('a') }, 't2')]),
+    msgLine('x2', 2, U(200), [tu('Edit', { file_path: FILE('a'), old_string: 'a', new_string: 'b' }, 't3')]), msgLine('x2', 2, U(200), [{ type: 'text', text: 'SECRET TEXT' }]),
+    msgLine('x3', 3, U(400), [tu('Read', { file_path: FILE('b') }, 't4')]),
+  ]);
+  assert.deepEqual(e.filter((x) => x.tool).map((x) => x.tool), ['Bash', 'Read', 'Edit', 'Read']);
+  assert.equal(e.filter((x) => x.usage).length, 3, 'usage once per message');
+  assert.deepEqual(splitStages(e), st({ check: 100, build: 600 }), 'the Bash on a non-last line still makes the turn check; the Edit sets the first write');
+  // a streamed repeat of the same block (same tool id) is still one entry
+  const r = entries([msgLine('y', 1, U(5), [tu('Read', { file_path: FILE('a') }, 'r1')]), msgLine('y', 1, U(5), [tu('Read', { file_path: FILE('a') }, 'r1')])]);
+  assert.equal(r.filter((x) => x.tool).length, 1);
+});
+
+test('S13 M3 negative, NaN or huge recorded tokens are clamped: coverage stays within [0, 1]', () => {
+  const byId = new Map([['a', { entries: entries(builderLines('a')), subagents: [], folder: 'F1' }]]);
+  const [row] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [S('builder', 'a', 1), S('builder', 'm', -90, { out: Number.NaN }), S('author', 'n', 0, { tokens: -5 })])], byId, []);
+  assert.equal(row.missing_tokens, 0); assert.equal(row.coverage, 1);
+  const [big] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [S('builder', 'a', 1), S('builder', 'm', 1e308, { out: 1e308 })])], byId, []);
+  assert.ok(Number.isSafeInteger(big.missing_tokens) && big.coverage > 0 && big.coverage <= 1);
+});
+
+test('S14 I5 rows carry the records project hash and skill stamps, validated; an unknown-role subagent is check or build', () => {
+  const skills = { 'delivery-orchestrator': { version: '1.2.0', sha: '0123456789ab' }, implementer: { version: '../x', sha: 'abcdefabcdef' }, 'bad/../x': { version: '1', sha: '0123456789ab' }, other: { version: '1', sha: '/Users/alice' } };
+  const byId = new Map([['a', { entries: entries(builderLines('a')), subagents: [{ entries: entries(subLines(null, 1)) }], folder: 'F1' }]]);
+  const [row] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [S('builder', 'a', 1, { brief: 'build' })], { project: 'abc123', skills })], byId, []);
+  assert.equal(row.project, 'abc123');
+  assert.deepEqual(row.skills, { 'delivery-orchestrator': { version: '1.2.0', sha: '0123456789ab' }, implementer: { version: null, sha: 'abcdefabcdef' } });
+  assert.deepEqual(row.stages, st({ orient: 300, check: 820, build: 2050 }));
+  const [bad] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [], { project: '/Users/alice/x', skills: 'x' })], byId, []);
+  assert.equal(bad.project, null); assert.deepEqual(bad.skills, {});
+});
+
+test('S15 I1 I2 symlinked or unreadable transcripts never count: they are missing, coverage only drops', () => {
+  const f = fixture();
+  const base = JSON.parse(run(f, '--json').out).rows.find((x) => x.feature === 'FEATURE-1');
+  const outside = path.join(f.root, 'outside'); fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'agent-x.jsonl'), jl([asst('o1', 8, U(123456))]));
+  fs.writeFileSync(path.join(outside, 'lnk.jsonl'), jl([asst('o2', 9, U(234567))]));
+  const one = path.join(f.projects, '-Users-alice-secretclone-one');
+  fs.mkdirSync(path.join(one, 'gone')); fs.symlinkSync(outside, path.join(one, 'gone', 'subagents')); // symlinked subagents dir
+  fs.symlinkSync(path.join(outside, 'lnk.jsonl'), path.join(one, 'lnk.jsonl')); // symlinked main transcript
+  fs.writeFileSync(path.join(one, 'empty.jsonl'), '');
+  fs.writeFileSync(path.join(one, 'garbage.jsonl'), 'not json {{{\n\u0000\u0001\u0002\n');
+  fs.mkdirSync(path.join(one, 'subonly', 'subagents'), { recursive: true });
+  fs.writeFileSync(path.join(one, 'subonly', 'subagents', 'agent-s.jsonl'), jl([asst('so1', 9, U(5))]));
+  const recFile = path.join(f.fh, 'records', 'o__r.jsonl');
+  const recs = fs.readFileSync(recFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  for (const id of ['gone', 'lnk', 'empty', 'garbage', 'subonly']) recs[0].sessions.push(S('builder', id, 900, { brief: 'build' }));
+  fs.writeFileSync(recFile, jl(recs));
+  const r = run(f, '--json');
+  assert.equal(r.code, 0, r.err);
+  const row = JSON.parse(r.out).rows.find((x) => x.feature === 'FEATURE-1');
+  assert.equal(row.linked_tokens, base.linked_tokens, 'nothing linked from a symlink, an empty, a garbage or a subagent-only transcript');
+  assert.equal(row.unlinked_tokens, base.unlinked_tokens);
+  assert.equal(row.missing_ids, base.missing_ids + 5);
+  assert.equal(row.missing_tokens, base.missing_tokens + 4500);
+  assert.ok(row.coverage < base.coverage);
+  assert.doesNotMatch(r.out, /123456|234567/, 'tokens from outside the projects dir never appear');
+});
+
+test('S16 I4 --json is complete when piped (more than 64 KiB)', () => {
+  const f = fixture();
+  const recFile = path.join(f.fh, 'records', 'o__r.jsonl');
+  const many = Array.from({ length: 300 }, (_, i) => R(`FEATURE-${i + 10}`, 'r9', 60, 70, [S('builder', `missing-${i}`, 10, { brief: 'build' })], { project: 'abc123' }));
+  fs.appendFileSync(recFile, jl(many));
+  const r = run(f, '--json');
+  assert.equal(r.code, 0, r.err);
+  assert.ok(r.out.length > 65536, `output is ${r.out.length} bytes`);
+  assert.equal(JSON.parse(r.out).rows.length, 302);
 });
