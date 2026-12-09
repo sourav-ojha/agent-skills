@@ -40,20 +40,20 @@ const mapOf = (r) => M.buildRepoMap({ git: r.git, sha: r.sha, config: CONFIG, pr
 const ch = (p, status = 'M') => ({ path: p, status });
 
 // ---- testsFor ------------------------------------------------------------------------------------------------------------------------
-test('REPO_MAP_VERSION is 2 and a map carries testsFor between tests and rules', () => {
-  assert.equal(M.REPO_MAP_VERSION, 2);
+test('REPO_MAP_VERSION is 3 and a map carries testsFor between tests and rules', () => {
+  assert.equal(M.REPO_MAP_VERSION, 3);
   const r = repoOf(test, null, APP);
   const map = mapOf(r);
   assert.deepEqual(Object.keys(map), ['version', 'base_sha', 'config_hash', 'files', 'exports', 'imports', 'dynamic', 'tests', 'testsFor', 'rules', 'omitted', 'truncated']);
 });
 
-test('testsFor: the reverse closure of every test, through the re-export barrel; a source no test reaches has an empty list', () => {
+test('testsFor: the reverse closure of every test, through the re-export barrel; a source no test reaches has no entry', () => {
   const map = mapOf(repoOf(test, null, APP));
   assert.deepEqual(map.testsFor['src/lib/format.mjs'], ['tests/format.test.mjs', 'tests/list.test.mjs']);
   assert.deepEqual(map.testsFor['src/index.mjs'], ['tests/list.test.mjs']);
   assert.deepEqual(map.testsFor['src/pages/list.mjs'], ['tests/list.test.mjs']);
   assert.deepEqual(map.testsFor['tests/list.test.mjs'], ['tests/list.test.mjs']);
-  assert.deepEqual(map.testsFor['src/dyn.mjs'], []);
+  assert.ok(!Object.hasOwn(map.testsFor, 'src/dyn.mjs'), 'a source no test reaches has no entry (M1)');
   assert.ok(!Object.hasOwn(map.testsFor, 'styles/tokens.css') && !Object.hasOwn(map.testsFor, 'package.json'), 'only parsed sources have an entry');
 });
 
@@ -155,7 +155,7 @@ test('a version 1 cache file is rebuilt, a hand-edited testsFor is rejected', (t
   fs.writeFileSync(file, M.serialiseMap({ ...rest, version: 1 }));
   const again = M.loadOrBuildRepoMap(args);
   assert.equal(again.cached, false);
-  assert.equal(again.map.version, 2);
+  assert.equal(again.map.version, 3);
   assert.deepEqual(again.map.testsFor, first.map.testsFor);
   assert.equal(fs.readFileSync(file, 'utf8'), M.serialiseMap(first.map));
   // hand edits: a test dropped from a source's list; an extra key
@@ -182,12 +182,17 @@ test('harness over cases-affected: misses 0, every case selected as expected (CL
   const out = JSON.parse(r.stdout);
   assert.equal(out.misses, 0); assert.equal(out.errors, 0);
   const by = Object.fromEntries(out.cases.map((c) => [c.id.split('-')[0], c]));
-  assert.deepEqual(Object.keys(by).sort(), ['a01', 'a02', 'a03', 'a04', 'a05', 'a06', 'a07', 'a08']);
+  assert.deepEqual(Object.keys(by).sort(), ['a01', 'a02', 'a03', 'a04', 'a05', 'a06', 'a07', 'a08', 'a09', 'a10', 'a11']);
   assert.equal(by.a01.all, false);
   assert.deepEqual(by.a01.tests, ['tests/detail.test.mjs', 'tests/format.test.mjs', 'tests/list.test.mjs']);
   assert.ok(by.a01.failing.length >= 1, 'the a01 change really breaks tests, so selection is exercised');
   assert.equal(by.a06.all, false); assert.deepEqual(by.a06.tests, ['tests/list.test.mjs']);
-  for (const k of ['a02', 'a03', 'a04', 'a05', 'a07', 'a08']) assert.equal(by[k].all, true, k);
+  for (const k of ['a02', 'a03', 'a04', 'a05', 'a07', 'a08', 'a09', 'a10', 'a11']) assert.equal(by[k].all, true, k);
+  // M3: the `all` answer was needed: a test outside the static graph really fails
+  for (const k of ['a09', 'a10', 'a11']) assert.ok(by[k].failing.length >= 1, `${k} breaks a test`);
+  assert.deepEqual(by.a10.failing, ['tests/dyn.test.mjs']);
+  assert.deepEqual(by.a11.failing, ['tests/tokens.test.mjs']);
+  assert.equal(by.a09.base_failing.length, 0);
   const text = spawnSync(process.execPath, [AFFECTED_CLI, '--cases', 'cases-affected'], { encoding: 'utf8', timeout: 240000 });
   assert.match(text.stdout, /^misses: 0$/m);
 });
@@ -208,7 +213,7 @@ test('harness: a test that reads a source through a computed path is a miss (mis
   fs.writeFileSync(path.join(app, 'package.json'), '{ "name": "miss-app", "private": true, "type": "module" }\n');
   fs.writeFileSync(path.join(app, 'src', 'data.mjs'), "export const VALUE = 'one';\n");
   fs.writeFileSync(path.join(app, 'tests', 'imports.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { VALUE } from '../src/data.mjs';\n\ntest('has a value', () => { assert.ok(VALUE); });\n");
-  fs.writeFileSync(path.join(app, 'tests', '-reads.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n\nconst parts = ['..', 'src', 'da' + 'ta.mjs'];\ntest('reads the source text', () => { assert.match(fs.readFileSync(new URL(parts.join('/'), import.meta.url), 'utf8'), /'one'/); });\n");
+  fs.writeFileSync(path.join(app, 'tests', '-reads.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\n\nconst parts = ['src', 'da' + 'ta.mjs'];\ntest('reads the source text', () => { assert.match(fs.readFileSync(parts.join('/'), 'utf8'), /'one'/); });\n");
   const cases = path.join(root, 'cases'); fs.mkdirSync(cases);
   const edit = path.join(root, 'edit'); fs.cpSync(app, edit, { recursive: true });
   sh(root, ['init', '-q', '-b', 'main', edit]); sh(edit, ['add', '-A']); sh(edit, ['commit', '-q', '-m', 'base']);
@@ -240,4 +245,131 @@ test('harness: a case whose patch does not apply is an error (exit 1), and temp 
   assert.match(cli.stdout, /^errors: 1$/m);
   const after = fs.readdirSync(fs.realpathSync(process.env.TMPDIR || '/tmp')).filter((n) => n.startsWith('affected-run-')).length;
   assert.ok(after <= before, 'no leftover affected-run-* directories');
+});
+
+// ---- fail closed on every dependency the parser cannot resolve (review I1) -----------------------------------------------------------------
+const PKG = '{ "name": "probe-app", "type": "module", "imports": { "#data": "./src/data.mjs" }, "exports": { "./data": "./src/data.mjs" }, "dependencies": { "left-pad": "1.0.0", "@acme/lib": "workspace:*", "@scope/real": "2.0.0" } }\n';
+const chk = (imp) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\n${imp}\ntest('p', () => { assert.equal(VALUE, 'one'); });\n`;
+const GOOD = "import test from 'node:test';\nimport { VALUE } from '../src/data.mjs';\ntest('g', () => {});\n";
+// A probe test `p` reaches src/data.mjs in a way the static graph may not see. The selection for a change of data.mjs must either
+// answer all or include p.
+function covers(t, extra, p = 'tests/p.test.mjs') {
+  const r = repoOf(t, { 'package.json': PKG, 'src/data.mjs': "export const VALUE = 'one';\n", 'tests/good.test.mjs': GOOD, ...extra });
+  const a = M.affectedTests(mapOf(r), [ch('src/data.mjs')]);
+  return { a, ok: a.all || a.tests.includes(p) };
+}
+const UNSEEN = {
+  'query string': { 'tests/p.test.mjs': chk("import { VALUE } from '../src/data.mjs?v=1';") },
+  'hash specifier': { 'tests/p.test.mjs': chk("import { VALUE } from '../src/data.mjs#h';") },
+  'case mismatch': { 'tests/p.test.mjs': chk("import { VALUE } from '../src/Data.mjs';") },
+  'package.json imports alias': { 'tests/p.test.mjs': chk("import { VALUE } from '#data';") },
+  'package self reference': { 'tests/p.test.mjs': chk("import { VALUE } from 'probe-app/data';") },
+  'tsconfig paths alias': { 'tests/p.test.mjs': chk("import { VALUE } from '@/data';") },
+  'tilde alias': { 'tests/p.test.mjs': chk("import { VALUE } from '~/data';") },
+  'workspace package': { 'tests/p.test.mjs': chk("import { VALUE } from '@acme/lib/data';") },
+  'undeclared bare name': { 'tests/p.test.mjs': chk("import { VALUE } from 'some-hoisted-pkg';") },
+  'specifier on the line after from': { 'tests/p.test.mjs': chk("import { VALUE } from\n  '../src/data.mjs';") },
+  'line starting with a block comment': { 'tests/p.test.mjs': chk("/* eslint-disable */ import { VALUE } from '../src/data.mjs';") },
+  'createRequire': { 'tests/p.test.mjs': chk("import { createRequire } from 'node:module';\nconst load = createRequire(import.meta.url);\nconst { VALUE } = load('../src/data.mjs');") },
+  'import.meta.glob': { 'tests/p.test.mjs': chk("const mods = import.meta.glob('../src/*.mjs'); const VALUE = 'one';") },
+  'import.meta.url file read': { 'tests/p.test.mjs': chk("import fs from 'node:fs';\nconst VALUE = /'(\\w+)'/.exec(fs.readFileSync(new URL('../src/data.mjs', import.meta.url), 'utf8'))[1];") },
+  'a .vue intermediate': { 'src/comp.vue': "<script>import { VALUE } from './data.mjs';</script>\n", 'tests/p.test.mjs': chk("import { VALUE } from '../src/comp.vue';") },
+  'a relative import that resolves to nothing': { 'tests/p.test.mjs': chk("import { VALUE } from '../src/gone.mjs'; ") },
+};
+for (const [name, extra] of Object.entries(UNSEEN)) {
+  test(`fails closed: ${name}`, (t) => {
+    const { a, ok } = covers(t, extra);
+    assert.ok(ok, JSON.stringify(a));
+  });
+}
+
+test('typescript conventions: .mts/.cts are parsed, a .js specifier finds the .ts source, a .mts test is runnable', (t) => {
+  let { a } = covers(t, { 'tests/p.test.mts': chk("import { VALUE } from '../src/data.mjs';") }, 'tests/p.test.mts');
+  assert.ok(a.all || a.tests.includes('tests/p.test.mts'), JSON.stringify(a));
+  const r = repoOf(t, { 'src/data.ts': "export const VALUE = 'one';\n", 'src/util.ts': "export { VALUE } from './data.js';\n", 'tests/p.test.ts': chk("import { VALUE } from '../src/util.js';"),
+    'src/h.mts': "export { VALUE } from './data.js';\n", 'tests/q.test.mjs': chk("import { VALUE } from '../src/h.mts';") });
+  const map = mapOf(r);
+  assert.deepEqual(map.testsFor['src/data.ts'], ['tests/p.test.ts', 'tests/q.test.mjs']);
+  assert.deepEqual(map.dynamic, [], 'nothing unresolved');
+  a = M.affectedTests(map, [ch('src/data.ts')]);
+  assert.deepEqual(a, { all: false, tests: ['tests/p.test.ts', 'tests/q.test.mjs'], why: null });
+});
+
+test('plain declared dependencies, builtins and data files do not turn the selection into all', (t) => {
+  const r = repoOf(t, { 'package.json': PKG, 'src/data.mjs': "export const VALUE = 'one';\n", 'src/cfg.json': '{}\n',
+    'tests/good.test.mjs': "import fs from 'node:fs';\nimport { readFile } from 'fs/promises';\nimport pad from 'left-pad';\nimport real from '@scope/real/sub';\nimport cfg from '../src/cfg.json' with { type: 'json' };\nimport { VALUE } from '../src/data.mjs';\n" });
+  const map = mapOf(r);
+  assert.deepEqual(map.dynamic, []);
+  assert.deepEqual(M.affectedTests(map, [ch('src/data.mjs')]), { all: false, tests: ['tests/good.test.mjs'], why: null });
+});
+
+test('the unresolved-dependency flags are on the importing file (dynamic), the unparsed intermediate sends its tests to the always set', (t) => {
+  const r = repoOf(t, { 'src/data.mjs': "export const VALUE = 'one';\n", 'src/comp.vue': '<script></script>\n', 'src/x.mjs': "import '#nope';\nimport './comp.vue';\n",
+    'tests/a.test.mjs': "import '../src/x.mjs';\n", 'tests/b.test.mjs': "import '../src/comp.vue';\n", 'tests/c.test.mjs': "import '../src/data.mjs';\n" });
+  const map = mapOf(r);
+  assert.deepEqual(map.dynamic, ['src/x.mjs', 'tests/b.test.mjs']);
+  assert.deepEqual(map.testsFor['src/data.mjs'], ['tests/a.test.mjs', 'tests/b.test.mjs', 'tests/c.test.mjs']);
+});
+
+// ---- support files under tests/ (review I2) -----------------------------------------------------------------------------------------------
+test('a changed non-test-shaped support file nothing imports answers all; test-shaped and imported helpers narrow', (t) => {
+  const r = repoOf(t, { 'src/a.mjs': 'export const a = 1;\n', 'tests/setup.mjs': 'globalThis.LOCALE = "en";\n', 'tests/helpers.mjs': "export const h = 1;\n",
+    'tests/a.test.mjs': "import '../src/a.mjs';\nimport { h } from './helpers.mjs';\n", 'tests/b.test.mjs': "import '../src/a.mjs';\n" });
+  const map = mapOf(r);
+  const s = M.affectedTests(map, [ch('tests/setup.mjs')]);
+  assert.equal(s.all, true); assert.match(s.why, /support/);
+  assert.deepEqual(M.affectedTests(map, [ch('tests/a.test.mjs')]), { all: false, tests: ['tests/a.test.mjs'], why: null });
+  assert.deepEqual(M.affectedTests(map, [ch('tests/helpers.mjs')]).tests, ['tests/a.test.mjs', 'tests/helpers.mjs']);
+});
+
+// ---- the harness: environment, CLI, base failures (review I3, M4, M5, M7) -------------------------------------------------------------------
+test('harness ignores GIT_DIR/GIT_INDEX_FILE of the caller: another repository is left untouched', (t) => {
+  const victim = repoOf(t, { 'x.txt': 'x\n' });
+  const head = sh(victim.dir, ['rev-parse', 'HEAD']);
+  const before = sh(victim.dir, ['status', '--porcelain']) + sh(victim.dir, ['count-objects', '-v']);
+  const r = spawnSync(process.execPath, [AFFECTED_CLI, '--only', 'a01-format-via-barrel', '--json'], { encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, GIT_DIR: path.join(victim.dir, '.git'), GIT_WORK_TREE: victim.dir, GIT_INDEX_FILE: path.join(victim.dir, '.git', 'index') } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(sh(victim.dir, ['rev-parse', 'HEAD']), head);
+  assert.equal(sh(victim.dir, ['log', '--oneline']).split('\n').length, 1);
+  assert.equal(sh(victim.dir, ['status', '--porcelain']) + sh(victim.dir, ['count-objects', '-v']), before);
+});
+
+test('harness: the CLI runs through a symlinked path; an unknown --only id exits 2; a patch outside the cases dir is an error', (t) => {
+  const root = fs.realpathSync(tmpDir('affected-cli-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const link = path.join(root, 'link'); fs.symlinkSync(path.dirname(AFFECTED_CLI), link);
+  const viaLink = spawnSync(process.execPath, [path.join(link, 'affected.mjs'), '--only', 'a06-test-only'], { encoding: 'utf8', timeout: 120000 });
+  assert.equal(viaLink.status, 0, viaLink.stdout + viaLink.stderr);
+  assert.match(viaLink.stdout, /^misses: 0$/m);
+  const unknown = spawnSync(process.execPath, [AFFECTED_CLI, '--only', 'nope'], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(unknown.status, 2); assert.match(unknown.stderr, /nope/);
+  const cases = path.join(root, 'cases'); fs.mkdirSync(cases);
+  fs.writeFileSync(path.join(root, 'outside.patch'), 'x');
+  fs.writeFileSync(path.join(cases, 'cases.json'), JSON.stringify({ cases: [{ id: 'o01', patch: '../outside.patch' }] }));
+  const out = spawnSync(process.execPath, [AFFECTED_CLI, '--app', APP, '--cases-dir', cases], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(out.status, 1); assert.match(out.stdout, /^errors: 1$/m); assert.match(out.stdout, /outside/);
+});
+
+test('harness: tests failing at base are base_failing and never misses', (t) => {
+  const root = fs.realpathSync(tmpDir('affected-base-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, 'app'); fs.mkdirSync(path.join(app, 'src'), { recursive: true }); fs.mkdirSync(path.join(app, 'tests'));
+  fs.writeFileSync(path.join(app, 'package.json'), '{ "name": "b", "private": true, "type": "module" }\n');
+  fs.writeFileSync(path.join(app, 'src', 'a.mjs'), 'export const A = 1;\n');
+  fs.writeFileSync(path.join(app, 'tests', 'ok.test.mjs'), "import test from 'node:test';\nimport '../src/a.mjs';\ntest('ok', () => {});\n");
+  fs.writeFileSync(path.join(app, 'tests', 'red.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('red', () => { assert.equal(1, 2); });\n");
+  const cases = path.join(root, 'cases'); fs.mkdirSync(cases);
+  const edit = path.join(root, 'edit'); fs.cpSync(app, edit, { recursive: true });
+  sh(root, ['init', '-q', '-b', 'main', edit]); sh(edit, ['add', '-A']); sh(edit, ['commit', '-q', '-m', 'base']);
+  fs.writeFileSync(path.join(edit, 'src', 'a.mjs'), 'export const A = 2;\n');
+  fs.writeFileSync(path.join(cases, 'c.patch'), sh(edit, ['diff']) + '\n');
+  fs.writeFileSync(path.join(cases, 'cases.json'), JSON.stringify({ cases: [{ id: 'c01', patch: 'c.patch' }] }));
+  const res = H.runAffected({ appDir: app, casesDir: cases });
+  assert.equal(res.misses, 0);
+  assert.deepEqual(res.cases[0].base_failing, ['tests/red.test.mjs']);
+  assert.deepEqual(res.cases[0].failing, ['tests/red.test.mjs']);
+  assert.equal(res.base_failing, 1);
+  const cli = spawnSync(process.execPath, [AFFECTED_CLI, '--app', app, '--cases-dir', cases], { encoding: 'utf8', timeout: 60000 });
+  assert.equal(cli.status, 0, cli.stdout); assert.match(cli.stdout, /^base_failing: 1$/m);
 });

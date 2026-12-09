@@ -10,11 +10,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { builtinModules } from 'node:module';
 import { isTestFile, testGlobs } from './antigaming.mjs';
 import { writeJsonAtomic } from './factoryhome.mjs';
 import { HEADINGS, CITE } from './adoptprofile.mjs';
 
-export const REPO_MAP_VERSION = 2;
+export const REPO_MAP_VERSION = 3;
 export const MAP_MAX_BYTES = 1048576;
 export const MAX_PARSED = 2000;
 export const SOURCE_MAX_BYTES = 262144;
@@ -24,8 +25,13 @@ const CACHE_READ_MAX = 2 * 1024 * 1024;
 const MAX_RULES = 500;
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const KEY = /^[A-Za-z0-9_.-]{1,200}$/;
-const EXTS = ['.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx'];
-const SOURCE = /\.(?:mjs|js|cjs|ts|tsx|jsx)$/;
+const EXTS = ['.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
+const SOURCE = /\.(?:mjs|js|cjs|ts|tsx|jsx|mts|cts)$/;
+// Files a test may import that carry no code of their own (an import edge to one ends there). Any other unparsed file is code the
+// map cannot read (.vue, .svelte, ...): the importing file is dynamic and a test reaching it is in the always-run set.
+const DATA = /\.(?:json|css|scss|sass|less|svg|png|jpe?g|gif|webp|ico|txt|md|html|wasm|node|csv|ya?ml|toml)$/i;
+const BUILTINS = new Set(builtinModules);
+const TESTISH = /(?:^|[._-])(?:test|spec)\./i;
 const KEYS = ['version', 'base_sha', 'config_hash', 'files', 'exports', 'imports', 'dynamic', 'tests', 'testsFor', 'rules', 'omitted', 'truncated'];
 const byStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const uniqSorted = (xs) => [...new Set(xs)].sort(byStr);
@@ -41,15 +47,21 @@ const CALL = /(?<![\w$.])(?:import|require)\s*\(\s*([^)\n]*)/g;
 const DECL = /^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\s*\*?|class|const\s+enum|const|let|var|interface|type|enum|namespace)\s*([A-Za-z_$\u0080-￿][\w$\u0080-￿]*)/;
 const COMMENT = /^\s*(?:\/\/|\/\*|\*)/;
 
+// Constructs that load or read repository files in ways this parser cannot follow: the file is flagged dynamic.
+const OPAQUE = /\bcreateRequire\b|\bimport\.meta\.(?:glob|url|dirname|filename)\b|\b__(?:dirname|filename)\b/;
+const LEAD = /^\s*\/\*.*?\*\//;
+
 export function parseModule(text) {
-  const imports = []; const exports = []; let dynamic = false; let braces = null;
+  const imports = []; const bare = []; const exports = []; let dynamic = false; let braces = null;
   const names = (body) => {
     for (const part of body.split(',')) {
       const m = /^\s*(?:type\s+)?([^\s]+)(?:\s+as\s+([^\s]+))?\s*$/.exec(part);
       if (m) exports.push(m[2] ?? m[1]);
     }
   };
-  for (const line of String(text).split('\n')) {
+  for (const rawLine of String(text).split('\n')) {
+    let line = rawLine;
+    while (LEAD.test(line)) line = line.replace(LEAD, ''); // `/* c */ import ...` is code
     if (braces !== null) {
       const end = line.indexOf('}');
       braces += ` ${end < 0 ? line : line.slice(0, end)}`;
@@ -65,6 +77,7 @@ export function parseModule(text) {
       }
     }
     if (COMMENT.test(line)) continue;
+    if (OPAQUE.test(line) || /\bfrom\s*$/.test(line) || /^\s*import\s*$/.test(line)) dynamic = true; // a specifier on the next line, createRequire, import.meta reads
     for (const m of line.matchAll(FROM)) imports.push(m[2]);
     const side = SIDE.exec(line); if (side) imports.push(side[2]);
     for (const m of line.matchAll(CALL)) {
@@ -73,24 +86,27 @@ export function parseModule(text) {
       if (lit) imports.push(lit[2] ?? lit[1]); else dynamic = true;
     }
   }
-  return { imports: [...new Set(imports.filter((s) => REL.test(s)))], exports: [...new Set(exports.filter((n) => IDENT.test(n)))], dynamic };
+  for (let i = imports.length - 1; i >= 0; i--) if (!REL.test(imports[i])) bare.push(...imports.splice(i, 1));
+  return { imports: [...new Set(imports)], bare: [...new Set(bare)], exports: [...new Set(exports.filter((n) => IDENT.test(n)))], dynamic };
 }
 
+const JS_TO_TS = { '.js': ['.ts', '.tsx'], '.jsx': ['.tsx'], '.mjs': ['.mts'], '.cjs': ['.cts'] };
 export function resolveSpecifier(from, spec, files) {
   if (!REL.test(String(spec))) return null;
   const p = path.posix.normalize(path.posix.join(path.posix.dirname(from), spec)).replace(/\/+$/, '');
   if (!p || p === '.' || p === '..' || p.startsWith('../') || p.startsWith('/')) return null;
-  for (const c of [p, ...EXTS.map((e) => p + e), ...EXTS.map((e) => `${p}/index${e}`)]) if (files.has(c)) return c;
+  const swap = JS_TO_TS[path.posix.extname(p)] ?? []; // `./util.js` written for util.ts (TypeScript NodeNext)
+  for (const c of [p, ...swap.map((e) => p.slice(0, -path.posix.extname(p).length) + e), ...EXTS.map((e) => p + e), ...EXTS.map((e) => `${p}/index${e}`)]) if (files.has(c)) return c;
   return null;
 }
 
 // ---- affected tests ------------------------------------------------------------------------------------------------------------------
-// testsFor: for every parsed source, the sorted tests whose transitive import closure (cycles and re-export barrels included, a test
+// testsFor: for every source some test reaches, the sorted tests whose transitive import closure (cycles and re-export barrels included, a test
 // reaches itself) holds it; a test that reaches a dynamic-import file is listed under every source, since what it loads is unknown.
 // null when the lists would be too large to ever fit the map (quadratic in the worst case): the caller then drops them.
 const MAX_ENTRIES = Math.floor(MAP_MAX_BYTES / 8);
-export function computeTestsFor(files, imports, dynamic, tests, parsed) {
-  const runnable = tests.filter((t) => SOURCE.test(t) && parsed.has(t));
+export function computeTestsFor(files, imports, dynamic, tests, sources) {
+  const runnable = tests.filter((t) => sources.has(t));
   const dyn = new Set(dynamic); const lists = new Map(); const always = [];
   let entries = 0;
   for (const t of runnable) {
@@ -98,13 +114,16 @@ export function computeTestsFor(files, imports, dynamic, tests, parsed) {
     while (stack.length) {
       const f = stack.pop();
       if (dyn.has(f)) hasDyn = true;
-      for (const g of Object.hasOwn(imports, f) ? imports[f] : []) if (!seen.has(g)) { seen.add(g); stack.push(g); }
+      for (const g of Object.hasOwn(imports, f) ? imports[f] : []) {
+        if (!sources.has(g) && !DATA.test(g)) hasDyn = true; // unparsed code (.vue, ...): what it imports is unknown
+        if (!seen.has(g)) { seen.add(g); stack.push(g); }
+      }
     }
-    if (hasDyn) { always.push(t); entries += parsed.size; } else for (const f of seen) if (parsed.has(f)) { (lists.get(f) ?? lists.set(f, []).get(f)).push(t); entries++; }
+    if (hasDyn) { always.push(t); entries += sources.size; } else for (const f of seen) if (sources.has(f)) { (lists.get(f) ?? lists.set(f, []).get(f)).push(t); entries++; }
     if (entries > MAX_ENTRIES) return null;
   }
   const out = {};
-  for (const f of files) if (parsed.has(f)) out[f] = uniqSorted([...(lists.get(f) ?? []), ...always]);
+  for (const f of files) if (sources.has(f)) { const l = uniqSorted([...(lists.get(f) ?? []), ...always]); if (l.length) out[f] = l; } // no test reaches it: no entry
   return out;
 }
 
@@ -121,9 +140,12 @@ export function affectedTests(map, changed) {
   for (const c of changed) {
     if (!c || typeof c.path !== 'string' || typeof c.status !== 'string') return all('a changed file is malformed');
     if (c.status !== 'M') return all('a file was added, deleted, renamed or copied');
-    if (!Object.hasOwn(map.testsFor, c.path) || !Array.isArray(map.testsFor[c.path])) return all('a changed file is not a parsed source');
-    if (!map.testsFor[c.path].length) return all('a changed source is reached by no test');
-    for (const t of map.testsFor[c.path]) picked.add(t);
+    if (!Object.hasOwn(map.testsFor, c.path) || !Array.isArray(map.testsFor[c.path])) return all('a changed file has no testsFor entry');
+    const list = map.testsFor[c.path];
+    if (!list.length) return all('a changed source is reached by no test');
+    // a file under tests/ that nothing imports and whose name is not test-shaped is setup the runner loads (--import, setupFiles)
+    if (Array.isArray(map.tests) && map.tests.includes(c.path) && !TESTISH.test(path.posix.basename(c.path)) && list.every((t) => t === c.path)) return all('a test support file changed');
+    for (const t of list) picked.add(t);
   }
   for (const d of Array.isArray(map.dynamic) ? map.dynamic : []) {
     for (const t of Object.hasOwn(map.testsFor, d) ? map.testsFor[d] : []) if (picked.has(t)) return all('a selected test can load files dynamically');
@@ -204,10 +226,34 @@ function readBlobs(git, list, texts = new Map()) {
   return texts;
 }
 
+// Declared dependencies of the root package.json (never the package itself, never workspace/file/link ranges: those name repo files).
+function depsOf(git, listing) {
+  const e = listing.entries.find((x) => x.path === 'package.json');
+  const none = new Set();
+  if (!e || !(e.size <= SOURCE_MAX_BYTES)) return none;
+  const b = git('cat-file', 'blob', e.oid);
+  if (b.code !== 0) return none;
+  let doc; try { doc = JSON.parse(String(b.out)); } catch { return none; }
+  if (!doc || typeof doc !== 'object') return none;
+  const out = new Set();
+  for (const k of ['dependencies', 'devDependencies']) {
+    const d = doc[k];
+    if (d && typeof d === 'object' && !Array.isArray(d)) for (const [n, v] of Object.entries(d)) if (typeof v === 'string' && !/^(?:workspace|file|link|portal|patch):/.test(v) && n !== doc.name) out.add(n);
+  }
+  return out;
+}
+// A non-relative specifier is fine only as a builtin or a plain package name declared in package.json.
+function declared(spec, deps) {
+  if (spec.startsWith('node:') || BUILTINS.has(spec)) return true;
+  const m = /^(@[a-z0-9][\w.~-]*\/[a-z0-9][\w.~-]*|[a-z0-9][\w.~-]*)(?:\/.*)?$/i.exec(spec);
+  return !!m && (BUILTINS.has(m[1]) || deps.has(m[1]));
+}
+
 function assemble(git, sha, config, profile, listing) {
   const fileSet = new Set(listing.files);
-  let omitted = listing.omitted; let parsed = 0; const parsedSet = new Set();
+  let omitted = listing.omitted; let parsed = 0;
   const exports = {}; const imports = {}; const dynamic = [];
+  const deps = depsOf(git, listing);
   const wanted = listing.entries.filter((e) => SOURCE.test(e.path));
   let texts = new Map();
   for (let i = 0; i < wanted.length; i++) {
@@ -226,16 +272,27 @@ function assemble(git, sha, config, profile, listing) {
     }
     const text = texts.get(e.oid);
     if (text.includes('\0')) { omitted++; continue; }
-    parsed++; parsedSet.add(e.path);
+    parsed++;
     const p = parseModule(text);
     const ex = uniqSorted(p.exports);
     if (ex.length) exports[e.path] = ex;
-    const im = uniqSorted(p.imports.map((s) => resolveSpecifier(e.path, s, fileSet)).filter((x) => x && x !== e.path));
+    // every dependency the map cannot resolve to a file (or a declared package) makes the importing file dynamic
+    let flag = p.dynamic; const edges = [];
+    for (const spec of p.imports) {
+      const r = /[?#]/.test(spec) ? null : resolveSpecifier(e.path, spec, fileSet);
+      if (!r) { flag = true; continue; }
+      if (r === e.path) continue;
+      if (!SOURCE.test(r) && !DATA.test(r)) flag = true;
+      edges.push(r);
+    }
+    for (const spec of p.bare) if (!declared(spec, deps)) flag = true;
+    const im = uniqSorted(edges);
     if (im.length) imports[e.path] = im;
-    if (p.dynamic) dynamic.push(e.path);
+    if (flag) dynamic.push(e.path);
   }
   const dyn = uniqSorted(dynamic);
-  const testsFor = computeTestsFor(listing.files, imports, dyn, listing.tests, parsedSet);
+  // testsFor only for a fully parsed tree (some entry left out answers all anyway); null when it would be too large
+  const testsFor = omitted === 0 ? computeTestsFor(listing.files, imports, dyn, listing.tests, new Set(listing.files.filter((f) => SOURCE.test(f)))) : {};
   const map = { version: REPO_MAP_VERSION, base_sha: sha, config_hash: configHash(config), files: listing.files, exports, imports, dynamic,
     tests: listing.tests, testsFor: testsFor ?? {}, rules: rulesOf(profile, fileSet), omitted, truncated: testsFor === null };
   return fit(map);
@@ -305,12 +362,9 @@ function trusted(doc, raw, sha, config, listing) {
   for (const [f, v] of Object.entries(doc.exports)) if (!kept.has(f) || !SOURCE.test(f) || !strArr(v) || !v.length || !sortedUniq(v) || !v.every((n) => IDENT.test(n))) return false;
   for (const [f, v] of Object.entries(doc.imports)) if (!kept.has(f) || !SOURCE.test(f) || !strArr(v) || !v.length || !sortedUniq(v) || !v.every((x) => kept.has(x))) return false;
   if (!doc.testsFor || typeof doc.testsFor !== 'object' || Array.isArray(doc.testsFor)) return false;
-  const keys = Object.keys(doc.testsFor);
-  if (doc.truncated ? keys.length : !keys.every((f) => kept.has(f) && SOURCE.test(f))) return false;
-  if (!doc.truncated) {
-    const again = computeTestsFor(files, doc.imports, doc.dynamic, doc.tests, new Set(keys));
-    if (again === null || JSON.stringify(again) !== JSON.stringify(doc.testsFor)) return false;
-  }
+  // testsFor is derived: empty when truncated or when an entry was left out of the parse; otherwise recomputed from the cached edges
+  const expected = doc.truncated || doc.omitted > 0 ? {} : computeTestsFor(files, doc.imports, doc.dynamic, doc.tests, new Set(files.filter((f) => SOURCE.test(f))));
+  if (expected === null || JSON.stringify(expected) !== JSON.stringify(doc.testsFor)) return false;
   if (!Array.isArray(doc.rules) || doc.rules.length > MAX_RULES) return false;
   for (const r of doc.rules) if (!r || typeof r !== 'object' || Object.keys(r).join() !== 'section,file,line' || !HEADINGS.includes(r.section) || !kept.has(r.file) || !Number.isSafeInteger(r.line) || r.line < 1) return false;
   return true;

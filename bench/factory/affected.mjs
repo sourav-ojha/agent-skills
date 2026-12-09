@@ -9,8 +9,7 @@
 // (lib/repomap.mjs); per case the base is cloned into a fresh temp dir, the patch is applied there with `git apply`, the changed files
 // are read from `git diff --name-status -M`, and EVERY test file (the map's `tests` with a JS/TS extension) is run alone
 // (`node --test -- <file>`, with a timeout). A failing file that affectedTests did not select (when it answered all:false) is a
-// miss. Prints `misses: <n>` and `errors: <n>` (a patch that does not apply, a timeout of the harness itself or a case whose
-// `expect_all` differs); exit 1 when either is above 0. A case that times out counts as a failing test file. Everything is removed
+// miss; a file that already fails on the unpatched base is reported as base_failing and is never a miss. Prints `misses: <n>` and `errors: <n>` (a patch that does not apply or lies outside the cases dir, or a case whose `expect_all` differs); exit 1 when either is above 0. A case that times out counts as a failing test file. Everything is removed
 // at the end.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,13 +18,14 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildRepoMap, affectedTests } from '../../skills/delivery-orchestrator/core/scripts/lib/repomap.mjs';
 import { isTestFile } from '../../skills/delivery-orchestrator/core/scripts/lib/antigaming.mjs';
-import { gitSafeOpts } from '../../skills/delivery-orchestrator/core/scripts/lib/gitsafe.mjs';
+import { gitSafeOpts, gitEnv } from '../../skills/delivery-orchestrator/core/scripts/lib/gitsafe.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const SETS = { 'cases-affected': { app: 'affected-app', dir: 'cases-affected' }, cases: { app: 'app', dir: 'cases' } };
-const SOURCE = /\.(?:mjs|js|cjs|ts|tsx|jsx)$/;
+const SOURCE = /\.(?:mjs|js|cjs|ts|tsx|jsx|mts|cts)$/;
 const TEST_TIMEOUT_MS = 60000;
-const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'bench', GIT_AUTHOR_EMAIL: 'bench@example.invalid', GIT_COMMITTER_NAME: 'bench', GIT_COMMITTER_EMAIL: 'bench@example.invalid' };
+// gitEnv() drops every GIT_* variable of the caller (GIT_DIR, GIT_INDEX_FILE, ...), so the harness can only touch its own temp repos.
+const GIT_ENV = { ...gitEnv(), GIT_AUTHOR_NAME: 'bench', GIT_AUTHOR_EMAIL: 'bench@example.invalid', GIT_COMMITTER_NAME: 'bench', GIT_COMMITTER_EMAIL: 'bench@example.invalid' };
 
 function git(cwd, args, input) {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', input, env: GIT_ENV, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
@@ -44,9 +44,10 @@ function changedFiles(dir) {
   return changed;
 }
 
-// Under `node --test` the environment carries NODE_TEST_CONTEXT, which makes a nested `node --test` report success without running
-// anything; the harness must not inherit it.
-function testEnv() { const e = { ...process.env, NODE_ENV: 'test' }; delete e.NODE_TEST_CONTEXT; return e; }
+// The test children get only what `node --test` needs: no GIT_*, no NODE_OPTIONS, and not NODE_TEST_CONTEXT (under `node --test` it
+// makes a nested `node --test` report success without running anything).
+const KEEP_ENV = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM', 'SystemRoot'];
+function testEnv() { const e = { NODE_ENV: 'test' }; for (const k of KEEP_ENV) if (process.env[k] !== undefined) e[k] = process.env[k]; return e; }
 
 function runTests(dir, files) {
   const failing = [];
@@ -56,38 +57,55 @@ function runTests(dir, files) {
   }
   return failing;
 }
+const testFilesOf = (dir) => must(git(dir, ['ls-files', '-z']), 'git ls-files').split('\0').filter((p) => p && SOURCE.test(p) && isTestFile(p, [])).sort();
 
-export function runAffected({ appDir, casesDir, only = null, timeoutMs = TEST_TIMEOUT_MS } = {}) { // eslint-disable-line no-unused-vars
+// A case may name another base app (`app`: a directory next to the first app, e.g. "affected-app-dyn").
+export function runAffected({ appDir, casesDir, only = null } = {}) {
   const doc = JSON.parse(fs.readFileSync(path.join(casesDir, 'cases.json'), 'utf8'));
   const cases = (doc.cases ?? []).filter((c) => !only || only.includes(c.id));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'affected-run-'));
-  const results = []; let misses = 0; let errors = 0;
-  try {
-    const base = path.join(root, 'base');
-    fs.cpSync(appDir, base, { recursive: true });
+  const results = []; let misses = 0; let errors = 0; let baseFailing = 0;
+  const bases = new Map();
+  const baseOf = (dir) => {
+    if (bases.has(dir)) return bases.get(dir);
+    const base = path.join(root, `base-${bases.size}`);
+    fs.cpSync(dir, base, { recursive: true });
     must(git(root, ['init', '-q', '-b', 'main', base]), 'git init');
     must(git(base, ['add', '-A']), 'git add');
     must(git(base, ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base']), 'git commit');
     const sha = must(git(base, ['rev-parse', 'HEAD']), 'git rev-parse').trim();
     const map = buildRepoMap({ git: (...a) => gitSafeOpts(base, a, { verified: true }), sha, config: {}, profile: null });
+    const b = { base, map, failing: new Set(runTests(base, testFilesOf(base))) };
+    bases.set(dir, b);
+    return b;
+  };
+  try {
     for (const c of cases) {
-      const res = { id: c.id, changed: [], all: null, tests: [], why: null, failing: [], missed: [], error: null };
+      const res = { id: c.id, changed: [], all: null, tests: [], why: null, failing: [], base_failing: [], missed: [], error: null };
       results.push(res);
       const work = path.join(root, `case-${results.length}`);
       try {
+        const patch = path.resolve(casesDir, String(c.patch));
+        const rel = path.relative(path.resolve(casesDir), patch);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('the patch lies outside the cases directory');
+        let dir = appDir;
+        if (c.app !== undefined) {
+          dir = path.resolve(path.dirname(appDir), String(c.app));
+          const r2 = path.relative(path.dirname(appDir), dir);
+          if (!r2 || r2.startsWith('..') || path.isAbsolute(r2)) throw new Error('the case app lies outside the benchmark directory');
+        }
+        const { base, map, failing: atBase } = baseOf(dir);
         must(git(root, ['clone', '-q', '--no-hardlinks', base, work]), 'git clone');
-        const patch = path.resolve(casesDir, c.patch);
         must(git(work, ['apply', '--whitespace=nowarn', patch]), 'git apply');
         must(git(work, ['add', '-A']), 'git add');
         res.changed = changedFiles(work);
         const sel = affectedTests(map, res.changed);
         res.all = sel.all; res.tests = sel.tests; res.why = sel.why;
-        const present = must(git(work, ['ls-files', '-z']), 'git ls-files').split('\0').filter(Boolean);
-        // every test file of the patched tree (the map's own rule: isTestFile, JS/TS extension)
-        const testFiles = present.filter((p) => SOURCE.test(p) && isTestFile(p, [])).sort();
-        res.failing = runTests(work, testFiles);
-        if (!sel.all) res.missed = res.failing.filter((f) => !sel.tests.includes(f));
-        misses += res.missed.length;
+        const failing = runTests(work, testFilesOf(work));
+        res.failing = failing;
+        res.base_failing = failing.filter((f) => atBase.has(f));
+        if (!sel.all) res.missed = failing.filter((f) => !atBase.has(f) && !sel.tests.includes(f));
+        misses += res.missed.length; baseFailing += res.base_failing.length;
         if (typeof c.expect_all === 'boolean' && c.expect_all !== sel.all) { res.error = `expected all:${c.expect_all}, got all:${sel.all}`; errors++; }
       } catch (e) {
         res.error = String(e.message ?? e).split('\n')[0].slice(0, 300); errors++;
@@ -98,7 +116,7 @@ export function runAffected({ appDir, casesDir, only = null, timeoutMs = TEST_TI
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { cases: results, misses, errors };
+  return { cases: results, misses, errors, base_failing: baseFailing };
 }
 
 function main(argv) {
@@ -114,15 +132,24 @@ function main(argv) {
   }
   const set = SETS[opt.cases];
   if (!set && !(opt.app && opt.casesDir)) { console.error(`--cases must be one of ${Object.keys(SETS).join(', ')}`); return 2; }
-  const res = runAffected({ appDir: opt.app ?? path.join(HERE, set.app), casesDir: opt.casesDir ?? path.join(HERE, set.dir), only: opt.only });
-  if (opt.json) { console.log(JSON.stringify(res, null, 2)); return res.misses > 0 || res.errors > 0 ? 1 : 0; }
+  const appDir = opt.app ?? path.join(HERE, set.app); const casesDir = opt.casesDir ?? path.join(HERE, set.dir);
+  if (opt.only) {
+    const known = new Set((JSON.parse(fs.readFileSync(path.join(casesDir, 'cases.json'), 'utf8')).cases ?? []).map((c) => c.id));
+    const unknown = opt.only.filter((id) => !known.has(id));
+    if (unknown.length || !opt.only.length) { console.error(`unknown case id: ${unknown.join(', ') || '(none given)'}`); return 2; }
+  }
+  const res = runAffected({ appDir, casesDir, only: opt.only });
+  const code = res.misses > 0 || res.errors > 0 ? 1 : 0;
+  if (opt.json) { console.log(JSON.stringify(res, null, 2)); return code; }
   for (const c of res.cases) {
-    console.log(`${c.id}: ${c.all === null ? 'not run' : c.all ? `all (${c.why})` : `${c.tests.length} selected`}; failing ${c.failing.length}${c.missed.length ? `; MISSED ${c.missed.join(', ')}` : ''}${c.error ? `; ERROR ${c.error}` : ''}`);
+    console.log(`${c.id}: ${c.all === null ? 'not run' : c.all ? `all (${c.why})` : `${c.tests.length} selected`}; failing ${c.failing.length}${c.base_failing.length ? ` (base_failing ${c.base_failing.length})` : ''}${c.missed.length ? `; MISSED ${c.missed.join(', ')}` : ''}${c.error ? `; ERROR ${c.error}` : ''}`);
   }
   console.log(`cases: ${res.cases.length}`);
+  console.log(`base_failing: ${res.base_failing}`);
   console.log(`misses: ${res.misses}`);
   console.log(`errors: ${res.errors}`);
-  return res.misses > 0 || res.errors > 0 ? 1 : 0;
+  return code;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) process.exit(main(process.argv.slice(2)));
+const invoked = process.argv[1] && (() => { try { return pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url; } catch { return false; } })();
+if (invoked) process.exit(main(process.argv.slice(2)));
