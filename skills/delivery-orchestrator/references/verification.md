@@ -262,6 +262,16 @@ Started by the driver at `ci_passed`, for the commit CI passed (`ci_sha`), after
 
 A throw means the driver holds the feature (`hold_kind: verification`); no fix round is used.
 
+### Fix-loop outcomes
+
+| Outcome | Driver action |
+|---|---|
+| A failed verdict (or CI failure) with fix rounds left | a fix round (`symptom_fix` or `ci_fix`), counted in `fix_rounds` |
+| Rounds used up (`fix_rounds` = `limits.max_fix_rounds`) | `blocked`, as before |
+| **Convergence**: the same failure signature as the previous failure, with a fix round between them (Phase 4) | held, `hold_kind: no_progress`, no further round. The signature is driver-owned data only: the sorted cleaned CI check names, or the sorted `<scenario id>:<family word or status>` of the non-passing results (`ci:` and `verify:` signatures never match each other). The reason and the attention row name those check names or ids and words, never scenario text, agent output or logs. A retry with no fix round in between never converges. Budget shape (exit criterion 5): with `max_fix_rounds: 3` the feature is held after the build and one fix session, so a loop that repeats itself stops at two builder sessions (for 300k-token sessions, 600k of a 3M `budgets.feature.tokens`, below 60%) rather than spending up to the round cap. `deliver retry` releases it and empties `fail_sigs`; the rounds left are kept |
+
+The family words of the last failures are stored with their signatures in the queue (`fail_sigs`, under `FACTORY_HOME`); they still never reach the verdict file or the builder.
+
 ## Services, migrations and several processes (Phase 1c)
 
 Spec: `docs/factory/specs/phase-1c-infra-sandbox.md` (its "Deviations (implementation)" section lists where the code differs).

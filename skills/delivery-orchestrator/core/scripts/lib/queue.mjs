@@ -10,8 +10,8 @@ export const TRANSITIONS = {
   building: ['built', 'blocked', 'awaiting_human'], // awaiting_human: a budget hold only (deliver hold --kind budget)
   built: ['pr_open', 'blocked'],
   pr_open: ['ci_passed', 'ci_failed', 'awaiting_human', 'blocked'],
-  ci_failed: ['fixing', 'blocked'],
-  verify_failed: ['fixing', 'blocked'],
+  ci_failed: ['fixing', 'blocked', 'awaiting_human'], // awaiting_human: the convergence stop only (deliver hold --kind no_progress)
+  verify_failed: ['fixing', 'blocked', 'awaiting_human'], // awaiting_human: the convergence stop only
   fixing: ['pr_open', 'blocked', 'awaiting_human'], // awaiting_human: a budget hold only
   ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'], // awaiting_human: also a verification budget hold (U48)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],

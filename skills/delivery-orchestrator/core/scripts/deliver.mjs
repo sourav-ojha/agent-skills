@@ -1015,6 +1015,8 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
   // Phase 1c: releasing the refusal after the infra holds were used up gives the feature its infra holds back (a person fixed Docker).
   if (f.hold_kind === 'infra_limit') f.infra_holds = 0;
   f.hold_kind = null; delete f.budget_hold;
+  // Phase 4: a person looked at the feature; the convergence stop starts counting again from the next failure.
+  f.fail_sigs = [];
   transition(f, 'pr_open', 'retry');
   save(q);
   emit({ id: f.id, state: f.state, no_ci: q.no_ci, checks: q.checks, next: 'ci' });
@@ -1033,6 +1035,8 @@ C.hold = () => {
   if (kind !== null && !/^[a-z_]{1,32}$/.test(kind)) die('--kind must be 1-32 characters of a-z and _');
   // A running step (building, fixing) can only be parked by the run-control budget; every other hold there is the driver's attention-and-stop path.
   if ((f.state === 'building' || f.state === 'fixing') && kind !== 'budget') die(`${f.id} is "${f.state}", which cannot wait for a person`);
+  // ci_failed and verify_failed: only the driver's convergence stop (the same failure after a fix round) parks them (Phase 4).
+  if ((f.state === 'ci_failed' || f.state === 'verify_failed') && kind !== 'no_progress') die(`${f.id} is "${f.state}", which waits for a person only when its fix loop repeats the same failure (--kind no_progress)`);
   if (kind === 'budget') {
     // ci_passed: the verification cap (budgets.feature.verify_tokens) ran out before or during the ui evaluator sessions (U48).
     if (!['building', 'fixing', 'ci_passed'].includes(f.state)) die(`${f.id} is "${f.state}", which cannot be held for a budget (only building, fixing and ci_passed)`);
