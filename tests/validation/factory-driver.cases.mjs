@@ -1063,7 +1063,7 @@ test('factory run: a wrong build fails verification; the symptom-fix session get
   assert.deepEqual(rec.gap_criteria, ['AC-1', 'EC-1']);
   assert.deepEqual(rec.antigaming, []); assert.equal(rec.override_note, false);
   assert.equal(rec.sessions.length, 2);
-  assert.deepEqual(rec.sessions[0], { role: 'builder', id: '00000000-0000-4000-8000-000000000001', in: 120, out: 45, cache_create: 300, cache_read: 9000, turns: 2 });
+  assert.deepEqual(rec.sessions[0], { role: 'builder', id: '00000000-0000-4000-8000-000000000001', in: 120, out: 45, cache_create: 300, cache_read: 9000, turns: 2, brief: 'build', continue: false, model: 'claude-test' });
   const raw = fs.readFileSync(w.recordsFile, 'utf8');
   for (const x of [doc.canary, HIDDEN, '/api/items', 'json_path', w.root]) assert.ok(!raw.includes(x), `the run record leaks ${x}`);
 });
