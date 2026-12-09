@@ -82,6 +82,7 @@ export function dayUsage(home, date) {
 // FACTORY_HOME/records/<repo-key>/author-usage.jsonl: one JSON line per author session, appended when the session ends. The driver holds
 // the repository lock when it appends. The reader sums one feature's complete lines and skips anything else (a partial last line from a
 // crash, an unparsable or wrong-shaped line, a missing, symlinked or oversized file), so damage can only lower the count, never throw.
+const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
 const AUTHOR_COUNTERS = ['in', 'out', 'cache_create', 'cache_read', 'turns'];
 const AUTHOR_MAX_BYTES = 8 * 1024 * 1024;
 const authorFile = (fh, repoKey) => {
@@ -94,7 +95,7 @@ const validAuthorRec = (r) => r !== null && typeof r === 'object' && !Array.isAr
 
 export function appendAuthorUsage(fh, repoKey, rec) {
   const file = authorFile(fh, repoKey);
-  const r = { at: rec?.at, feature: rec?.feature, ...Object.fromEntries(AUTHOR_COUNTERS.map((k) => [k, rec?.[k]])) };
+  const r = { at: rec?.at, feature: rec?.feature, ...(typeof rec?.id === 'string' && SESSION_ID.test(rec.id) ? { id: rec.id } : {}), ...Object.fromEntries(AUTHOR_COUNTERS.map((k) => [k, rec?.[k]])) };
   if (!validAuthorRec(r)) throw new UsageError('invalid author usage record');
   privateDir(path.dirname(file));
   const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
@@ -106,23 +107,34 @@ export function appendAuthorUsage(fh, repoKey, rec) {
   } finally { fs.closeSync(fd); }
 }
 
-export function readAuthorUsage(fh, repoKey, feature) {
-  const sum = { in: 0, out: 0, cache_create: 0, cache_read: 0, turns: 0 };
+// The valid author-usage lines of one feature, in file order (an absent or unusable file gives none).
+function authorLines(fh, repoKey, feature) {
+  const out = [];
   let fd;
   try {
     const file = authorFile(fh, repoKey);
-    for (const d of [path.join(fh, 'records'), path.dirname(file)]) { const st = fs.lstatSync(d); if (st.isSymbolicLink() || !st.isDirectory()) return sum; }
+    for (const d of [path.join(fh, 'records'), path.dirname(file)]) { const st = fs.lstatSync(d); if (st.isSymbolicLink() || !st.isDirectory()) return out; }
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > AUTHOR_MAX_BYTES) return sum;
+    if (!st.isFile() || st.size > AUTHOR_MAX_BYTES) return out;
     const text = Buffer.alloc(st.size);
     let n = 0;
     while (n < st.size) { const r = fs.readSync(fd, text, n, st.size - n, null); if (r === 0) break; n += r; }
     for (const line of text.subarray(0, n).toString('utf8').split('\n')) {
       let r; try { r = JSON.parse(line); } catch { continue; }
-      if (!validAuthorRec(r) || r.feature !== feature) continue;
-      for (const k of AUTHOR_COUNTERS) sum[k] += r[k];
+      if (validAuthorRec(r) && r.feature === feature) out.push(r);
     }
-  } catch { /* absent or unusable: counts what was read so far (nothing) */ } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { /* ignore */ } }
+  } catch { /* absent or unusable: counts what was read so far */ } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { /* ignore */ } }
+  return out;
+}
+
+export function readAuthorUsage(fh, repoKey, feature) {
+  const sum = { in: 0, out: 0, cache_create: 0, cache_read: 0, turns: 0 };
+  for (const r of authorLines(fh, repoKey, feature)) for (const k of AUTHOR_COUNTERS) sum[k] += r[k];
   return sum;
+}
+
+// The author sessions that carry a session id (older lines have none): {id, tokens} for `si` to match against transcripts.
+export function readAuthorSessions(fh, repoKey, feature) {
+  return authorLines(fh, repoKey, feature).filter((r) => typeof r.id === 'string' && SESSION_ID.test(r.id)).map((r) => ({ id: r.id, tokens: tokensOf(r) }));
 }

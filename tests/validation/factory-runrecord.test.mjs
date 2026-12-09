@@ -357,3 +357,63 @@ test('an interrupted-by-stop feature records stopped_by_user; other interruption
   const c = rr.buildRecord({ q: {}, f: { ...base, interruptions: [{ kind: 'stop', step: 'fix', minutes_waited: 0 }, { kind: 'rate_limit', step: 'fix', minutes_waited: 7, method: 'continue_brief' }] }, run: 'r', project: 'p', skills: {} });
   assert.equal(c.stopped_by_user, false); assert.equal(c.budget_hit, false); assert.equal(c.interruptions[1].minutes_waited, 7);
 });
+
+// ---- Phase 4 attribution fields (brief, continue, model, scenario, criteria_count) ----------------------------------------------------
+const sess4 = (role, over = {}) => ({ role, id: 's-1', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5, ...over });
+
+test('attribution: valid brief, continue, model and scenario are kept; each invalid one is dropped and the session stays', () => {
+  const f = { id: 'F', state: 'merged', sessions: [
+    sess4('builder', { brief: 'symptom_fix', continue: true, model: 'claude-sonnet-5[1m]' }),
+    sess4('builder', { id: 's-2', brief: 'rm -rf', continue: 'yes', model: '../x' }),
+    sess4('evaluator', { id: 's-3', scenario: 'S-12', model: 'm1' }),
+    sess4('evaluator', { id: 's-4', scenario: 'S-1; x' }),
+  ] };
+  const ss = rr.buildRecord({ q: {}, f, run: 'r', project: 'p', skills: {} }).sessions;
+  assert.equal(ss.length, 4);
+  assert.deepEqual(ss[0], { role: 'builder', id: 's-1', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5, brief: 'symptom_fix', continue: true, model: 'claude-sonnet-5[1m]' });
+  assert.deepEqual(ss[1], { role: 'builder', id: 's-2', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5 });
+  assert.equal(ss[2].scenario, 'S-12'); assert.equal(ss[2].model, 'm1');
+  assert.deepEqual(ss[3], { role: 'evaluator', id: 's-4', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5 });
+  // brief and continue are builder-only, scenario evaluator-only
+  const x = rr.buildRecord({ q: {}, f: { id: 'F', state: 'merged', sessions: [sess4('author', { brief: 'build', continue: true, scenario: 'S-1' })] }, run: 'r', project: 'p', skills: {} }).sessions[0];
+  assert.deepEqual(Object.keys(x).sort(), ['cache_create', 'cache_read', 'id', 'in', 'out', 'role', 'turns']);
+});
+
+test('attribution: criteria_count is an integer 0-1000, else null; no prompt, path or command text reaches the record', () => {
+  const b = (f) => rr.buildRecord({ q: {}, f: { id: 'F', state: 'merged', ...f }, run: 'r', project: 'p', skills: {} });
+  assert.equal(b({ criteria_count: 5 }).criteria_count, 5);
+  assert.equal(b({ criteria_count: 0 }).criteria_count, 0);
+  assert.equal(b({}).criteria_count, null);
+  for (const v of [-1, 1001, 1.5, '3', null, NaN]) assert.equal(b({ criteria_count: v }).criteria_count, null, String(v));
+  const r = b({ sessions: [sess4('builder', { brief: 'ci_fix', model: 'm1', prompt: 'SECRET PROMPT', cwd: '/Users/x/p', argv: ['rm', '-rf'] })] });
+  assert.ok(!/SECRET|\/Users|rm -rf/.test(JSON.stringify(r)));
+});
+
+test('attribution: a builder session through the driver records brief, continue and model; an evaluator entry carries its scenario', async () => {
+  const FX = await import(path.join(SK, 'core', 'scripts', 'factory.mjs'));
+  const EV = await import(path.join(SK, 'core', 'scripts', 'lib', 'evaluator.mjs'));
+  const fakeRun = { sessionId: 'sess-9', usage: { in: 1, out: 2, cache_create: 3, cache_read: 4 }, turns: 2, costUsd: null, init: { model: 'm1', tools: [], mcpServers: [] } };
+  const b = FX.usageEntry('builder', fakeRun, { brief: 'ci_fix', continue: true });
+  assert.equal(b.brief, 'ci_fix'); assert.equal(b.continue, true); assert.equal(b.model, 'm1');
+  assert.equal(FX.usageEntry('author', { ...fakeRun, init: null }).model, null);
+  const e = EV.usageEntry('evaluator', fakeRun, { scenario: 'S-3' });
+  assert.equal(e.scenario, 'S-3'); assert.equal(e.model, 'm1');
+  const kept = rr.verificationFields({ sessions: [b, e] }).sessions;
+  assert.deepEqual([kept[0].brief, kept[0].continue, kept[0].model, kept[1].scenario], ['ci_fix', true, 'm1', 'S-3']);
+});
+
+test('attribution: deliver init stores criteria_count per queued feature; a merged record carries it; a legacy feature has null', () => {
+  const rows = (n) => Array.from({ length: n }, (_, i) => `| AC-${i + 1} | Given a When b Then c${i} |`).join('\n');
+  const specN = (id, n) => `---\ntype: feature-spec\nid: ${id}\nopportunity: OPP-001\nstatus: ready\n---\n# ${id}\n\n## Acceptance criteria\n\n| ID | Criterion |\n|---|---|\n${rows(n)}\n`;
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': {} });
+  for (const [id, n] of [['FEATURE-001', 3], ['FEATURE-002', 5]]) fs.writeFileSync(path.join(e.work, `.product/features/${id}.md`), specN(id, n));
+  sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', 'specs'); sh(e.work, 'push', '-q', 'origin', 'main');
+  assert.equal(e.d('init', '--merge', '--note', 'go').code, 0);
+  const qp = path.join(e.work, '.delivery', 'queue.json');
+  const qf = JSON.parse(fs.readFileSync(qp, 'utf8'));
+  assert.deepEqual(qf.features.map((f) => f.criteria_count), [3, 5]);
+  delete qf.features[1].criteria_count; // a queue written before Phase 4
+  fs.writeFileSync(qp, JSON.stringify(qf));
+  for (const id of ['FEATURE-001', 'FEATURE-002']) { assert.equal(ship(e, id).json.result, 'passed'); assert.equal(e.d('merge', id).json.state, 'merged'); }
+  assert.deepEqual(records(e).map((r) => r.criteria_count), [3, null]);
+});

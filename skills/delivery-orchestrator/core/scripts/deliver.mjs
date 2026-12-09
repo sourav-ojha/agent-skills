@@ -372,6 +372,10 @@ C.init = async () => {
   for (const id of only) if (!FEATURE_ID.test(id)) die(`--only has invalid id "${id}"`);
   let features;
   try { features = buildQueue(discover(featuresDir), { only, limit: opt.limit ? Number(opt.limit) : 0 }); } catch (e) { die(e.message); }
+  // Phase 4: how many criteria each queued spec has (AC, EC and ER rows), for the efficiency report. An unreadable or unparsable spec gives null.
+  for (const f of features) {
+    try { const c = extractCriteria(fs.readFileSync(f.file, 'utf8')); f.criteria_count = c.ac.length + c.ec.length + c.er.length; } catch { f.criteria_count = null; }
+  }
   const num = (v, d, lo, hi) => { const n = v === undefined ? d : Number(v); if (!Number.isInteger(n) || n < lo || n > hi) die(`value ${JSON.stringify(v)} must be an integer ${lo}-${hi}`); return n; };
   config.base = base;
   const q = {

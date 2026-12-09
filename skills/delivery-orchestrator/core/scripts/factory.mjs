@@ -361,9 +361,9 @@ export function parseAuthorReply(text) {
   return o.scenarios;
 }
 
-function usageEntry(role, r) {
+export function usageEntry(role, r, extra = {}) {
   const cost = r?.costUsd;
-  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null };
+  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null, model: r?.init?.model ?? null, ...extra };
 }
 
 // ---- budgets ----------------------------------------------------------------------------------------------------------------------
@@ -633,7 +633,7 @@ async function authorOnce(ctx, spec, bc, extra) {
   if (r) {
     const u = usageEntry('author', r);
     recordUsage(ctx, u);
-    try { appendAuthorUsage(ctx.fh, ctx.key, { at: new Date(ctx.deps.clock.now()).toISOString(), feature: spec.id, in: u.in, out: u.out, cache_create: u.cache_create, cache_read: u.cache_read, turns: u.turns }); } catch { /* the daily store above has it; the per-feature count is best effort */ }
+    try { appendAuthorUsage(ctx.fh, ctx.key, { at: new Date(ctx.deps.clock.now()).toISOString(), feature: spec.id, id: u.id, in: u.in, out: u.out, cache_create: u.cache_create, cache_read: u.cache_read, turns: u.turns }); } catch { /* the daily store above has it; the per-feature count is best effort */ }
   }
   const s = sessionResult(r, { status: 'done' });
   if (s.kind !== 'done') return { status: 'error', kind: s.kind, limit: s.limit, resetAt: s.resetAt, usage: usageEntry('author', r) };
@@ -1252,7 +1252,7 @@ async function builderSession(ctx, f, act) {
   } finally { if (pgid) try { ctx.lock.forgetGroup(pgid); } catch { /* kept: killed on the next start */ } }
   // A stopped session's group is gone; what it started outside the group (a setsid daemon, an app) goes too before the checks.
   if (r?.failure?.kind === 'stopped') await killLeftovers(ctx);
-  const entry = usageEntry('builder', r);
+  const entry = usageEntry('builder', r, { brief: act.brief, continue: act.continue === true });
   update(ctx, f.id, (x) => { (x.sessions ||= []).push(entry); });
   recordUsage(ctx, entry);
   // Before the leftover check: an interrupted session (or one that ended without a result) marks its step interrupted, so a

@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { tokensOf } from './usage.mjs';
+import { BRIEFS } from './driver.mjs';
+import { SCEN_ID } from './scenarios.mjs';
 
 // The hash skill-insights computes from a transcript folder name (the project path with non-alphanumerics as "-").
 export const projectHash = (absPath) => crypto.createHash('sha1').update(String(absPath).replace(/[^A-Za-z0-9]/g, '-')).digest('hex').slice(0, 6);
@@ -90,6 +92,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const CRIT = /^(AC|EC|ER)-[1-9]\d{0,3}$/;
 const GID = /^G[1-7]$/;
 const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
 const ROLES = ['builder', 'author', 'evaluator'];
 const idList = (v, re, max) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && re.test(x)))].sort().slice(0, max) : []);
 // U32: a ui verification can add 40 sessions, so a record keeps up to 1000.
@@ -97,6 +100,11 @@ const MAX_SESSIONS = 1000;
 const session = (s) => (s && typeof s === 'object' && ROLES.includes(s.role) ? {
   role: s.role, id: typeof s.id === 'string' && SESSION_ID.test(s.id) ? s.id : null,
   in: count(s.in), out: count(s.out), cache_create: count(s.cache_create), cache_read: count(s.cache_read), turns: count(s.turns),
+  // Phase 4 attribution: each field is checked on its own; one that fails is dropped and the session stays.
+  ...(s.role === 'builder' && typeof s.brief === 'string' && BRIEFS.includes(s.brief) ? { brief: s.brief } : {}),
+  ...(s.role === 'builder' && typeof s.continue === 'boolean' ? { continue: s.continue } : {}),
+  ...(typeof s.model === 'string' && MODEL.test(s.model) ? { model: s.model } : {}),
+  ...(s.role === 'evaluator' && typeof s.scenario === 'string' && SCEN_ID.test(s.scenario) ? { scenario: s.scenario } : {}),
 } : null);
 export function verificationFields(f, author = null) {
   return {
@@ -159,7 +167,7 @@ export function buildRecord({ q, f, run, project, skills, now = Date.now(), auth
     ts_start: f.ts_start ?? null, ts_end: new Date(now).toISOString(), wall_ms: Number.isFinite(start) ? Math.max(0, now - start) : null,
     fix_rounds: f.fix_rounds ?? 0, ci_runs: f.ci_runs ?? 0, ci_wait_ms: f.ci_wait_ms ?? 0,
     pr: f.pr?.number ?? null, base_sha: f.base_sha ?? null, merge_sha: f.merged_sha ?? null,
-    readiness_level: q.readiness_level ?? null, skills, project,
+    readiness_level: q.readiness_level ?? null, criteria_count: Number.isInteger(f.criteria_count) && f.criteria_count >= 0 && f.criteria_count <= 1000 ? f.criteria_count : null, skills, project,
     ...verificationFields(f, author), ...usageFields(f),
   };
 }

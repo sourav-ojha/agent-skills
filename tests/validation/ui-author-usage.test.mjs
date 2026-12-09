@@ -90,3 +90,15 @@ test('run record: author_tokens is the sum of the records and verify_tokens incl
   assert.equal(RR.buildRecord({ q: {}, f, run: 'r', project: 'p', skills: {} }).author_tokens, null);
   assert.equal(RR.buildRecord({ q: {}, f, run: 'r', project: 'p', skills: {}, author: { in: -5, out: 'x', cache_create: 1.5 } }).author_tokens, 0, 'a malformed record is dropped, not copied');
 });
+
+test('an author line may carry a session id: it round-trips through readAuthorSessions and the sums are unchanged', (t) => {
+  const h = home(t);
+  U.appendAuthorUsage(h, KEY, rec('FEATURE-001', { id: 'sess-1' }));
+  U.appendAuthorUsage(h, KEY, rec('FEATURE-001'));
+  U.appendAuthorUsage(h, KEY, rec('FEATURE-001', { id: 'bad id; x' }));
+  U.appendAuthorUsage(h, KEY, rec('FEATURE-002', { id: 'sess-2' }));
+  assert.deepEqual(U.readAuthorSessions(h, KEY, 'FEATURE-001'), [{ id: 'sess-1', tokens: 175 }]);
+  assert.deepEqual(U.readAuthorUsage(h, KEY, 'FEATURE-001'), { in: 300, out: 150, cache_create: 75, cache_read: 27000, turns: 36 });
+  assert.deepEqual(U.readAuthorSessions(h, KEY, 'FEATURE-009'), []);
+  assert.ok(!fs.readFileSync(file(h), 'utf8').includes('bad id'));
+});

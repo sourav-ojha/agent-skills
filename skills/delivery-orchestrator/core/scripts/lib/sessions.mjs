@@ -493,7 +493,7 @@ export async function runSession(opts) {
         const tools = Array.isArray(e.tools) ? e.tools.slice(0, MAX_INIT_TOOLS).map((x) => (typeof x === 'string' ? x : '<non-string>')) : [];
         const mcpServers = (Array.isArray(e.mcp_servers) ? e.mcp_servers : []).filter(isObj).slice(0, MAX_INIT_SERVERS)
           .map((x) => ({ name: typeof x.name === 'string' ? x.name.slice(0, 128) : '<non-string>', status: typeof x.status === 'string' ? x.status.slice(0, 64) : '<non-string>' }));
-        st.init = { tools, mcpServers };
+        st.init = { tools, mcpServers, model: typeof e.model === 'string' ? e.model.slice(0, 80) : null };
         if (typeof onInit === 'function') { let ok = false; try { ok = onInit({ tools: [...tools], mcpServers: mcpServers.map((x) => ({ ...x })) }) === true; } catch { ok = false; } if (!ok) return killSurface(); }
       }
       if (e.type === 'assistant' && isObj(e.message) && Array.isArray(e.message.content)) {

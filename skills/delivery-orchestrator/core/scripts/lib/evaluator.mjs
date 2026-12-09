@@ -391,9 +391,9 @@ export function renderEvaluatorPrompt({ origin, startUrl, viewport = 'desktop', 
 }
 
 // The usage record of one evaluator session (the same shape as the builder's and author's).
-export function usageEntry(role, r) {
+export function usageEntry(role, r, extra = {}) {
   const cost = r?.costUsd;
-  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null };
+  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null, model: r?.init?.model ?? null, ...extra };
 }
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -512,7 +512,7 @@ export async function runUiScenario(sc, ctx) {
     try { dropKill?.(); } catch { /* not registered */ }
     if (!escaped) { try { unhold?.(); } catch { /* the lock keeps the record: swept at the next start */ } }
   }
-  const session = usageEntry('evaluator', r);
+  const session = usageEntry('evaluator', r, { scenario: sc.id });
   try { s.onSession?.(session); } catch { /* recording is the caller's; it must not skip the judgement */ }
   if (escaped) {
     try { s.keepRunTemp?.(brun); } catch { /* nothing registered */ }
