@@ -15,7 +15,7 @@ import { isTestFile, testGlobs } from './antigaming.mjs';
 import { writeJsonAtomic } from './factoryhome.mjs';
 import { HEADINGS, CITE } from './adoptprofile.mjs';
 
-export const REPO_MAP_VERSION = 4;
+export const REPO_MAP_VERSION = 5;
 export const MAP_MAX_BYTES = 1048576;
 export const MAX_PARSED = 2000;
 export const SOURCE_MAX_BYTES = 262144;
@@ -53,7 +53,7 @@ const LEAD = /^\s*(?:\/\*.*?\*\/|\*\/|\*.*?\*\/)/; // a leading block comment, o
 
 export function parseModule(text) {
   const imports = []; const bare = []; const exports = []; let braces = null;
-  let dynamic = /\r(?!\n)/.test(String(text)); // a lone CR is a line end this line-based parser does not split on
+  let dynamic = /\r(?!\n)|[\u2028\u2029]/.test(String(text)); // a lone CR, U+2028 or U+2029 is a line end this line-based parser does not split on
   const names = (body) => {
     for (const part of body.split(',')) {
       const m = /^\s*(?:type\s+)?([^\s]+)(?:\s+as\s+([^\s]+))?\s*$/.exec(part);
@@ -127,6 +127,7 @@ export function computeTestsFor(files, imports, dynamic, tests, sources) {
   for (const t of named) if (TESTISH.test(path.posix.basename(t))) for (const g of walk(t).seen) reached.add(g);
   const excluded = new Set();
   for (const t of named) if (!TESTISH.test(path.posix.basename(t)) && !reached.has(t)) for (const g of walk(t).seen) excluded.add(g);
+  for (const t of named) if (excluded.has(t) && walk(t).hasDyn) return {}; // a setup root (or a test only it reaches) that can load anything: no narrowing
   const runnable = named.filter((t) => !excluded.has(t));
   const lists = new Map(); const always = [];
   let entries = 0;

@@ -296,7 +296,7 @@ test('m2: sources are read in a few batched git calls, and the batched read equa
 });
 
 test('constants match the plan', () => {
-  assert.equal(M.REPO_MAP_VERSION, 4);
+  assert.equal(M.REPO_MAP_VERSION, 5);
   assert.equal(M.MAP_MAX_BYTES, 1048576);
   assert.equal(M.MAX_PARSED, 2000);
   assert.equal(M.SOURCE_MAX_BYTES, 262144);
