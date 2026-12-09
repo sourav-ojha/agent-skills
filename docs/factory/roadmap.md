@@ -36,6 +36,7 @@ Order follows dependencies: nothing relies on a later phase. Autonomy levels are
 | 1a | Verification gate: driver, isolation, API checks | Detailed | Trustworthy merges for API work; gates `--merge-t3` |
 | 1b | Verification gate: UI evaluator ([spec](specs/phase-1b-ui-evaluator.md), [plan](../superpowers/plans/2026-11-28-ui-evaluator.md); not built) | Detailed | Trustworthy merges for UI work |
 | 1c | Verification gate: services (Postgres, Redis), migrations, several processes ([spec](specs/phase-1c-infra-sandbox.md); built, exit open) | Detailed | Trustworthy merges for apps with a database |
+| 1d | Project adopt: onboard an existing repo (draft config, rule-to-gate map, builder profile, drift check) ([spec](specs/phase-1d-project-adopt.md); implemented; exit OPEN: model-free runs and the OffenFlow extraction done; classification sample, skill decisions and cost A/B not run) | Detailed | The factory on a mature repo without hand-written config |
 | 2 | Run control (minimal) | Detailed | Long unattended runs (L0, L1) |
 | 3 | Lean test gate | Outline | Fewer, stronger tests |
 | 4 | Efficiency | Outline | Lower tokens per merged PR |
@@ -65,6 +66,14 @@ Status: built on `feat/1c-infra-sandbox` (Docker provider; the native fallback, 
 Spec: [specs/phase-1c-infra-sandbox.md](specs/phase-1c-infra-sandbox.md) (its "Deviations (implementation)" section lists where the code differs).
 
 Each verification provisions its own Postgres and Redis containers (pinned by digest, version checked), migrates twice, snapshots a template, and per scenario run clones the database, restarts Redis, seeds, and starts every app process in its own sandbox. Crash cleanup covers containers, process groups and run temps. Readiness C11 to C14.
+
+### Phase 1d — Project adopt
+
+Status: implemented; exit OPEN ([results](spikes/adopt-exit-2026-12-09.md)): model-free runs and the OffenFlow extraction done; classification sample, skill decisions and cost A/B not run. The helper (`delivery-orchestrator/core/scripts/adopt.mjs`: inventory, draft config, rule extraction, static readiness, `finish` validation and report, `--check` drift), the builder-only profile in the factory driver, the `deliver init` drift warning and the `project-adopt` skill ([guide](../guides/project-adopt.md)) are built. **Done (model-free):** adopt on this repo, the bench apps and every adopt fixture, with the planted injection and secret checks and a tree hash; the OffenFlow extraction on a read-only copy (all 35 numbered AI_RULES.md items at the right line). **Not run** (Task 11 of the [plan](../superpowers/plans/2026-12-08-project-adopt.md)): the model-backed rule classification and 10-rule sample on OffenFlow, the per-skill decisions, and the cost A/B. They need the user's go-ahead (model spend).
+
+Spec: [specs/phase-1d-project-adopt.md](specs/phase-1d-project-adopt.md).
+
+`adopt` reads an existing repo once and writes a draft under `.factory-adopt/`: the config with a source for every key, the rules from its rule documents for the agent to classify (mechanical with a proposed gate, scenario-checkable, judgement), a decision per repo-local skill, and a cited project profile of at most 200 lines that only builder sessions receive, read from `origin/<base>`. A person merges what they accept.
 
 ### Phase 2 — Run control (minimal)
 

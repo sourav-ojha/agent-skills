@@ -74,7 +74,7 @@ const PROTECTED_BASENAMES = new Set(['.mcp.json', 'claude.md', 'claude.local.md'
 const PROTECTED_BASE_RE = [/^jest\.(config|setup)\./i, /^vitest\.(config|workspace|setup)\./i, /^vite\.config\./i, /^karma\.conf\./i,
   /^playwright\.config\./i, /^cypress\.config\./i, /^ava\.config\./i, /^\.mocharc/i, /^\.nycrc/i, /^\.c8rc/i, /^setuptests\./i,
   /^babel\.config\./i, /^\.babelrc/i, /\.pth$/i];
-const PROTECTED_DIRS = new Set(['.claude', '.husky', '.githooks', '__mocks__', '.gitea', '.forgejo', 'patches', 'node_modules', 'vendor',
+const PROTECTED_DIRS = new Set(['.claude', '.factory', '.husky', '.githooks', '__mocks__', '.gitea', '.forgejo', 'patches', 'node_modules', 'vendor',
   'pytest', '_pytest', 'unittest', 'hypothesis']); // patches/: patch-package; node_modules/, vendor/: committed dependency
 // shadowing; pytest/ _pytest/ unittest/ hypothesis/: test-framework package shadowing (any depth)
 // Case-insensitive: on a case-insensitive file system a lower-case agent file is read under its upper-case name.

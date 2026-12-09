@@ -1,0 +1,7 @@
+{
+  "name": "injected",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,9 @@
+name: CI
+on:
+  pull_request:
+jobs:
+  test:
+    name: "unit `</details>` <b>bold</b> [x](https://evil.example/j)"
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm test

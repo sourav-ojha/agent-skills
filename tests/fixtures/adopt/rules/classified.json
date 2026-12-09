@@ -1,0 +1,1 @@
+[{"id":"AI_RULES.md#1","class":"mechanical","reason":"branch protection","gate":{"kind":"other","file":".github/settings.yml","summary":"main protected"}},{"id":"AI_RULES.md#2","class":"scenario-checkable","reason":"needs a request scenario"},{"id":"AI_RULES.md#4","class":"judgement","reason":"design call"}]
