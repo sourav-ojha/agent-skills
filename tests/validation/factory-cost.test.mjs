@@ -134,10 +134,43 @@ describe('compare evaluates the paired merged features only (Ruling 14)', () => 
     const r = compare(rows(12), copies);
     assert.equal(r.status, 2); assert.match(r.stderr, /10/);
   });
-  test('retried records collapse to the last one per feature and are counted', () => {
-    const base = [row(0, { verdict: 'fail', run: 'first' }), ...rows(12)];
+  test('the same (run, feature) twice in a file is a copy: replaced, counted, not summed', () => {
+    const base = [row(0, { verdict: 'fail' }), ...rows(12)];
     const j = JSON.parse(compare(base, cand()).stdout);
     assert.equal(j.n_base, 12); assert.equal(j.duplicates_replaced_base, 1); assert.equal(j.paired, 12);
+    assert.equal(j.median_base, 1_000_000);
+  });
+  test('a full-cost first attempt plus a half-cost retry costs 1.5x, not 0.5x (reviewer repro F)', () => {
+    const attempt = (tag, tokens) => rows(12, (i) => ({ run: `${tag}${i}`, skills: STAMP_B, tokens, linked_tokens: tokens }));
+    const r = compare(rows(12), [...attempt('a', 1_000_000), ...attempt('b', 500_000)]);
+    assert.equal(r.status, 3, r.stderr + r.stdout);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.median_cand, 1_500_000); assert.equal(j.checks.reduction_at_least_25, false);
+    assert.equal(j.retried_features_cand, 12); assert.equal(j.retried_features_base, 0);
+  });
+  test('a failed first attempt then a cheap passing retry counts both (reviewer repro C)', () => {
+    const first = rows(12, (i) => ({ run: `a${i}`, skills: STAMP_B, tokens: 1_000_000, linked_tokens: 1_000_000, verdict: 'fail' }));
+    const retry = rows(12, (i) => ({ run: `b${i}`, skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 }));
+    const r = compare(rows(12), [...first, ...retry]);
+    assert.equal(r.status, 3, r.stderr + r.stdout);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.median_cand, 1_700_000); assert.equal(j.checks.reduction_at_least_25, false);
+    assert.equal(j.n_cand, 12); assert.equal(j.paired, 12);
+  });
+  test('a feature counts as pass only when its last attempt passes', () => {
+    const cand2 = rows(12, (i) => ({ run: `c${i}`, skills: STAMP_B, tokens: 300_000, linked_tokens: 300_000 }));
+    const earlier = rows(2, (i) => ({ run: `z${i}`, skills: STAMP_B, tokens: 100_000, linked_tokens: 100_000 }));
+    const failLast = rows(2, (i) => ({ run: `y${i}`, skills: STAMP_B, tokens: 100_000, linked_tokens: 100_000, verdict: 'fail' }));
+    const j = JSON.parse(compare(rows(12), [...earlier, ...cand2.slice(0, 2).map((r) => ({ ...r, verdict: 'fail' })), ...cand2.slice(2)]).stdout);
+    assert.equal(j.paired, 10);
+    const k = JSON.parse(compare(rows(12), [...failLast, ...cand2]).stdout);
+    assert.equal(k.paired, 12);
+  });
+  test('summary shows attempts and the retried-feature count with cumulative tokens', () => {
+    const rs = [...rows(12), row(0, { run: 'again', tokens: 500_000, linked_tokens: 500_000 })];
+    const j = JSON.parse(run('summary', '--in', put('att.json', rs), '--json').stdout);
+    assert.equal(j.retried_features, 1); assert.equal(j.features[0].attempts, 2); assert.equal(j.features[0].tokens, 1_500_000);
+    assert.match(run('summary', '--in', put('att.json', rs)).stdout, /retried features 1/);
   });
   test('features present on one side only are reported', () => {
     const shifted = Array.from({ length: 12 }, (_, i) => row(i + 2, { skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 }));
@@ -178,6 +211,7 @@ describe('boundaries', () => {
   test('coverage exactly 90% passes, 89.9% fails', () => {
     const cov = (linked) => compare(rows(12), rows(12, cheap({ tokens: 700_000, linked_tokens: linked, missing_tokens: 700_000 - linked })));
     const ok = cov(630_000); assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+    const edge = cov(629_300); assert.equal(edge.status, 3, 'exactly 89.9%'); assert.equal(JSON.parse(edge.stdout).checks.attribution_rule_met, false);
     const no = cov(629_000); assert.equal(no.status, 3); assert.equal(JSON.parse(no.stdout).checks.attribution_rule_met, false);
   });
   test('exactly 10 paired features is accepted, 9 refuse', () => {

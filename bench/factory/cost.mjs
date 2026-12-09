@@ -86,7 +86,7 @@ function loadRows(file, what, setFile) {
     if (keep && !(feature && keep.has(feature))) { excluded++; return; }
     const cc = Number.isInteger(r.criteria_count) && r.criteria_count > 0 ? r.criteria_count : null;
     rows.push({
-      feature, project: r.project, stamp, tokens, criteria: cc,
+      feature, project: r.project, stamp, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
       verdict: r.verdict === 'pass' || r.verdict === 'fail' ? r.verdict : null,
       linked: nonNeg(r.linked_tokens) ?? 0, unlinked: nonNeg(r.unlinked_tokens) ?? 0, missing: nonNeg(r.missing_tokens) ?? 0,
       counted: r.coverage !== null && r.coverage !== undefined && Number.isFinite(r.coverage),
@@ -94,16 +94,30 @@ function loadRows(file, what, setFile) {
   });
   const projects = new Set(rows.map((r) => r.project));
   if (projects.size > 1) throw new Refusal(`${what}: rows carry ${projects.size} project hashes; fixture and OffenFlow are never pooled (report them separately)`);
-  // One record per feature: the last one in the file wins (si runs-factory lists the latest per feature; a retry replaces its earlier
-  // attempt). The number of replaced records is reported, never silently dropped. Rows without a usable feature id stay as they are.
-  const byFeature = new Map(); const unnamed = [];
+  // Cumulative cost across attempts. si runs-factory emits one row per (run, feature): a retry in a later run is a separate row of the
+  // same feature, and all of them are kept here. Their tokens are SUMMED (an earlier attempt's spend is part of what it took to merge
+  // the feature) and the feature counts as pass only when its LAST attempt passes (attempt order = file order, which is the order si
+  // lists the records in; run ids are opaque, not ordered). A (run, feature) pair seen twice in one file is a copy, not an attempt:
+  // the later one replaces the earlier and the replacement is counted. Rows without a usable feature id stay as they are.
+  const attempts = new Map(); const unnamed = [];
   let duplicates = 0;
   for (const r of rows) {
     if (r.feature === null) { unnamed.push(r); continue; }
-    if (byFeature.has(r.feature)) duplicates++;
-    byFeature.set(r.feature, r);
+    const list = attempts.get(r.feature) || [];
+    const same = r.run === null ? -1 : list.findIndex((x) => x.run === r.run);
+    if (same >= 0) { list[same] = r; duplicates++; } else list.push(r);
+    attempts.set(r.feature, list);
   }
-  return { rows: [...byFeature.values(), ...unnamed], excluded, duplicates, project: rows.length ? rows[0].project : null };
+  const merged = [];
+  for (const list of attempts.values()) {
+    const last = list[list.length - 1];
+    const sum = (k) => list.reduce((t, x) => t + x[k], 0);
+    const m = { ...last, attempts: list.length, stamps: new Set(list.map((x) => x.stamp)), tokens: sum('tokens'), linked: sum('linked'), unlinked: sum('unlinked'), missing: sum('missing'), counted: list.every((x) => x.counted) };
+    for (const k of ['tokens', 'linked', 'unlinked', 'missing']) if (!Number.isFinite(m[k])) throw new Refusal(`${what}: token totals of feature ${last.feature} are not finite`);
+    merged.push(m);
+  }
+  for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); }
+  return { rows: [...merged, ...unnamed], excluded, duplicates, project: rows.length ? rows[0].project : null };
 }
 
 function loadSet(file) {
@@ -143,7 +157,7 @@ function coverageOf(rows) {
 }
 
 function stampOf(what, rows) {
-  const s = new Set(rows.map((r) => r.stamp));
+  const s = new Set(rows.flatMap((r) => [...r.stamps]));
   if (s.has(null)) throw new Refusal(`${what}: a row has no ${STAMP_SKILL} stamp, so the runs cannot be tied to a skill version`);
   if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different ${STAMP_SKILL} stamps; one baseline or candidate is recorded from one commit`);
   return [...s][0];
@@ -163,7 +177,8 @@ function summary(o) {
   const out = {
     n: rows.length, excluded_by_set: excluded, duplicates_replaced: duplicates,
     n_pass: pass.length, n_not_pass: rows.length - pass.length, n_pass_unusable: pass.length - used.length,
-    features: rows.map((r) => ({ feature: r.feature, tokens: r.tokens, tokens_per_criterion: r.criteria === null ? null : Math.round(r.tokens / r.criteria), verdict: r.verdict })),
+    features: rows.map((r) => ({ feature: r.feature, tokens: r.tokens, tokens_per_criterion: r.criteria === null ? null : Math.round(r.tokens / r.criteria), verdict: r.verdict, attempts: r.attempts })),
+    retried_features: rows.filter((r) => r.attempts > 1).length,
     skipped_no_criteria: used.length - tpc.length,
     median: median(used.map((r) => r.tokens)), p90: percentile(used.map((r) => r.tokens), 0.9),
     median_per_criterion: median(tpc), p90_per_criterion: percentile(tpc, 0.9),
@@ -173,9 +188,9 @@ function summary(o) {
   };
   if (o.json) { console.log(JSON.stringify(out, null, 2)); return 0; }
   console.log(`factory cost summary: ${out.n} feature row(s)${excluded ? `, ${excluded} outside the cost set` : ''}${duplicates ? `, ${duplicates} earlier record(s) of a retried feature replaced` : ''} (one project; never pooled with another)`);
-  console.log('feature | tokens | tokens per criterion | verdict');
-  for (const f of out.features) console.log(`${f.feature ?? '?'} | ${f.tokens} | ${f.tokens_per_criterion ?? 'n/a'} | ${f.verdict ?? '-'}`);
-  console.log(`median ${num(out.median)} p90 ${num(out.p90)} tokens per merged feature (verdict pass only; ${out.n_not_pass} not-pass row(s) and ${out.n_pass_unusable} pass row(s) without tokens or coverage left out); per criterion median ${num(out.median_per_criterion)} p90 ${num(out.p90_per_criterion)} (${out.skipped_no_criteria} row(s) skipped: no criteria count)`);
+  console.log('feature | tokens (all attempts) | tokens per criterion | verdict | attempts');
+  for (const f of out.features) console.log(`${f.feature ?? '?'} | ${f.tokens} | ${f.tokens_per_criterion ?? 'n/a'} | ${f.verdict ?? '-'} | ${f.attempts}`);
+  console.log(`median ${num(out.median)} p90 ${num(out.p90)} tokens per merged feature, cumulative over all attempts, retried features ${out.retried_features} (verdict pass only; ${out.n_not_pass} not-pass row(s) and ${out.n_pass_unusable} pass row(s) without tokens or coverage left out); per criterion median ${num(out.median_per_criterion)} p90 ${num(out.p90_per_criterion)} (${out.skipped_no_criteria} row(s) skipped: no criteria count)`);
   console.log(`pass rate ${pct(out.pass_rate)} over all ${out.n} row(s)`);
   console.log(`coverage (at least): ${pct(out.coverage.overall)} linked over ${out.coverage.features} feature(s); attribution rule ${out.coverage.rule_met ? 'met' : 'NOT met'} (needs 90% on at least ${MIN_FEATURES})`);
   console.log(`needs ${MIN_FEATURES} merged features; have ${used.length}${used.length < MIN_FEATURES ? ' (not enough for a comparison)' : ''}`);
@@ -221,6 +236,8 @@ function compare(o) {
   const out = {
     n_base: mb.size, n_cand: mc.size, paired: pairedIds.length,
     n_only_base: [...mb.keys()].filter((f) => !mc.has(f)).length, n_only_cand: [...mc.keys()].filter((f) => !mb.has(f)).length,
+    retried_features_base: pb.filter((r) => r.attempts > 1).length, retried_features_cand: pc.filter((r) => r.attempts > 1).length,
+    total_tokens_base: b.rows.reduce((t, r) => t + r.tokens, 0), total_tokens_cand: c.rows.reduce((t, r) => t + r.tokens, 0),
     duplicates_replaced_base: b.duplicates, duplicates_replaced_cand: c.duplicates,
     median_base: medB, median_cand: medC, reduction,
     per_criterion: { base: pcB, cand: pcC, reduction: pcB > 0 ? 1 - pcC / pcB : null, skipped_base: pb.length - tb.length, skipped_cand: pc.length - tc.length },
@@ -231,7 +248,7 @@ function compare(o) {
   const ok = Object.values(checks).every(Boolean);
   if (o.json) console.log(JSON.stringify(out, null, 2));
   else {
-    console.log(`factory cost comparison over ${out.paired} paired merged feature(s) (verdict pass on both sides); baseline ${out.n_base} feature(s), candidate ${out.n_cand}; only in baseline ${out.n_only_base}, only in candidate ${out.n_only_cand}; retried records replaced ${b.duplicates}/${c.duplicates}`);
+    console.log(`factory cost comparison over ${out.paired} paired merged feature(s) (verdict pass on both sides); baseline ${out.n_base} feature(s), candidate ${out.n_cand}; only in baseline ${out.n_only_base}, only in candidate ${out.n_only_cand}; copies replaced ${b.duplicates}/${c.duplicates}; retried paired features ${out.retried_features_base}/${out.retried_features_cand} (tokens are cumulative over every attempt); total tokens over all rows ${out.total_tokens_base} -> ${out.total_tokens_cand}`);
     console.log(`median tokens per merged feature ${num(medB)} -> ${num(medC)}: reduction ${pct(reduction)}`);
     console.log(`median tokens per criterion ${num(pcB)} -> ${num(pcC)}: reduction ${pct(out.per_criterion.reduction)} (skipped ${out.per_criterion.skipped_base} baseline, ${out.per_criterion.skipped_cand} candidate: no criteria count)`);
     console.log(`pass rate over the baseline feature list ${pct(prB)} -> ${pct(prC)} (${delta >= 0 ? '+' : ''}${delta.toFixed(1)} points)`);

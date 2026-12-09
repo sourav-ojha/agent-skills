@@ -141,8 +141,13 @@ node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
 node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
 ```
 
-`compare` evaluates the metric over the paired set only: features that are verdict `pass` on both sides, one record per feature (the
-last record of a retried feature wins; replaced records are counted). Medians, the reduction and the per-criterion numbers use that
+`compare` evaluates the metric over the paired set only: features that are verdict `pass` on both sides, one row per feature. The metric is the
+cumulative cost across attempts: `si runs-factory` emits one row per (run, feature), so a retry in a later run is a second row of the
+same feature, and `cost.mjs` sums the tokens of all of them (an earlier attempt's spend is part of what it cost to merge the
+feature). A feature counts as pass when its last attempt (file order, which is the order `si` lists records; run ids are opaque and
+not ordered, so file order is the only ordering) passes. Attempts and retried features are printed. The same (run, feature) twice in
+one file is a copy, not an attempt: the later replaces the earlier and the replacement is counted. Total tokens over all rows are
+printed next to the paired median. Medians, the reduction and the per-criterion numbers use that
 same list on both sides, so dropping or failing expensive features cannot show a saving. Features on one side only are reported
 (`n_only_base`, `n_only_cand`); fewer than 10 paired features is a refusal, as is a paired row with zero tokens or no coverage
 figure. The pass rate is over the baseline feature list: a feature missing or not passing in the candidate counts as not passed.
