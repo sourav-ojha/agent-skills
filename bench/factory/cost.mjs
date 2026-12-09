@@ -25,7 +25,6 @@ const STAMP_SKILL = 'delivery-orchestrator';
 const PROJECT = /^[0-9a-f]{6,64}$/;
 const SHA12 = /^[0-9a-f]{12}$/;
 const FEATURE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
-const EPS = 1e-9;
 
 class Refusal extends Error {}
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -95,7 +94,16 @@ function loadRows(file, what, setFile) {
   });
   const projects = new Set(rows.map((r) => r.project));
   if (projects.size > 1) throw new Refusal(`${what}: rows carry ${projects.size} project hashes; fixture and OffenFlow are never pooled (report them separately)`);
-  return { rows, excluded, project: rows.length ? rows[0].project : null };
+  // One record per feature: the last one in the file wins (si runs-factory lists the latest per feature; a retry replaces its earlier
+  // attempt). The number of replaced records is reported, never silently dropped. Rows without a usable feature id stay as they are.
+  const byFeature = new Map(); const unnamed = [];
+  let duplicates = 0;
+  for (const r of rows) {
+    if (r.feature === null) { unnamed.push(r); continue; }
+    if (byFeature.has(r.feature)) duplicates++;
+    byFeature.set(r.feature, r);
+  }
+  return { rows: [...byFeature.values(), ...unnamed], excluded, duplicates, project: rows.length ? rows[0].project : null };
 }
 
 function loadSet(file) {
@@ -129,11 +137,12 @@ const passRate = (rows) => (rows.length ? rows.filter((r) => r.verdict === 'pass
 function coverageOf(rows) {
   const counted = rows.filter((r) => r.counted);
   const den = counted.reduce((t, r) => t + r.linked + r.unlinked + r.missing, 0);
-  const overall = den > 0 ? counted.reduce((t, r) => t + r.linked, 0) / den : null;
-  return { features: counted.length, overall, rule_met: counted.length >= MIN_FEATURES && overall !== null && overall >= 0.9 - EPS };
+  const lin = counted.reduce((t, r) => t + r.linked, 0);
+  const overall = den > 0 ? lin / den : null;
+  return { features: counted.length, overall, rule_met: counted.length >= MIN_FEATURES && den > 0 && lin * 10 >= den * 9 };
 }
 
-function stampOf(file, what, rows) {
+function stampOf(what, rows) {
   const s = new Set(rows.map((r) => r.stamp));
   if (s.has(null)) throw new Refusal(`${what}: a row has no ${STAMP_SKILL} stamp, so the runs cannot be tied to a skill version`);
   if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different ${STAMP_SKILL} stamps; one baseline or candidate is recorded from one commit`);
@@ -143,58 +152,78 @@ function stampOf(file, what, rows) {
 const pct = (x) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`);
 const num = (x) => (x === null ? 'n/a' : String(Math.round(x)));
 
+// A row enters a token median only when it is a merged (verdict pass) feature with measured tokens and a coverage figure.
+const usable = (r) => r.verdict === 'pass' && r.tokens > 0 && r.counted;
+
 function summary(o) {
-  const { rows, excluded } = loadRows(o.in, 'input', o.set);
-  const tpc = perCriterion(rows);
+  const { rows, excluded, duplicates } = loadRows(o.in, 'input', o.set);
+  const pass = rows.filter((r) => r.verdict === 'pass');
+  const used = pass.filter(usable);
+  const tpc = perCriterion(used);
   const out = {
-    n: rows.length, excluded_by_set: excluded,
+    n: rows.length, excluded_by_set: excluded, duplicates_replaced: duplicates,
+    n_pass: pass.length, n_not_pass: rows.length - pass.length, n_pass_unusable: pass.length - used.length,
     features: rows.map((r) => ({ feature: r.feature, tokens: r.tokens, tokens_per_criterion: r.criteria === null ? null : Math.round(r.tokens / r.criteria), verdict: r.verdict })),
-    skipped_no_criteria: rows.length - tpc.length,
-    median: median(rows.map((r) => r.tokens)), p90: percentile(rows.map((r) => r.tokens), 0.9),
+    skipped_no_criteria: used.length - tpc.length,
+    median: median(used.map((r) => r.tokens)), p90: percentile(used.map((r) => r.tokens), 0.9),
     median_per_criterion: median(tpc), p90_per_criterion: percentile(tpc, 0.9),
     pass_rate: passRate(rows),
-    coverage: coverageOf(rows),
+    needs: MIN_FEATURES, have: used.length,
+    coverage: coverageOf(used),
   };
   if (o.json) { console.log(JSON.stringify(out, null, 2)); return 0; }
-  console.log(`factory cost summary: ${out.n} feature row(s)${excluded ? `, ${excluded} outside the cost set` : ''} (one project; never pooled with another)`);
+  console.log(`factory cost summary: ${out.n} feature row(s)${excluded ? `, ${excluded} outside the cost set` : ''}${duplicates ? `, ${duplicates} earlier record(s) of a retried feature replaced` : ''} (one project; never pooled with another)`);
   console.log('feature | tokens | tokens per criterion | verdict');
   for (const f of out.features) console.log(`${f.feature ?? '?'} | ${f.tokens} | ${f.tokens_per_criterion ?? 'n/a'} | ${f.verdict ?? '-'}`);
-  console.log(`median ${num(out.median)} p90 ${num(out.p90)} tokens per feature; per criterion median ${num(out.median_per_criterion)} p90 ${num(out.p90_per_criterion)} (${out.skipped_no_criteria} row(s) skipped: no criteria count)`);
-  console.log(`pass rate ${pct(out.pass_rate)}`);
+  console.log(`median ${num(out.median)} p90 ${num(out.p90)} tokens per merged feature (verdict pass only; ${out.n_not_pass} not-pass row(s) and ${out.n_pass_unusable} pass row(s) without tokens or coverage left out); per criterion median ${num(out.median_per_criterion)} p90 ${num(out.p90_per_criterion)} (${out.skipped_no_criteria} row(s) skipped: no criteria count)`);
+  console.log(`pass rate ${pct(out.pass_rate)} over all ${out.n} row(s)`);
   console.log(`coverage (at least): ${pct(out.coverage.overall)} linked over ${out.coverage.features} feature(s); attribution rule ${out.coverage.rule_met ? 'met' : 'NOT met'} (needs 90% on at least ${MIN_FEATURES})`);
+  console.log(`needs ${MIN_FEATURES} merged features; have ${used.length}${used.length < MIN_FEATURES ? ' (not enough for a comparison)' : ''}`);
   return 0;
 }
 
+// The metric is evaluated over the PAIRED set only: features that are verdict pass on both sides, one record per feature, the same
+// list on both sides (Ruling 14). Dropping or failing features in the candidate therefore cannot lower the median. The pass rate
+// is over the baseline feature list: a baseline feature missing or not passing in the candidate counts as not passed.
 function compare(o) {
   const b = loadRows(o.baseline, 'baseline', o.set);
   const c = loadRows(o.candidate, 'candidate', o.set);
-  if (b.rows.length < MIN_FEATURES) throw new Refusal(`baseline has ${b.rows.length} row(s); at least ${MIN_FEATURES} are needed`);
-  if (c.rows.length < MIN_FEATURES) throw new Refusal(`candidate has ${c.rows.length} row(s); at least ${MIN_FEATURES} are needed`);
   if (b.project !== c.project) throw new Refusal('baseline and candidate carry different project hashes; fixture and OffenFlow are never pooled');
-  const sb = stampOf(o.baseline, 'baseline', b.rows);
-  const sc = stampOf(o.candidate, 'candidate', c.rows);
+  const sb = stampOf('baseline', b.rows);
+  const sc = stampOf('candidate', c.rows);
   if (sb === sc) throw new Refusal(`baseline and candidate carry the same ${STAMP_SKILL} stamp; the candidate must be recorded from a changed skill`);
 
-  const medB = median(b.rows.map((r) => r.tokens)); const medC = median(c.rows.map((r) => r.tokens));
-  const reduction = medB > 0 ? 1 - medC / medB : null;
-  const tb = perCriterion(b.rows); const tc = perCriterion(c.rows);
+  const named = (rows) => new Map(rows.filter((r) => r.feature !== null).map((r) => [r.feature, r]));
+  const mb = named(b.rows); const mc = named(c.rows);
+  const pairedIds = [...mb.keys()].filter((f) => mc.has(f) && mb.get(f).verdict === 'pass' && mc.get(f).verdict === 'pass');
+  if (pairedIds.length < MIN_FEATURES) throw new Refusal(`only ${pairedIds.length} feature(s) are verdict pass on both sides; needs ${MIN_FEATURES} (baseline ${mb.size} feature(s), candidate ${mc.size})`);
+  const pb = pairedIds.map((f) => mb.get(f)); const pc = pairedIds.map((f) => mc.get(f));
+  const bad = [...pb, ...pc].filter((r) => !usable(r)).length;
+  if (bad) throw new Refusal(`${bad} paired row(s) have no tokens or no coverage figure; re-run si runs-factory (a zero-token row is never entered in a median)`);
+
+  const medB = median(pb.map((r) => r.tokens)); const medC = median(pc.map((r) => r.tokens));
+  const reduction = 1 - medC / medB;
+  const tb = perCriterion(pb); const tc = perCriterion(pc);
   const pcB = median(tb); const pcC = median(tc);
-  const prB = passRate(b.rows); const prC = passRate(c.rows);
+  const baseList = [...mb.keys()];
+  const passB = baseList.filter((f) => mb.get(f).verdict === 'pass').length;
+  const passC = baseList.filter((f) => mc.has(f) && mc.get(f).verdict === 'pass').length;
+  const prB = passB / baseList.length; const prC = passC / baseList.length;
   const delta = Math.round((prC - prB) * 100 * 1e6) / 1e6;
-  const fb = new Set(b.rows.map((r) => r.feature).filter(Boolean));
-  const paired = new Set(c.rows.map((r) => r.feature).filter((f) => f && fb.has(f))).size;
-  const covB = coverageOf(b.rows); const covC = coverageOf(c.rows);
+  const covB = coverageOf(pb); const covC = coverageOf(pc);
   const checks = {
-    n_at_least_10: b.rows.length >= MIN_FEATURES && c.rows.length >= MIN_FEATURES,
-    reduction_at_least_25: reduction !== null && reduction >= 0.25 - EPS,
-    pass_within_5: delta >= -5 - EPS,
+    n_at_least_10: pairedIds.length >= MIN_FEATURES,
+    reduction_at_least_25: medC * 4 <= medB * 3,
+    pass_within_5: (passB - passC) * 100 <= 5 * baseList.length,
     attribution_rule_met: covB.rule_met && covC.rule_met,
     stamps_differ: sb !== sc,
   };
   const out = {
-    n_base: b.rows.length, n_cand: c.rows.length, paired,
+    n_base: mb.size, n_cand: mc.size, paired: pairedIds.length,
+    n_only_base: [...mb.keys()].filter((f) => !mc.has(f)).length, n_only_cand: [...mc.keys()].filter((f) => !mb.has(f)).length,
+    duplicates_replaced_base: b.duplicates, duplicates_replaced_cand: c.duplicates,
     median_base: medB, median_cand: medC, reduction,
-    per_criterion: { base: pcB, cand: pcC, reduction: pcB > 0 ? 1 - pcC / pcB : null, skipped_base: b.rows.length - tb.length, skipped_cand: c.rows.length - tc.length },
+    per_criterion: { base: pcB, cand: pcC, reduction: pcB > 0 ? 1 - pcC / pcB : null, skipped_base: pb.length - tb.length, skipped_cand: pc.length - tc.length },
     pass_rate_base: prB, pass_rate_cand: prC, delta_points: delta,
     coverage: { base: covB, cand: covC },
     checks,
@@ -202,10 +231,10 @@ function compare(o) {
   const ok = Object.values(checks).every(Boolean);
   if (o.json) console.log(JSON.stringify(out, null, 2));
   else {
-    console.log(`factory cost comparison: ${out.n_base} baseline vs ${out.n_cand} candidate row(s), ${paired} feature(s) in both`);
-    console.log(`median tokens per feature ${num(medB)} -> ${num(medC)}: reduction ${pct(reduction)}`);
+    console.log(`factory cost comparison over ${out.paired} paired merged feature(s) (verdict pass on both sides); baseline ${out.n_base} feature(s), candidate ${out.n_cand}; only in baseline ${out.n_only_base}, only in candidate ${out.n_only_cand}; retried records replaced ${b.duplicates}/${c.duplicates}`);
+    console.log(`median tokens per merged feature ${num(medB)} -> ${num(medC)}: reduction ${pct(reduction)}`);
     console.log(`median tokens per criterion ${num(pcB)} -> ${num(pcC)}: reduction ${pct(out.per_criterion.reduction)} (skipped ${out.per_criterion.skipped_base} baseline, ${out.per_criterion.skipped_cand} candidate: no criteria count)`);
-    console.log(`pass rate ${pct(prB)} -> ${pct(prC)} (${delta >= 0 ? '+' : ''}${delta.toFixed(1)} points)`);
+    console.log(`pass rate over the baseline feature list ${pct(prB)} -> ${pct(prC)} (${delta >= 0 ? '+' : ''}${delta.toFixed(1)} points)`);
     console.log(`coverage (at least): baseline ${pct(covB.overall)}, candidate ${pct(covC.overall)}`);
     for (const [k, v] of Object.entries(checks)) console.log(`${v ? 'ok  ' : 'FAIL'} ${k}`);
     console.log(ok ? 'RESULT: every check holds' : 'RESULT: a check failed');

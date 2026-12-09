@@ -141,6 +141,14 @@ node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
 node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
 ```
 
+`compare` evaluates the metric over the paired set only: features that are verdict `pass` on both sides, one record per feature (the
+last record of a retried feature wins; replaced records are counted). Medians, the reduction and the per-criterion numbers use that
+same list on both sides, so dropping or failing expensive features cannot show a saving. Features on one side only are reported
+(`n_only_base`, `n_only_cand`); fewer than 10 paired features is a refusal, as is a paired row with zero tokens or no coverage
+figure. The pass rate is over the baseline feature list: a feature missing or not passing in the candidate counts as not passed.
+`pass_within_5` also holds when the candidate pass rate is higher (only a drop of more than 5 points fails). The stamp check covers
+the `delivery-orchestrator` skill only: a change to another skill with an equal stamp is refused as "same skill".
+
 Exit 0: every check holds. Exit 3: the comparison ran and a check failed (`n_at_least_10`, `reduction_at_least_25`,
 `pass_within_5`, `attribution_rule_met`, `stamps_differ`). Exit 2: a refusal: rows with more than one `project` hash (the fixture
 and OffenFlow are never pooled; report them separately), a different project in the two files, equal, mixed or missing

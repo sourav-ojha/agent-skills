@@ -115,6 +115,78 @@ describe('compare', () => {
   });
 });
 
+const STAMP_B = { 'delivery-orchestrator': { version: '2', sha: SHA_B } };
+const cheap = (o = {}) => (i) => ({ skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000, ...(typeof o === 'function' ? o(i) : o) });
+
+describe('compare evaluates the paired merged features only (Ruling 14)', () => {
+  test('dropping the 2 most expensive features with identical per-feature costs no longer passes', () => {
+    const cost = (i) => (i < 5 ? 500_000 : 1_500_000);
+    const base = rows(12, (i) => ({ tokens: cost(i), linked_tokens: cost(i) }));
+    const candRows = rows(12, (i) => ({ skills: STAMP_B, tokens: cost(i), linked_tokens: cost(i) })).filter((_, i) => i !== 5 && i !== 6);
+    const r = compare(base, candRows);
+    assert.equal(r.status, 3, r.stderr + r.stdout);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.paired, 10); assert.equal(j.n_only_base, 2); assert.equal(j.n_only_cand, 0);
+    assert.equal(j.median_base, j.median_cand); assert.equal(j.checks.reduction_at_least_25, false);
+  });
+  test('10 copies of one feature against 12 distinct features refuse', () => {
+    const copies = Array.from({ length: 10 }, (_, i) => row(i, { feature: 'FEATURE-001', skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 }));
+    const r = compare(rows(12), copies);
+    assert.equal(r.status, 2); assert.match(r.stderr, /10/);
+  });
+  test('retried records collapse to the last one per feature and are counted', () => {
+    const base = [row(0, { verdict: 'fail', run: 'first' }), ...rows(12)];
+    const j = JSON.parse(compare(base, cand()).stdout);
+    assert.equal(j.n_base, 12); assert.equal(j.duplicates_replaced_base, 1); assert.equal(j.paired, 12);
+  });
+  test('features present on one side only are reported', () => {
+    const shifted = Array.from({ length: 12 }, (_, i) => row(i + 2, { skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 }));
+    const j = JSON.parse(compare(rows(12), shifted).stdout);
+    assert.equal(j.paired, 10); assert.equal(j.n_only_base, 2); assert.equal(j.n_only_cand, 2);
+  });
+  test('failed candidate features are excluded from the median but counted in the pass rate', () => {
+    const r = compare(rows(12), rows(12, (i) => ({ skills: STAMP_B, tokens: i < 2 ? 1 : 900_000, linked_tokens: i < 2 ? 1 : 900_000, verdict: i < 2 ? 'fail' : 'pass' })));
+    assert.equal(r.status, 3);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.paired, 10); assert.equal(j.median_cand, 900_000);
+    assert.ok(Math.abs(j.pass_rate_cand - 10 / 12) < 1e-9); assert.equal(j.checks.pass_within_5, false);
+  });
+  test('a failed baseline feature is not paired', () => {
+    const base = rows(12, (i) => ({ verdict: i < 2 ? 'fail' : 'pass' }));
+    const j = JSON.parse(compare(base, cand()).stdout);
+    assert.equal(j.paired, 10);
+  });
+  test('6 of 12 candidate rows with zero tokens and null coverage refuse', () => {
+    const r = compare(rows(12), rows(12, (i) => ({ skills: STAMP_B, tokens: i < 6 ? 0 : 700_000, linked_tokens: i < 6 ? 0 : 700_000, coverage: i < 6 ? null : 1 })));
+    assert.equal(r.status, 2); assert.match(r.stderr, /tokens|coverage/);
+  });
+});
+
+describe('boundaries', () => {
+  test('median exactly 25% lower passes; 749999 passes; 750001 fails', () => {
+    for (const [t, status] of [[750_000, 0], [749_999, 0], [750_001, 3]]) {
+      const r = compare(rows(12), rows(12, cheap({ tokens: t, linked_tokens: t })));
+      assert.equal(r.status, status, `${t}: ${r.stderr}${r.stdout}`);
+      assert.equal(JSON.parse(r.stdout).checks.reduction_at_least_25, status === 0, String(t));
+    }
+  });
+  test('exactly 5.0 points lower passes, 5.5 points lower fails', () => {
+    const run200 = (fails) => compare(rows(200), rows(200, (i) => ({ skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000, verdict: i < fails ? 'fail' : 'pass' })));
+    const ok = run200(10); assert.equal(ok.status, 0, ok.stderr + ok.stdout); assert.equal(JSON.parse(ok.stdout).delta_points, -5);
+    const no = run200(11); assert.equal(no.status, 3); assert.equal(JSON.parse(no.stdout).checks.pass_within_5, false);
+  });
+  test('coverage exactly 90% passes, 89.9% fails', () => {
+    const cov = (linked) => compare(rows(12), rows(12, cheap({ tokens: 700_000, linked_tokens: linked, missing_tokens: 700_000 - linked })));
+    const ok = cov(630_000); assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+    const no = cov(629_000); assert.equal(no.status, 3); assert.equal(JSON.parse(no.stdout).checks.attribution_rule_met, false);
+  });
+  test('exactly 10 paired features is accepted, 9 refuse', () => {
+    const ten = compare(rows(10), rows(10, cheap()));
+    assert.equal(ten.status, 0, ten.stderr + ten.stdout); assert.equal(JSON.parse(ten.stdout).checks.n_at_least_10, true);
+    assert.equal(compare(rows(10), rows(9, cheap())).status, 2);
+  });
+});
+
 describe('summary', () => {
   test('per feature tokens, tokens per criterion, verdict, median, p90 and the coverage line', () => {
     const rs = rows(12, (i) => ({ tokens: 1_000_000 + i * 100_000, criteria_count: i === 3 ? null : 4 }));
@@ -129,6 +201,14 @@ describe('summary', () => {
     assert.equal(j.coverage.rule_met, true);
     const h = run('summary', '--in', put('s.json', rs));
     assert.match(h.stdout, /coverage/); assert.match(h.stdout, /FEATURE-001/);
+  });
+  test('medians cover merged (pass) features only and say what is needed', () => {
+    const rs = rows(12, (i) => ({ verdict: i < 2 ? 'fail' : 'pass', tokens: i < 2 ? 1 : 1_000_000 }));
+    const j = JSON.parse(run('summary', '--in', put('p.json', rs), '--json').stdout);
+    assert.equal(j.median, 1_000_000); assert.equal(j.n_pass, 10); assert.equal(j.n_not_pass, 2);
+    const set = put('set8.json', JSON.stringify({ fixture: rs.slice(0, 8).map((r) => r.feature) }));
+    const h = run('summary', '--in', put('p.json', rs), '--set', set);
+    assert.match(h.stdout, /needs 10 merged features; have 6/);
   });
   test('accepts a bare array of rows', () => {
     assert.equal(run('summary', '--in', put('arr.json', rows(3), false)).status, 0);
