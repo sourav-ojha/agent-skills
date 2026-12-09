@@ -14,7 +14,7 @@ import { isTestFile, testGlobs } from './antigaming.mjs';
 import { writeJsonAtomic } from './factoryhome.mjs';
 import { HEADINGS, CITE } from './adoptprofile.mjs';
 
-export const REPO_MAP_VERSION = 1;
+export const REPO_MAP_VERSION = 2;
 export const MAP_MAX_BYTES = 1048576;
 export const MAX_PARSED = 2000;
 export const SOURCE_MAX_BYTES = 262144;
@@ -26,7 +26,7 @@ const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const KEY = /^[A-Za-z0-9_.-]{1,200}$/;
 const EXTS = ['.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx'];
 const SOURCE = /\.(?:mjs|js|cjs|ts|tsx|jsx)$/;
-const KEYS = ['version', 'base_sha', 'config_hash', 'files', 'exports', 'imports', 'dynamic', 'tests', 'rules', 'omitted', 'truncated'];
+const KEYS = ['version', 'base_sha', 'config_hash', 'files', 'exports', 'imports', 'dynamic', 'tests', 'testsFor', 'rules', 'omitted', 'truncated'];
 const byStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const uniqSorted = (xs) => [...new Set(xs)].sort(byStr);
 const safePath = (p) => p.length <= 200 && SAFE_PATH.test(p) && !p.split('/').some((s) => s === '.' || s === '..');
@@ -82,6 +82,53 @@ export function resolveSpecifier(from, spec, files) {
   if (!p || p === '.' || p === '..' || p.startsWith('../') || p.startsWith('/')) return null;
   for (const c of [p, ...EXTS.map((e) => p + e), ...EXTS.map((e) => `${p}/index${e}`)]) if (files.has(c)) return c;
   return null;
+}
+
+// ---- affected tests ------------------------------------------------------------------------------------------------------------------
+// testsFor: for every parsed source, the sorted tests whose transitive import closure (cycles and re-export barrels included, a test
+// reaches itself) holds it; a test that reaches a dynamic-import file is listed under every source, since what it loads is unknown.
+// null when the lists would be too large to ever fit the map (quadratic in the worst case): the caller then drops them.
+const MAX_ENTRIES = Math.floor(MAP_MAX_BYTES / 8);
+export function computeTestsFor(files, imports, dynamic, tests, parsed) {
+  const runnable = tests.filter((t) => SOURCE.test(t) && parsed.has(t));
+  const dyn = new Set(dynamic); const lists = new Map(); const always = [];
+  let entries = 0;
+  for (const t of runnable) {
+    const seen = new Set([t]); const stack = [t]; let hasDyn = false;
+    while (stack.length) {
+      const f = stack.pop();
+      if (dyn.has(f)) hasDyn = true;
+      for (const g of Object.hasOwn(imports, f) ? imports[f] : []) if (!seen.has(g)) { seen.add(g); stack.push(g); }
+    }
+    if (hasDyn) { always.push(t); entries += parsed.size; } else for (const f of seen) if (parsed.has(f)) { (lists.get(f) ?? lists.set(f, []).get(f)).push(t); entries++; }
+    if (entries > MAX_ENTRIES) return null;
+  }
+  const out = {};
+  for (const f of files) if (parsed.has(f)) out[f] = uniqSorted([...(lists.get(f) ?? []), ...always]);
+  return out;
+}
+
+// Which tests to run for a change (changed: {path, status: 'A'|'M'|'D'|'R'}[]). Fails closed: any uncertainty answers all:true with a
+// short fixed reason. Only a modified, parsed source or test that some test reaches narrows the selection.
+export function affectedTests(map, changed) {
+  const all = (why) => ({ all: true, tests: [], why });
+  if (!map || typeof map !== 'object') return all('no repo map');
+  if (map.truncated !== false) return all('the repo map is truncated');
+  if (!map.testsFor || typeof map.testsFor !== 'object') return all('the repo map has no test lists');
+  if (!Number.isSafeInteger(map.omitted) || map.omitted > 0) return all('some tree entries are not in the repo map');
+  if (!Array.isArray(changed)) return all('the changed files are unknown');
+  const picked = new Set();
+  for (const c of changed) {
+    if (!c || typeof c.path !== 'string' || typeof c.status !== 'string') return all('a changed file is malformed');
+    if (c.status !== 'M') return all('a file was added, deleted, renamed or copied');
+    if (!Object.hasOwn(map.testsFor, c.path) || !Array.isArray(map.testsFor[c.path])) return all('a changed file is not a parsed source');
+    if (!map.testsFor[c.path].length) return all('a changed source is reached by no test');
+    for (const t of map.testsFor[c.path]) picked.add(t);
+  }
+  for (const d of Array.isArray(map.dynamic) ? map.dynamic : []) {
+    for (const t of Object.hasOwn(map.testsFor, d) ? map.testsFor[d] : []) if (picked.has(t)) return all('a selected test can load files dynamically');
+  }
+  return { all: false, tests: [...picked].sort(byStr), why: null };
 }
 
 // ---- building --------------------------------------------------------------------------------------------------------------------------
@@ -159,7 +206,7 @@ function readBlobs(git, list, texts = new Map()) {
 
 function assemble(git, sha, config, profile, listing) {
   const fileSet = new Set(listing.files);
-  let omitted = listing.omitted; let parsed = 0;
+  let omitted = listing.omitted; let parsed = 0; const parsedSet = new Set();
   const exports = {}; const imports = {}; const dynamic = [];
   const wanted = listing.entries.filter((e) => SOURCE.test(e.path));
   let texts = new Map();
@@ -179,7 +226,7 @@ function assemble(git, sha, config, profile, listing) {
     }
     const text = texts.get(e.oid);
     if (text.includes('\0')) { omitted++; continue; }
-    parsed++;
+    parsed++; parsedSet.add(e.path);
     const p = parseModule(text);
     const ex = uniqSorted(p.exports);
     if (ex.length) exports[e.path] = ex;
@@ -187,16 +234,20 @@ function assemble(git, sha, config, profile, listing) {
     if (im.length) imports[e.path] = im;
     if (p.dynamic) dynamic.push(e.path);
   }
+  const dyn = uniqSorted(dynamic);
+  const testsFor = computeTestsFor(listing.files, imports, dyn, listing.tests, parsedSet);
   const map = { version: REPO_MAP_VERSION, base_sha: sha, config_hash: configHash(config), files: listing.files, exports, imports, dynamic,
-    tests: listing.tests, rules: rulesOf(profile, fileSet), omitted, truncated: false };
+    tests: listing.tests, testsFor: testsFor ?? {}, rules: rulesOf(profile, fileSet), omitted, truncated: testsFor === null };
   return fit(map);
 }
 
-// Over the byte cap: drop exports, then imports, then keep the longest prefix of files that fits (tests, dynamic and rules follow).
+// Over the byte cap: drop testsFor, then exports, then imports, then keep the longest prefix of files that fits (tests, dynamic and rules follow).
 const size = (m) => Buffer.byteLength(serialiseMap(m));
 function fit(map) {
   if (size(map) <= MAP_MAX_BYTES) return map;
-  let m = { ...map, exports: {}, truncated: true };
+  let m = { ...map, testsFor: {}, truncated: true };
+  if (size(m) <= MAP_MAX_BYTES) return m;
+  m = { ...m, exports: {} };
   if (size(m) <= MAP_MAX_BYTES) return m;
   m = { ...m, imports: {} };
   if (size(m) <= MAP_MAX_BYTES) return m;
@@ -253,6 +304,13 @@ function trusted(doc, raw, sha, config, listing) {
   for (const k of ['exports', 'imports']) if (!doc[k] || typeof doc[k] !== 'object' || Array.isArray(doc[k])) return false;
   for (const [f, v] of Object.entries(doc.exports)) if (!kept.has(f) || !SOURCE.test(f) || !strArr(v) || !v.length || !sortedUniq(v) || !v.every((n) => IDENT.test(n))) return false;
   for (const [f, v] of Object.entries(doc.imports)) if (!kept.has(f) || !SOURCE.test(f) || !strArr(v) || !v.length || !sortedUniq(v) || !v.every((x) => kept.has(x))) return false;
+  if (!doc.testsFor || typeof doc.testsFor !== 'object' || Array.isArray(doc.testsFor)) return false;
+  const keys = Object.keys(doc.testsFor);
+  if (doc.truncated ? keys.length : !keys.every((f) => kept.has(f) && SOURCE.test(f))) return false;
+  if (!doc.truncated) {
+    const again = computeTestsFor(files, doc.imports, doc.dynamic, doc.tests, new Set(keys));
+    if (again === null || JSON.stringify(again) !== JSON.stringify(doc.testsFor)) return false;
+  }
   if (!Array.isArray(doc.rules) || doc.rules.length > MAX_RULES) return false;
   for (const r of doc.rules) if (!r || typeof r !== 'object' || Object.keys(r).join() !== 'section,file,line' || !HEADINGS.includes(r.section) || !kept.has(r.file) || !Number.isSafeInteger(r.line) || r.line < 1) return false;
   return true;

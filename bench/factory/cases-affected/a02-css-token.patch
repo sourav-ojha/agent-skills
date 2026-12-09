@@ -1,0 +1,7 @@
+diff --git a/styles/tokens.css b/styles/tokens.css
+index a98da1c..c6137eb 100644
+--- a/styles/tokens.css
++++ b/styles/tokens.css
+@@ -1 +1 @@
+-:root { --accent: #0a66c2; }
++:root { --accent: #0b5cad; }

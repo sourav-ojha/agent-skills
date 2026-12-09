@@ -1,0 +1,7 @@
+diff --git a/package.json b/package.json
+index 17df2ac..67d23d1 100644
+--- a/package.json
++++ b/package.json
+@@ -1 +1 @@
+-{ "name": "repomap-app", "private": true, "type": "module", "scripts": { "test": "node --test tests/" } }
++{ "name": "repomap-app", "private": true, "type": "commonjs", "scripts": { "test": "node --test tests/" } }
