@@ -35,7 +35,7 @@ import { runCliScenario } from './clicheck.mjs';
 import { readVerdict, writeVerdict, verdictMatches, validVerdict, verdictPath } from './verdict.mjs';
 import { readCheckpoint, writeCheckpoint, removeCheckpoint, evaluatorHash } from './checkpoint.mjs';
 import { checkRepoKey, scenariosHash, CRIT_ID, SCEN_ID, CLI_LIMITS, validCliAssertion, validUiShape, newCanary } from './scenarios.mjs';
-import { runUiScenario, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
+import { runUiScenario, uiTurnCap, UI_FAMILIES, UI_LIMITS, EvaluatorFault, VerifyInterrupted, EVALUATOR_MIN_START_S, EVALUATOR_FAULTS } from './evaluator.mjs';
 import { browserStatus, checkBrowserTools, probedToolsSha, browserServerArgv, browserProfileText } from './browser.mjs';
 import { runSession, materialiseSettings, MCP_TOOL_PREFIX } from './sessions.mjs';
 import { cliCommandProblem } from './config.mjs';
@@ -608,7 +608,7 @@ async function verifyOnce({ repoKey, id, sha, baseRef, config, scenarios, criter
       const n = (uiAttempts.get(sc.id) ?? 0) + 1; uiAttempts.set(sc.id, n);
       const { evidenceDir, ...base } = uiCtxBase;
       const startPath = typeof sc.start === 'string' ? sc.start : plan.ui.entry;
-      return s.runUiScenario(sc, { ...base, ...(run ?? {}), startUrl: `${run?.origin ?? plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
+      return s.runUiScenario(sc, { ...base, ...(run ?? {}), startUrl: `${run?.origin ?? plan.ui.origin}${startPath}`, viewport: sc.viewport ?? 'desktop', maxTurns: uiTurnCap(sc, ev.maxTurns), evidenceRoot: evidenceDir(sc, n), timeoutS: Math.min(ev.timeoutS, left) });
     };
 
     // One run of an api or ui scenario: { status[, family][, steered] }.
