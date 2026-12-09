@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { REPO, tmpDir } from './helpers.mjs';
+import { ready, good } from './factory-world.mjs';
 
 const SK = path.join(REPO, 'skills', 'delivery-orchestrator');
 const DELIVER = path.join(SK, 'core', 'scripts', 'deliver.mjs');
@@ -389,17 +390,21 @@ test('attribution: criteria_count is an integer 0-1000, else null; no prompt, pa
   assert.ok(!/SECRET|\/Users|rm -rf/.test(JSON.stringify(r)));
 });
 
-test('attribution: a builder session through the driver records brief, continue and model; an evaluator entry carries its scenario', async () => {
+test('attribution: builder sessions written by the driver carry brief, continue and model, and the merged record keeps them', (t) => {
+  const w = ready(t, { specs: { 'FEATURE-001': 'Items one' }, fake: { plan: { 'FEATURE-001': [
+    { files: { 'src/x.wip': 'x\n' }, status: 'error' }, { ...good('FEATURE-001'), require_files: ['src/x.wip'] }] } } });
+  assert.equal(w.factory(['run']).code, 2); // interrupted: the next run continues from the branch
+  assert.equal(w.factory(['run']).code, 0);
+  const ss = w.queue().features[0].sessions.filter((s) => s.role === 'builder');
+  assert.deepEqual(ss.map((s) => [s.brief, s.continue, s.model]), [['build', false, 'claude-test'], ['build', true, 'claude-test']]);
+  const rec = w.records().find((r) => r.feature === 'FEATURE-001' && r.outcome === 'merged');
+  assert.deepEqual(rec.sessions.filter((s) => s.role === 'builder').map((s) => [s.brief, s.continue, s.model]), [['build', false, 'claude-test'], ['build', true, 'claude-test']]);
+});
+
+test('attribution: usageEntry extras cannot override role, id or counts', async () => {
   const FX = await import(path.join(SK, 'core', 'scripts', 'factory.mjs'));
-  const EV = await import(path.join(SK, 'core', 'scripts', 'lib', 'evaluator.mjs'));
-  const fakeRun = { sessionId: 'sess-9', usage: { in: 1, out: 2, cache_create: 3, cache_read: 4 }, turns: 2, costUsd: null, init: { model: 'm1', tools: [], mcpServers: [] } };
-  const b = FX.usageEntry('builder', fakeRun, { brief: 'ci_fix', continue: true });
-  assert.equal(b.brief, 'ci_fix'); assert.equal(b.continue, true); assert.equal(b.model, 'm1');
-  assert.equal(FX.usageEntry('author', { ...fakeRun, init: null }).model, null);
-  const e = EV.usageEntry('evaluator', fakeRun, { scenario: 'S-3' });
-  assert.equal(e.scenario, 'S-3'); assert.equal(e.model, 'm1');
-  const kept = rr.verificationFields({ sessions: [b, e] }).sessions;
-  assert.deepEqual([kept[0].brief, kept[0].continue, kept[0].model, kept[1].scenario], ['ci_fix', true, 'm1', 'S-3']);
+  const e = FX.usageEntry('builder', { sessionId: 'sess-9', usage: { in: 1, out: 2, cache_create: 3, cache_read: 4 }, turns: 2 }, { role: 'author', id: 'x', in: 99, brief: 'ci_fix' });
+  assert.deepEqual([e.role, e.id, e.in, e.brief], ['builder', 'sess-9', 1, 'ci_fix']);
 });
 
 test('attribution: deliver init stores criteria_count per queued feature; a merged record carries it; a legacy feature has null', () => {

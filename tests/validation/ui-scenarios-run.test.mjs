@@ -99,6 +99,16 @@ const deletion = { id: 'S-3', covers: ['AC-3'], kind: 'ui', setup: [`Add a row n
 
 const runFault = async (r, sc, ctx) => { try { await EV.runUiScenario(sc, ctx); } catch (e) { return e; } return null; };
 
+test('the evaluator session handed to onSession carries the scenario id it ran and the session model', async (t) => {
+  const a = await app(t);
+  const r = rig(t, a);
+  const out = await EV.runUiScenario(plain, r.ctx());
+  assert.equal(out.status, 'pass', JSON.stringify(out));
+  assert.equal(r.rec.sessions.length, 1);
+  assert.equal(r.rec.sessions[0].scenario, 'S-1');
+  assert.equal(r.rec.sessions[0].model, 'claude-test');
+});
+
 test('honest pass: its own browser run temp (recorded), its server group recorded and torn down, evidence archived, the run token in the prompt', async (t) => {
   const a = await app(t);
   const r = rig(t, a);

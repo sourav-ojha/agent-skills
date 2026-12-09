@@ -393,7 +393,7 @@ export function renderEvaluatorPrompt({ origin, startUrl, viewport = 'desktop', 
 // The usage record of one evaluator session (the same shape as the builder's and author's).
 export function usageEntry(role, r, extra = {}) {
   const cost = r?.costUsd;
-  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null, model: r?.init?.model ?? null, ...extra };
+  return { ...extra, role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null, model: r?.init?.model ?? null };
 }
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
