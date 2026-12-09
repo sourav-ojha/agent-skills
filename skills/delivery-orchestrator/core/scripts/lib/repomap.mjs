@@ -5,6 +5,8 @@
 // Cached per base commit and config hash under FACTORY_HOME/cache/repo-map/<repo-key>/ (outside the repository, write-denied to the
 // builder). A cache file is trusted only when it is a regular file (opened without following links), within its size cap, in the
 // exact form the driver writes and consistent with the commit's tree; anything else is removed and rebuilt. Safe to delete.
+// SAFE_PATH allows a segment that starts with `-` (`-r.mjs`, `--test-only.mjs`): a consumer that passes map paths to a command must put
+// `--` before them (or prefix them with `./`).
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -126,16 +128,56 @@ function rulesOf(profile, fileSet) {
   return out;
 }
 
+// Blob texts in batches: one `git show <oid>...` per batch prints the raw blobs back to back (gitsafe adds --no-textconv), split by
+// the ls-tree sizes. The runner decodes UTF-8, so a split is used only when the decoded output re-encodes to exactly the expected
+// size; a batch that does not (invalid UTF-8 in some blob) is halved until the odd blobs are read alone, and a batch whose read fails
+// is read one blob at a time (`git cat-file blob`, the reference reading).
+const BATCH_COUNT = 500;
+const BATCH_BYTES = 32 * 1024 * 1024;
+function readBlobs(git, list, texts = new Map()) {
+  const single = (xs) => {
+    for (const x of xs) {
+      const b = git('cat-file', 'blob', x.oid);
+      if (b.code !== 0) throw new Error('repo map: git cat-file failed');
+      texts.set(x.oid, String(b.out));
+    }
+    return texts;
+  };
+  if (list.length === 1) return single(list);
+  const r = git('show', ...list.map((x) => x.oid));
+  if (r.code !== 0) return single(list);
+  const buf = Buffer.from(String(r.out), 'utf8');
+  if (buf.length !== list.reduce((n, x) => n + x.size, 0)) {
+    const half = Math.ceil(list.length / 2);
+    readBlobs(git, list.slice(0, half), texts);
+    return readBlobs(git, list.slice(half), texts);
+  }
+  let off = 0;
+  for (const x of list) { texts.set(x.oid, buf.subarray(off, off + x.size).toString('utf8')); off += x.size; }
+  return texts;
+}
+
 function assemble(git, sha, config, profile, listing) {
   const fileSet = new Set(listing.files);
   let omitted = listing.omitted; let parsed = 0;
   const exports = {}; const imports = {}; const dynamic = [];
-  for (const e of listing.entries) {
-    if (!SOURCE.test(e.path)) continue;
+  const wanted = listing.entries.filter((e) => SOURCE.test(e.path));
+  let texts = new Map();
+  for (let i = 0; i < wanted.length; i++) {
+    const e = wanted[i];
     if (parsed >= MAX_PARSED || !(e.size <= SOURCE_MAX_BYTES)) { omitted++; continue; }
-    const b = git('cat-file', 'blob', e.oid);
-    if (b.code !== 0) throw new Error('repo map: git cat-file failed');
-    const text = String(b.out);
+    if (!texts.has(e.oid)) {
+      // the next batch: this source and the following readable ones (unique blobs, bounded by count and bytes)
+      const batch = []; const seen = new Set(); let bytes = 0;
+      for (let j = i; j < wanted.length && batch.length < BATCH_COUNT; j++) {
+        const x = wanted[j];
+        if (!(x.size <= SOURCE_MAX_BYTES) || seen.has(x.oid)) continue;
+        if (batch.length && bytes + x.size > BATCH_BYTES) break;
+        seen.add(x.oid); batch.push(x); bytes += x.size;
+      }
+      texts = readBlobs(git, batch);
+    }
+    const text = texts.get(e.oid);
     if (text.includes('\0')) { omitted++; continue; }
     parsed++;
     const p = parseModule(text);
@@ -180,10 +222,10 @@ function ownedDir(dir) {
   return dir;
 }
 
-// The cache file's text: a regular file opened without following links, at most CACHE_READ_MAX bytes. null otherwise.
+// The cache file's text: a regular file opened without following links and without blocking (a FIFO is then rejected by isFile), at most CACHE_READ_MAX bytes. null otherwise.
 function readCache(file) {
   let fd;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch { return null; }
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch { return null; }
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > CACHE_READ_MAX) return null;

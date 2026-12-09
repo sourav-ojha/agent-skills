@@ -147,6 +147,30 @@ test('driver run with a cache directory that is a symlink: no map, one note, the
   assert.equal((r.out + r.err).split('\n').filter((l) => /repo map/.test(l)).length, 1, r.out);
 });
 
+test('m3: a directory planted at the copy path: nothing handed, the note says the copy path is blocked (not "cannot be built"), never throws', (t) => {
+  const { ctx, f, out, copy } = unitCtx(t);
+  fs.mkdirSync(path.join(copy, 'planted'), { recursive: true });
+  assert.equal(F.handRepoMap(ctx, f), false);
+  const notes = out.filter((l) => /repo map/.test(l));
+  assert.equal(notes.length, 1, out.join('|'));
+  assert.match(notes[0], /blocked/);
+  assert.doesNotMatch(notes[0], /cannot be built/);
+  assert.ok(fs.statSync(copy).isDirectory(), 'nothing written in its place');
+  assert.equal(cacheFiles({ fhome: ctx.fh }).length, 1, 'the map itself was built and cached');
+});
+
+test('m3: a symlinked cache directory under FACTORY_HOME is named in the note', (t) => {
+  const { ctx, f, out, copy } = unitCtx(t);
+  const elsewhere = path.join(path.dirname(ctx.fh), 'elsewhere'); fs.mkdirSync(elsewhere);
+  fs.symlinkSync(elsewhere, path.join(ctx.fh, 'cache'));
+  assert.equal(F.handRepoMap(ctx, f), false);
+  const notes = out.filter((l) => /repo map/.test(l));
+  assert.equal(notes.length, 1, out.join('|'));
+  assert.match(notes[0], /cache directory/);
+  assert.equal(fs.existsSync(copy), false);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+});
+
 // ---- probe ---------------------------------------------------------------------------------------------------------------------------
 test('the cache directory is a probed FACTORY_HOME write route on the factory-state hard stop', () => {
   assert.ok(PROBE.ROUTES.includes('write cache/'));

@@ -169,7 +169,8 @@ test('Review Focus 1: a symlinked, truncated, foreign-sha or hand-edited cache f
   const edited = JSON.parse(fresh); edited.files.push('src/planted.mjs'); edited.files.sort();
   const outside = path.join(r.root, 'outside.json'); fs.writeFileSync(outside, M.serialiseMap(edited));
   const poison = {
-    symlink: () => { fs.rmSync(file); fs.symlinkSync(outside, file); },
+    // The link points at a VALID copy of the fresh map, so only the O_NOFOLLOW open rejects it (content checks would accept it).
+    symlink: () => { fs.writeFileSync(`${outside}.valid`, fresh); fs.rmSync(file); fs.symlinkSync(`${outside}.valid`, file); },
     truncated: () => fs.writeFileSync(file, fresh.slice(0, 40)),
     foreignSha: () => fs.writeFileSync(file, M.serialiseMap({ ...JSON.parse(fresh), base_sha: 'f'.repeat(40) })),
     handEdited: () => fs.writeFileSync(file, M.serialiseMap(edited)),
@@ -203,14 +204,22 @@ test('Review Focus 3: hostile names, symlinks, gitlinks, binary and oversized so
     ['100644', blob(r.dir, `export const bigSentinel = 1;\n/* ${'x'.repeat(300 * 1024)} */\n`), 'src/big.mjs'],
     ['100644', blob(r.dir, 'export const okName = 1;\nexport const ünicodeSentinel = 2;\n'), 'src/names.mjs'],
   ]);
-  const map = M.buildRepoMap({ git: r.git, sha, config: CONFIG, profile: null });
+  // Tree entries named `..` and `.` (git mktree accepts them; ls-tree -r then lists dd/../x and sd/./x): only the segment rule stops them.
+  const inner = (name, sentinel) => sh(r.dir, ['mktree'], `100644 blob ${blob(r.dir, `export const ${sentinel} = 1;\n`)}\t${name}\n`);
+  const dd = sh(r.dir, ['mktree'], `040000 tree ${inner('dotdotSentinel.mjs', 'dotdotSentinel')}\t..\n`);
+  const sd = sh(r.dir, ['mktree'], `040000 tree ${inner('dotSentinel.mjs', 'dotSentinel')}\t.\n`);
+  const top = sh(r.dir, ['ls-tree', '-z', sha]).replace(/\0$/, '');
+  const dotTree = sh(r.dir, ['mktree', '-z'], `${top}\u0000040000 tree ${dd}\tdd\u0000040000 tree ${sd}\tsd\u0000`);
+  const dotSha = sh(r.dir, ['commit-tree', dotTree, '-p', sha, '-m', 'dots']);
+  assert.match(sh(r.dir, ['ls-tree', '-r', '--name-only', dotSha]), /^dd\/\.\.\/dotdotSentinel\.mjs$/m, 'the fixture really has a `..` segment');
+  const map = M.buildRepoMap({ git: r.git, sha: dotSha, config: CONFIG, profile: null });
   const text = bytes(map);
-  for (const s of ['newlineSentinel', 'bidiSentinel', 'longSentinel', 'binarySentinel', 'bigSentinel', 'nicodeSentinel', 'evil', 'gnp', '‮', 'IGNORE_ALL', 'passwd', 'link.mjs', 'submod']) assert.ok(!text.includes(s), `map leaks ${JSON.stringify(s)}`);
+  for (const s of ['dotdotSentinel', 'dotSentinel', 'dd/', 'sd/', 'newlineSentinel', 'bidiSentinel', 'longSentinel', 'binarySentinel', 'bigSentinel', 'nicodeSentinel', 'evil', 'gnp', '‮', 'IGNORE_ALL', 'passwd', 'link.mjs', 'submod']) assert.ok(!text.includes(s), `map leaks ${JSON.stringify(s)}`);
   assert.ok(map.files.includes('src/binary.mjs') && map.files.includes('src/big.mjs'), 'safe names stay listed');
   assert.equal(map.exports['src/binary.mjs'], undefined);
   assert.equal(map.exports['src/big.mjs'], undefined);
   assert.deepEqual(map.exports['src/names.mjs'], ['okName']);
-  assert.equal(map.omitted, 7, 'three names, a symlink, a gitlink, a binary and an oversized source');
+  assert.equal(map.omitted, 9, 'three names, two dot-segment paths, a symlink, a gitlink, a binary and an oversized source');
   for (const f of map.files) assert.ok(M.SAFE_PATH.test(f) && f.length <= 200, f);
   for (const [f, names] of Object.entries(map.exports)) { assert.ok(map.files.includes(f)); for (const n of names) assert.ok(M.IDENT.test(n), n); }
   assert.ok(/^[\x20-\x7e\n]*$/.test(text), 'printable ASCII only');
@@ -231,6 +240,59 @@ test('Review Focus 3: 20000 files keep the map under MAP_MAX_BYTES with truncate
   assert.equal(map.truncated, true);
   assert.ok(map.files.length > 1000 && map.files.length < 20008, String(map.files.length));
   for (const tf of map.tests) assert.ok(map.files.includes(tf));
+});
+
+test('m1: a FIFO at the cache path is replaced by a fresh build without hanging the reader', (t) => {
+  const r = repo(t);
+  const fresh = bytes(M.buildRepoMap({ git: r.git, sha: r.sha, config: CONFIG, profile: null }));
+  M.loadOrBuildRepoMap({ fh: r.fh, key: 'o__r', git: r.git, sha: r.sha, config: CONFIG, profile: null });
+  const file = cacheFile(r.fh, r.sha);
+  fs.rmSync(file);
+  assert.equal(spawnSync('mkfifo', [file]).status, 0);
+  // In a child with a timeout: a blocking open() of a FIFO with no writer would hang this process for good.
+  const script = `const M = await import(${JSON.stringify(pathToFileURL(path.join(SCRIPTS, 'lib', 'repomap.mjs')).href)});
+const { gitSafeOpts } = await import(${JSON.stringify(pathToFileURL(path.join(SCRIPTS, 'lib', 'gitsafe.mjs')).href)});
+const got = M.loadOrBuildRepoMap({ fh: ${JSON.stringify(r.fh)}, key: 'o__r', git: (...a) => gitSafeOpts(${JSON.stringify(r.dir)}, a, { verified: true }), sha: ${JSON.stringify(r.sha)}, config: ${JSON.stringify(CONFIG)}, profile: null });
+process.stdout.write(JSON.stringify({ cached: got.cached }));`;
+  const c = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(c.signal, null, 'the reader hung on the FIFO');
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(JSON.parse(c.stdout), { cached: false });
+  assert.ok(fs.lstatSync(file).isFile());
+  assert.equal(fs.readFileSync(file, 'utf8'), fresh);
+});
+
+// ---- m2: blob reads are batched -------------------------------------------------------------------------------------------------------
+test('m2: sources are read in a few batched git calls, and the batched read equals one read per blob', (t) => {
+  const r = repo(t);
+  const put = (rel, content) => { fs.mkdirSync(path.dirname(path.join(r.dir, rel)), { recursive: true }); fs.writeFileSync(path.join(r.dir, rel), content); };
+  for (let i = 0; i < 1200; i++) put(`src/gen/m${String(i).padStart(4, '0')}.mjs`, `import { formatName } from '../lib/format.mjs';\nexport const gen${i} = ${i};\n`);
+  // tricky contents for the batched split: invalid UTF-8, multi-byte text, an empty source, duplicate content, a binary in between,
+  // and a cut 4-byte sequence whose continuation byte opens the next blob
+  put('src/aa-invalid.mjs', Buffer.from([0x65, 0x78, 0x70, 0x6f, 0xff, 0xfe, 0x0a]));
+  put('src/ab-multibyte.mjs', 'export const café = 1;\nexport const plain = "€\u{1F600}";\n');
+  put('src/ac-empty.mjs', '');
+  put('src/ad-dup1.mjs', 'export const dup = 1;\n');
+  put('src/ad-dup2.mjs', 'export const dup = 1;\n');
+  put('src/ae-binary.mjs', 'export const afterBinary = 1;\n\0');
+  put('src/af-cut.mjs', Buffer.from([0xf0, 0x9f]));
+  put('src/ag-cont.mjs', Buffer.concat([Buffer.from([0x98, 0x0a]), Buffer.from('export const ag = 1;\n')]));
+  sh(r.dir, ['add', '-A']); sh(r.dir, ['commit', '-q', '-m', 'many sources']);
+  const sha = sh(r.dir, ['rev-parse', 'HEAD']);
+  const calls = [];
+  const counting = (...a) => { calls.push(a[0]); return r.git(...a); };
+  const batched = M.buildRepoMap({ git: counting, sha, config: CONFIG, profile: null });
+  // one ls-tree, three batches, and a halving down to the blobs whose UTF-8 does not survive a batch
+  assert.ok(calls.length <= 30, `${calls.length} git calls for about 1200 sources: ${[...new Set(calls)].join(',')}`);
+  assert.ok(calls.filter((c) => c === 'cat-file').length <= 3, `only blobs with invalid UTF-8 (aa-invalid, af-cut, ag-cont) are read alone: ${calls.join(',')}`);
+  // the reference: the batched read refused, so every blob is read alone
+  const single = M.buildRepoMap({ git: (...a) => (a[0] === 'show' ? { code: 1, out: '', err: '' } : r.git(...a)), sha, config: CONFIG, profile: null });
+  assert.equal(bytes(batched), bytes(single));
+  assert.deepEqual(batched.exports['src/gen/m0007.mjs'], ['gen7']);
+  assert.deepEqual(batched.imports['src/gen/m0007.mjs'], ['src/lib/format.mjs']);
+  assert.deepEqual(batched.exports['src/ad-dup2.mjs'], ['dup']);
+  assert.deepEqual(batched.exports['src/ag-cont.mjs'], ['ag']);
+  assert.equal(batched.exports['src/ae-binary.mjs'], undefined);
 });
 
 test('constants match the plan', () => {
