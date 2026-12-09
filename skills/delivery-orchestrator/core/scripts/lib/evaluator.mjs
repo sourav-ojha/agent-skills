@@ -362,16 +362,17 @@ export const EVALUATOR_MIN_START_S = 60;
 // U48: the expected tokens (tokensOf) of one evaluator session, for the verification budget preflight (nUi x 2 x this). Slice 0
 // measured 48 real sessions on a one-page task UI (docs/factory/spikes/browser-sandbox.md): mean 7,888, max 10,421 tokensOf (plus a
 // mean 59,600 cache_read, not counted). 25,000 is about 3x the mean, for real pages with bigger snapshots; the benchmark recalibrates it.
-// Per-scenario turn budget (Phase 4): 12 + 4 x (setup + steps) + 2 x expect, never above the configured evaluator max turns and never
+// Per-scenario turn budget (Phase 4): 20 + 4 x (setup + steps) + 2 x expect, never above the configured evaluator max turns and never
 // below 5 (verifyFeature rejects a configured maxTurns under 5 for a ui set; a smaller or unusable value here gives that same floor).
 // A session that hits its cap is a `max_turns` EvaluatorFault (a hold, retried once), never a pass. Defensive: a missing or non-array
 // list counts as empty and no input gives NaN, Infinity or a negative number.
 export const UI_TURN_FLOOR = 5;
 export function uiTurnCap(sc, maxTurns) {
   const n = (a) => (Array.isArray(a) ? a.length : 0);
-  const want = 12 + 4 * (n(sc?.setup) + n(sc?.steps)) + 2 * n(sc?.expect);
-  const ceil = typeof maxTurns === 'number' && !Number.isNaN(maxTurns) ? Math.floor(maxTurns) : 0;
-  return Math.max(UI_TURN_FLOOR, Math.min(ceil, want));
+  const want = 20 + 4 * (n(sc?.setup) + n(sc?.steps)) + 2 * n(sc?.expect);
+  // A non-number or NaN maxTurns is unusable (verifyFeature rejects it first): the floor, explicitly.
+  if (typeof maxTurns !== 'number' || Number.isNaN(maxTurns)) return UI_TURN_FLOOR;
+  return Math.max(UI_TURN_FLOOR, Math.min(Math.floor(maxTurns), want));
 }
 export const EVALUATOR_ESTIMATE_TOKENS = 25000;
 const TEARDOWN_GRACE_MS = 10000; // U41 step 2

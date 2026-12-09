@@ -210,6 +210,22 @@ test('faults: every false pass, broken surface, broken reply or stream, and a ti
   }
 });
 
+test('a session that hits max_turns is an EvaluatorFault (a hold), never a pass, even when its stream carries a perfect pass reply', async (t) => {
+  const a = await app(t);
+  const opts = [];
+  let r;
+  r = rig(t, a, { seams: { runSession: async (o) => {
+    opts.push(o.maxTurns);
+    const res = await S.runSession({ ...o, claudeBin: r.f.bin, killGraceMs: 300 }); // the honest-pass stream, then the cap reported as hit
+    return { ...res, ok: false, failure: { kind: 'max_turns', resetAt: null } };
+  } } });
+  const e = await runFault(r, plain, r.ctx({ maxTurns: 26 }));
+  assert.ok(e instanceof EV.EvaluatorFault, String(e));
+  assert.equal(e.reason, 'max_turns');
+  assert.deepEqual(opts, [26], 'the cap reaches the session');
+  assert.equal(r.rec.sessions.length, 1);
+});
+
 test('faults: a truncated stream and a timeout', async (t) => {
   const a = await app(t);
   const tr = rig(t, a, { plan: 'truncated', fakeCfg: { padChars: 8.5 * 1024 * 1024 } });

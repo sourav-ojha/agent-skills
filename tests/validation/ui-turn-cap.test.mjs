@@ -114,16 +114,16 @@ const of = (log, k) => log.filter((e) => e[0] === k);
 
 const sc = (setup, steps, expect) => ({ setup: Array(setup).fill('s'), steps: Array(steps).fill('t'), expect: Array(expect).fill('e') });
 
-test('uiTurnCap: 12 + 4 x (setup + steps) + 2 x expect, capped by maxTurns', () => {
-  assert.equal(EV.uiTurnCap(sc(0, 1, 1), 60), 18);
-  assert.equal(EV.uiTurnCap({ steps: ['a'], expect: ['b'] }, 60), 18, 'setup is optional');
+test('uiTurnCap: 20 + 4 x (setup + steps) + 2 x expect, capped by maxTurns', () => {
+  assert.equal(EV.uiTurnCap(sc(0, 1, 1), 60), 26);
+  assert.equal(EV.uiTurnCap({ steps: ['a'], expect: ['b'] }, 60), 26, 'setup is optional');
   assert.equal(EV.uiTurnCap(sc(20, 20, 10), 60), 60);
-  assert.equal(EV.uiTurnCap(sc(20, 20, 10), 1000), 12 + 160 + 20);
+  assert.equal(EV.uiTurnCap(sc(20, 20, 10), 1000), 20 + 160 + 20);
   assert.equal(EV.uiTurnCap(sc(0, 1, 1), 10), 10, 'never above maxTurns');
 });
 
 test('uiTurnCap: never below 5, never above maxTurns when maxTurns >= 5, and the floor for a smaller maxTurns', () => {
-  assert.equal(EV.uiTurnCap(sc(0, 0, 0), 60), 12);
+  assert.equal(EV.uiTurnCap(sc(0, 0, 0), 60), 20);
   assert.equal(EV.uiTurnCap(sc(0, 1, 1), 5), 5);
   assert.equal(EV.uiTurnCap(sc(0, 1, 1), 6), 6);
   for (const m of [4, 1, 0, -3]) assert.equal(EV.uiTurnCap(sc(0, 1, 1), m), 5, `maxTurns ${m}: the verifyFeature floor of 5`);
@@ -137,11 +137,11 @@ test('uiTurnCap: defensive input never gives NaN, Infinity or a negative number'
       const v = EV.uiTurnCap(s, 60); assert.ok(ok(v) && v <= 60, `${k}=${String(bad)} -> ${v}`);
     }
   }
-  for (const s of [undefined, null, {}, 'x', 5, []]) { const v = EV.uiTurnCap(s, 60); assert.ok(ok(v) && v <= 60, String(s)); assert.equal(v, 12); }
+  for (const s of [undefined, null, {}, 'x', 5, []]) { const v = EV.uiTurnCap(s, 60); assert.ok(ok(v) && v <= 60, String(s)); assert.equal(v, 20); }
   for (const m of [NaN, undefined, null, 'x', -Infinity, -1, 0]) assert.equal(EV.uiTurnCap(sc(0, 1, 1), m), 5, `maxTurns ${String(m)}`);
-  assert.equal(EV.uiTurnCap(sc(0, 1, 1), 40.7), 18);
+  assert.equal(EV.uiTurnCap(sc(0, 1, 1), 40.7), 26);
   assert.equal(EV.uiTurnCap(sc(0, 20, 20), 40.7), 40, 'a fractional maxTurns is floored, not exceeded');
-  assert.equal(EV.uiTurnCap(sc(0, 1, 1), Infinity), 18);
+  assert.equal(EV.uiTurnCap(sc(0, 1, 1), Infinity), 26);
   const huge = { steps: new Array(1e6).fill('s'), expect: new Array(1e6).fill('e') };
   assert.equal(EV.uiTurnCap(huge, 60), 60);
   assert.equal(EV.uiTurnCap(huge, 1000), 1000);
@@ -153,13 +153,13 @@ test('verifyFeature: each ui session gets the cap of its own scenario', async (t
   const r = await VF.verifyFeature(w.args(), useams(w));
   assert.equal(r.verdict, 'pass');
   const got = of(w.log, 'ui').map((e) => [e[1], e[2].maxTurns]);
-  assert.deepEqual(got, [['S-1', 18], ['S-1', 18], ['S-2', 22], ['S-2', 22], ['S-3', 12 + 28 + 6], ['S-3', 12 + 28 + 6]]);
+  assert.deepEqual(got, [['S-1', 26], ['S-1', 26], ['S-2', 30], ['S-2', 30], ['S-3', 20 + 28 + 6], ['S-3', 20 + 28 + 6]]);
 });
 
 test('verifyFeature: the configured evaluator max turns is the ceiling', async (t) => {
   const w = await uworld(t, { scenarios: doc([ui1, ui2]) });
   await VF.verifyFeature(w.args({ evaluator: { maxTurns: 20 } }), useams(w));
-  assert.deepEqual(of(w.log, 'ui').map((e) => e[2].maxTurns), [18, 18, 20, 20]);
+  assert.deepEqual(of(w.log, 'ui').map((e) => e[2].maxTurns), [20, 20, 20, 20]);
   const w2 = await uworld(t, { scenarios: doc([ui1]) });
   await VF.verifyFeature(w2.args({ evaluator: { maxTurns: 5 } }), useams(w2));
   assert.deepEqual(of(w2.log, 'ui').map((e) => e[2].maxTurns), [5, 5]);
