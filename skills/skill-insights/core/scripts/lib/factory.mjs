@@ -1,6 +1,7 @@
 // Join factory run records (<project>/.skill-runs/factory-runs.jsonl) to transcript token turns. Pure; no I/O.
 // A turn belongs to a record when it is from the same project hash and its timestamp is inside [ts_start, ts_end].
 // A turn that falls inside several records' windows is counted in each and marks them all 'ambiguous'.
+import { STAGES, subagentRole, sessionStages, splitStages } from './stages.mjs';
 
 // Latest record per (run, feature): a feature can be written more than once (e.g. failed, then merged).
 export function latestPerFeature(lines) {
@@ -50,4 +51,108 @@ export function coverage(records, turns) {
     out.push({ ...c, ratio_tokens: c.tokens_total ? c.tokens_attributed / c.tokens_total : null, ratio_turns: c.turns_total ? c.turns_attributed / c.turns_total : null }); // null: no turns in the window, nothing to attribute
   }
   return out;
+}
+
+// ---- Phase 4: per-stage attribution, joined by session id (Rulings 2-4) ----------------------------------------------------------
+
+const FIX_BRIEFS = ['local_fix', 'antigaming_fix', 'ci_fix', 'symptom_fix'];
+// Records keep the exact brief and the continue flag; reports group them (Ruling 2).
+export function briefGroup(s) {
+  if (!s || typeof s !== 'object') return null;
+  if (s.continue === true) return 'continue';
+  if (s.brief === 'build') return 'build';
+  return FIX_BRIEFS.includes(s.brief) ? 'fix' : null;
+}
+const groupKey = (s) => (s.role === 'builder' ? (briefGroup(s) ? `builder/${briefGroup(s)}` : 'builder') : s.role);
+const recordedTokens = (s) => (Number.isFinite(s.tokens) ? Math.max(0, s.tokens) : num(s.in) + num(s.out) + num(s.cache_create));
+const zeroStages = () => Object.fromEntries(STAGES.map((k) => [k, 0]));
+const addTo = (a, b) => { for (const k of STAGES) a[k] += b[k]; };
+const sumStages = (s) => STAGES.reduce((t, k) => t + s[k], 0);
+const sessionsOf = (r) => (Array.isArray(r?.sessions) ? r.sessions : []).filter((s) => s && typeof s === 'object' && ['builder', 'author', 'evaluator'].includes(s.role));
+
+// records: factory-run records (sessions may include author sessions {role:'author', id, tokens}). byId: session id -> {entries,
+// subagents: [{entries}], folder} for every recorded id whose transcript was found (already deduped). windowTurns: usage turns of
+// transcripts whose id is in no record, {id, folder, ts, tokens, cache_read}. A row's coverage is linked / (linked + unlinked +
+// missing): unlinked turns are those inside its window in a folder where one of its ids was found (each turn goes to one feature,
+// the one that started last), missing is the recorded tokens of sessions without a transcript. An id listed by several records is
+// counted once, in the record that ended last; each of those rows counts it in shared_ids.
+export function attributeFeatures(records, byId, windowTurns) {
+  const recs = records || [];
+  const end = (r) => { const t = Date.parse(r?.ts_end); return Number.isFinite(t) ? t : -Infinity; };
+  const owner = new Map(); const holders = new Map();
+  recs.forEach((r, i) => {
+    for (const s of sessionsOf(r)) {
+      if (typeof s.id !== 'string' || !s.id) continue;
+      const h = holders.get(s.id) || new Set(); h.add(i); holders.set(s.id, h);
+      const prev = owner.get(s.id);
+      if (prev === undefined || end(r) >= end(recs[prev])) owner.set(s.id, i);
+    }
+  });
+  const folders = recs.map(() => new Set());
+  const rows = recs.map((r, i) => {
+    const row = { run: r.run ?? null, feature: r.feature ?? null, criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, verdict: r.verdict ?? null, outcome: r.outcome ?? null,
+      tokens: 0, cache_read: 0, stages: zeroStages(), fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, shared_ids: 0, coverage: null };
+    const seen = new Set();
+    for (const s of sessionsOf(r)) {
+      const id = typeof s.id === 'string' && s.id ? s.id : null;
+      if (id) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (holders.get(id).size > 1) { row.shared_ids++; if (owner.get(id) !== i) { const t = byId?.get(id); if (t) folders[i].add(t.folder); continue; } }
+      }
+      const key = groupKey(s);
+      const t = id ? byId?.get(id) : null;
+      if (!t) { const n = recordedTokens(s); row.missing_ids++; row.missing_tokens += n; (row.by_role_group[key] ||= []).push(n); continue; }
+      folders[i].add(t.folder);
+      const group = s.role === 'builder' ? briefGroup(s) : null;
+      let total = 0;
+      for (const p of [{ entries: t.entries, sub: null }, ...(Array.isArray(t.subagents) ? t.subagents : []).map((x) => ({ entries: x.entries, sub: subagentRole(x.entries) }))]) {
+        const st = sessionStages(p.entries, { role: s.role, group, subagentRole: p.sub });
+        addTo(row.stages, st); total += sumStages(st);
+        if (group === 'fix' || group === 'continue') addTo(row.fix_split, splitStages(p.entries, { subagentRole: p.sub }));
+        for (const e of p.entries || []) if (e.usage) row.cache_read += num(e.usage.cacheRead);
+      }
+      row.linked_tokens += total; (row.by_role_group[key] ||= []).push(total);
+    }
+    return row;
+  });
+  const wins = recs.map((r) => [Date.parse(r?.ts_start), Date.parse(r?.ts_end)]);
+  for (const w of windowTurns || []) {
+    if (owner.has(w.id)) continue;
+    let best = -1;
+    recs.forEach((_, i) => { const [a, b] = wins[i]; if (folders[i].has(w.folder) && w.ts >= a && w.ts <= b && (best < 0 || a > wins[best][0])) best = i; });
+    if (best >= 0) rows[best].unlinked_tokens += num(w.tokens);
+  }
+  for (const row of rows) {
+    row.tokens = row.linked_tokens + row.missing_tokens;
+    const d = row.linked_tokens + row.unlinked_tokens + row.missing_tokens;
+    row.coverage = d > 0 ? row.linked_tokens / d : null;
+  }
+  return rows;
+}
+
+// Nearest rank: the smallest value with at least p of the values at or below it.
+export function percentile(xs, p) {
+  const v = (xs || []).filter(Number.isFinite).sort((a, b) => a - b);
+  if (!v.length) return null;
+  return v[Math.min(v.length, Math.max(1, Math.ceil(p * v.length - 1e-9))) - 1];
+}
+const dist = (xs) => ({ n: xs.length, median: percentile(xs, 0.5), p90: percentile(xs, 0.9) });
+
+// role_group: per session (tokens of its transcript, or its recorded tokens when the transcript is missing). stage: per feature with
+// linked tokens. coverage: the attribution rule (Global Constraints): at least 90% overall on at least 10 features.
+export function stageSummary(rows) {
+  const rs = rows || [];
+  const groups = new Map();
+  for (const r of rs) for (const [k, xs] of Object.entries(r.by_role_group || {})) groups.set(k, [...(groups.get(k) || []), ...xs]);
+  const linked = rs.filter((r) => r.linked_tokens > 0);
+  const counted = rs.filter((r) => r.coverage !== null && r.coverage !== undefined);
+  const den = (r) => r.linked_tokens + r.unlinked_tokens + num(r.missing_tokens);
+  const total = counted.reduce((t, r) => t + den(r), 0);
+  const overall = total > 0 ? counted.reduce((t, r) => t + r.linked_tokens, 0) / total : null;
+  return {
+    role_group: [...groups.keys()].sort().map((key) => ({ key, ...dist(groups.get(key)) })),
+    stage: STAGES.map((stage) => ({ stage, ...dist(linked.map((r) => r.stages[stage])) })),
+    coverage: { features: counted.length, at_least_90: counted.filter((r) => r.coverage >= 0.9).length, overall, rule_met: counted.length >= 10 && overall !== null && overall >= 0.9 },
+  };
 }

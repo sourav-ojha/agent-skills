@@ -9,7 +9,8 @@ import { parseSession } from './lib/transcripts.mjs';
 import { readConversations, workspaces } from './lib/agyio.mjs';
 import { windows, inventory, dedupeSessions } from './lib/analyze.mjs';
 import { parseRunLog, summarizeRuns } from './lib/runs.mjs';
-import { joinTokens, coverage, latestPerFeature } from './lib/factory.mjs';
+import { joinTokens, coverage, latestPerFeature, attributeFeatures, stageSummary } from './lib/factory.mjs';
+import { turnTokens } from './lib/stages.mjs';
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -139,13 +140,53 @@ function exportBundle() {
   emit(L.join('\n'));
 }
 
-function runsFactory() {
-  let log, folders, source, missing;
+// Transcripts of the recorded session ids (Ruling 3): one listing per project folder; a folder is read only when it holds
+// <id>.jsonl or <id>/ for a recorded id, and then every transcript in it (main and subagents) is parsed and deduped together, so a
+// fork that repeats its parent counts each turn once. Recorded ids go to byId; the turns of every other transcript there are
+// windowTurns, for the unlinked share. Folder names are hashed; nothing here is printed.
+function loadById(ids) {
+  const byId = new Map(); const windowTurns = [];
+  if (!ids.size || !fs.existsSync(projectsDir)) return { byId, windowTurns };
+  const read = (f) => { try { return parseSession(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+  for (const p of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+    if (!p.isDirectory()) continue;
+    const dir = path.join(projectsDir, p.name);
+    let names; try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    if (!names.some((e) => (e.isFile() && e.name.endsWith('.jsonl') && ids.has(e.name.slice(0, -6))) || (e.isDirectory() && ids.has(e.name)))) continue;
+    const folder = hash(p.name);
+    const sessions = []; const found = new Set();
+    for (const e of names) {
+      if (e.isFile() && e.name.endsWith('.jsonl')) {
+        const id = e.name.slice(0, -6); const s = read(path.join(dir, e.name));
+        if (s) { sessions.push({ project: folder, sessionId: id, id, entries: s.entries }); if (ids.has(id)) found.add(id); }
+      } else if (e.isDirectory()) {
+        let subs; try { subs = fs.readdirSync(path.join(dir, e.name, 'subagents'), { withFileTypes: true }); } catch { continue; }
+        for (const f of subs) {
+          if (!f.isFile() || !f.name.endsWith('.jsonl')) continue;
+          const s = read(path.join(dir, e.name, 'subagents', f.name));
+          if (s) { sessions.push({ project: folder, sessionId: `${e.name}/${f.name}`, id: e.name, sub: true, entries: s.entries }); if (ids.has(e.name)) found.add(e.name); }
+        }
+      }
+    }
+    // A transcript that only repeats another (dedupe drops it) is still found: it adds no tokens, and it is not missing.
+    for (const id of found) if (!byId.has(id)) byId.set(id, { entries: [], subagents: [], folder });
+    for (const s of dedupeSessions(sessions)) {
+      if (ids.has(s.id)) {
+        const t = byId.get(s.id);
+        if (s.sub) t.subagents.push({ entries: s.entries }); else t.entries = t.entries.concat(s.entries);
+      } else for (const e of s.entries) if (e.usage) windowTurns.push({ id: s.id, folder, ts: e.ts, tokens: turnTokens(e.usage), cache_read: e.usage.cacheRead });
+    }
+  }
+  return { byId, windowTurns };
+}
+
+async function runsFactory() {
+  let log, folders, source, missing, fh;
   if (opt.repo !== undefined) {
     // Driver-mode records: $FACTORY_HOME/records/<owner>__<repo>.jsonl. The record carries only the project hash, so the transcript
     // folders are the ones in the projects dir whose name hashes to a project in the records.
     if (!/^[\w.-]+\/[\w.-]+$/.test(String(opt.repo)) || String(opt.repo).split('/').some((x) => x.startsWith('.'))) die('--repo must be OWNER/NAME');
-    const fh = process.env.FACTORY_HOME || path.join(home, '.factory');
+    fh = process.env.FACTORY_HOME || path.join(home, '.factory');
     log = path.join(fh, 'records', `${String(opt.repo).replace(/\//g, '__')}.jsonl`);
     source = 'FACTORY_HOME/records/' + path.basename(log);
     missing = `no factory run records found (${source} is missing). Run \`factory run\` first.`;
@@ -168,7 +209,6 @@ function runsFactory() {
   }
   const turns = [];
   const haveFolder = folders.some((f) => fs.existsSync(path.join(projectsDir, f)));
-  if (!haveFolder) console.log('no transcript folder found for this project: token columns and attribution coverage are unavailable');
   for (const folder of folders) {
     if (!fs.existsSync(path.join(projectsDir, folder))) continue;
     for (const s of loadSessions(folder, { subagents: true })) {
@@ -177,18 +217,46 @@ function runsFactory() {
   }
   const rows = joinTokens(records, turns);
   const cov = coverage(records, turns);
+
+  // Per-stage attribution (Phase 4). In --repo mode the feature's author sessions come from FACTORY_HOME/records/<key>/author-usage.jsonl,
+  // read with the delivery-orchestrator's own reader when that skill is installed beside this one.
+  let authorNote = null;
+  let readAuthorSessions = null;
+  if (opt.repo !== undefined) {
+    try { ({ readAuthorSessions } = await import(new URL('../../../delivery-orchestrator/core/scripts/lib/usage.mjs', import.meta.url))); } catch { authorNote = 'author sessions not joined: the delivery-orchestrator skill is not installed beside skill-insights'; }
+  }
+  const key = opt.repo !== undefined ? String(opt.repo).replace(/\//g, '__') : null;
+  const attrRecs = records.map((r) => ({ ...r, sessions: [...(Array.isArray(r.sessions) ? r.sessions : []), ...(readAuthorSessions && typeof r.feature === 'string' ? readAuthorSessions(fh, key, r.feature).map((a) => ({ role: 'author', id: a.id, tokens: a.tokens })) : [])] }));
+  const ids = new Set(attrRecs.flatMap((r) => r.sessions).map((s) => s?.id).filter((id) => typeof id === 'string' && /^[A-Za-z0-9-]{1,128}$/.test(id)));
+  const { byId, windowTurns } = loadById(ids);
+  const stageRows = attributeFeatures(attrRecs, byId, windowTurns);
+  const summary = stageSummary(stageRows);
+  if (opt.json) { emit(JSON.stringify({ rows: stageRows, summary }, null, 2), log); return; }
+
+  if (!haveFolder) console.log('no transcript folder found for this project: the token columns and run coverage below are unavailable (the per-stage tables join by session id instead)');
   if (opt.out) emit(rows.map((r) => JSON.stringify(r)).join('\n'), log);
   else {
     console.log('feature | tier | outcome | turns | in | out | cache-create | cache-read | status');
     for (const r of rows) console.log(`${r.feature} | ${r.tier ?? '-'} | ${r.outcome} | ${r.turns} | ${k(r.tokens_in)} | ${k(r.tokens_out)} | ${k(r.cache_create)} | ${k(r.cache_read)} | ${r.status}${r.ambiguous_turns ? ` (${r.ambiguous_turns} shared turn(s), ${k(r.ambiguous_tokens)} tokens)` : ''}`);
   }
   const pct = (v) => (v == null ? 'n/a' : `${(v * 100).toFixed(0)}%`);
+  const kk = (v) => (v == null ? '-' : k(v));
   for (const c of cov) console.log(`attribution run ${c.run}: ${pct(c.ratio_tokens)} of tokens, ${pct(c.ratio_turns)} of ${c.turns_total} turn(s) in the run window fall inside a feature window`);
   if (rows.some((r) => r.status === 'ambiguous')) console.log('note: ambiguous rows share turns with another feature; their tokens are counted in each row, so do not sum ambiguous rows');
+  console.log('\ntokens by role and brief kind (median, p90)\nrole/brief | sessions | median | p90');
+  for (const g of summary.role_group) console.log(`${g.key} | ${g.n} | ${kk(g.median)} | ${kk(g.p90)}`);
+  console.log('\ntokens by stage (per feature with linked transcripts; median, p90)\nstage | features | median | p90');
+  for (const g of summary.stage) console.log(`${g.stage} | ${g.n} | ${kk(g.median)} | ${kk(g.p90)}`);
+  const total = stageRows.filter((r) => r.coverage !== null).reduce((t, r) => t + r.linked_tokens + r.unlinked_tokens + r.missing_tokens, 0);
+  console.log(`attribution: ${pct(summary.coverage.overall)} of ${k(total)} tokens over ${summary.coverage.features} features; rule (>=90% on >=10 features): ${summary.coverage.rule_met ? 'met' : 'not met'}`);
+  const miss = stageRows.reduce((t, r) => t + r.missing_ids, 0); const shared = stageRows.filter((r) => r.shared_ids).length;
+  if (miss) console.log(`note: ${miss} recorded session(s) have no transcript; their recorded tokens count against coverage`);
+  if (shared) console.log(`note: ${shared} row(s) share a session id with another record; it is counted once, in the record that ended last`);
+  if (authorNote) console.log(`note: ${authorNote}`);
 }
 
 if (cmd === 'export') { exportBundle(); process.exit(0); }
-if (cmd === 'runs-factory') { runsFactory(); process.exit(0); }
+if (cmd === 'runs-factory') { await runsFactory(); process.exit(0); }
 const sessions = host === 'antigravity' ? await loadAgySessions() : loadSessions();
 if (!sessions.length) { console.log('no sessions found (0 sessions in range)'); process.exit(0); }
 
