@@ -45,13 +45,13 @@
       "id": "a09-dynamic-reached",
       "patch": "a09-dynamic-reached.patch",
       "app": "affected-app-dyn",
-      "expect_all": true
+      "expect_all": false
     },
     {
       "id": "a10-runtime-file",
       "patch": "a10-runtime-file.patch",
       "app": "affected-app-dyn",
-      "expect_all": true
+      "expect_all": false
     },
     {
       "id": "a11-css-read",

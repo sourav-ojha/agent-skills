@@ -40,8 +40,8 @@ const mapOf = (r) => M.buildRepoMap({ git: r.git, sha: r.sha, config: CONFIG, pr
 const ch = (p, status = 'M') => ({ path: p, status });
 
 // ---- testsFor ------------------------------------------------------------------------------------------------------------------------
-test('REPO_MAP_VERSION is 3 and a map carries testsFor between tests and rules', () => {
-  assert.equal(M.REPO_MAP_VERSION, 3);
+test('REPO_MAP_VERSION is 4 and a map carries testsFor between tests and rules', () => {
+  assert.equal(M.REPO_MAP_VERSION, 4);
   const r = repoOf(test, null, APP);
   const map = mapOf(r);
   assert.deepEqual(Object.keys(map), ['version', 'base_sha', 'config_hash', 'files', 'exports', 'imports', 'dynamic', 'tests', 'testsFor', 'rules', 'omitted', 'truncated']);
@@ -77,7 +77,7 @@ test('testsFor: import cycles, tests importing tests, a re-export barrel chain',
   assert.deepEqual(M.affectedTests(map, [ch('tests/helper.test.mjs')]).tests, ['tests/helper.test.mjs', 'tests/one.test.mjs']);
 });
 
-test('testsFor: a test whose closure holds a dynamic-import file appears under every source, and the selection then answers all', (t) => {
+test('testsFor: a test whose closure holds a dynamic-import file appears under every source, so the selection includes it without answering all (r2 ruling)', (t) => {
   const r = repoOf(t, {
     'src/x.mjs': 'export const x = 1;\n',
     'src/y.mjs': 'export const y = 2;\n',
@@ -89,8 +89,8 @@ test('testsFor: a test whose closure holds a dynamic-import file appears under e
   assert.deepEqual(map.dynamic, ['src/loader.mjs']);
   assert.deepEqual(map.testsFor['src/y.mjs'], ['tests/dyn.test.mjs']);
   assert.deepEqual(map.testsFor['src/x.mjs'], ['tests/dyn.test.mjs', 'tests/x.test.mjs']);
-  const a = M.affectedTests(map, [ch('src/y.mjs')]);
-  assert.equal(a.all, true); assert.match(a.why, /dynamic/);
+  assert.deepEqual(M.affectedTests(map, [ch('src/y.mjs')]), { all: false, tests: ['tests/dyn.test.mjs'], why: null });
+  assert.deepEqual(M.affectedTests(map, [ch('src/x.mjs')]).tests, ['tests/dyn.test.mjs', 'tests/x.test.mjs']);
 });
 
 // ---- affectedTests -------------------------------------------------------------------------------------------------------------------
@@ -155,7 +155,7 @@ test('a version 1 cache file is rebuilt, a hand-edited testsFor is rejected', (t
   fs.writeFileSync(file, M.serialiseMap({ ...rest, version: 1 }));
   const again = M.loadOrBuildRepoMap(args);
   assert.equal(again.cached, false);
-  assert.equal(again.map.version, 3);
+  assert.equal(again.map.version, 4);
   assert.deepEqual(again.map.testsFor, first.map.testsFor);
   assert.equal(fs.readFileSync(file, 'utf8'), M.serialiseMap(first.map));
   // hand edits: a test dropped from a source's list; an extra key
@@ -187,8 +187,10 @@ test('harness over cases-affected: misses 0, every case selected as expected (CL
   assert.deepEqual(by.a01.tests, ['tests/detail.test.mjs', 'tests/format.test.mjs', 'tests/list.test.mjs']);
   assert.ok(by.a01.failing.length >= 1, 'the a01 change really breaks tests, so selection is exercised');
   assert.equal(by.a06.all, false); assert.deepEqual(by.a06.tests, ['tests/list.test.mjs']);
-  for (const k of ['a02', 'a03', 'a04', 'a05', 'a07', 'a08', 'a09', 'a10', 'a11']) assert.equal(by[k].all, true, k);
-  // M3: the `all` answer was needed: a test outside the static graph really fails
+  for (const k of ['a02', 'a03', 'a04', 'a05', 'a07', 'a08', 'a11']) assert.equal(by[k].all, true, k);
+  // a09/a10: the failing test is dynamic, so it is in the always set and selected without an `all` answer (r2 ruling); a11 (a css file
+  // read at runtime, no testsFor entry) is the case where `all` is what catches the failing test
+  for (const k of ['a09', 'a10']) { assert.equal(by[k].all, false, k); assert.deepEqual(by[k].tests, ['tests/dyn.test.mjs', 'tests/tokens.test.mjs'], k); for (const f of by[k].failing) assert.ok(by[k].tests.includes(f), `${k} ${f}`); }
   for (const k of ['a09', 'a10', 'a11']) assert.ok(by[k].failing.length >= 1, `${k} breaks a test`);
   assert.deepEqual(by.a10.failing, ['tests/dyn.test.mjs']);
   assert.deepEqual(by.a11.failing, ['tests/tokens.test.mjs']);
@@ -317,7 +319,7 @@ test('a changed non-test-shaped support file nothing imports answers all; test-s
     'tests/a.test.mjs': "import '../src/a.mjs';\nimport { h } from './helpers.mjs';\n", 'tests/b.test.mjs': "import '../src/a.mjs';\n" });
   const map = mapOf(r);
   const s = M.affectedTests(map, [ch('tests/setup.mjs')]);
-  assert.equal(s.all, true); assert.match(s.why, /support/);
+  assert.equal(s.all, true); assert.ok(s.why.length > 0);
   assert.deepEqual(M.affectedTests(map, [ch('tests/a.test.mjs')]), { all: false, tests: ['tests/a.test.mjs'], why: null });
   assert.deepEqual(M.affectedTests(map, [ch('tests/helpers.mjs')]).tests, ['tests/a.test.mjs', 'tests/helpers.mjs']);
 });
@@ -372,4 +374,104 @@ test('harness: tests failing at base are base_failing and never misses', (t) => 
   assert.equal(res.base_failing, 1);
   const cli = spawnSync(process.execPath, [AFFECTED_CLI, '--app', app, '--cases-dir', cases], { encoding: 'utf8', timeout: 60000 });
   assert.equal(cli.status, 0, cli.stdout); assert.match(cli.stdout, /^base_failing: 1$/m);
+});
+
+// ---- round 2 -------------------------------------------------------------------------------------------------------------------------------
+Object.assign(UNSEEN, {
+  'import.meta.resolve': { 'tests/p.test.mjs': chk("import fs from 'node:fs';\nconst VALUE = /'(\\w+)'/.exec(fs.readFileSync(new URL(import.meta.resolve('../src/data.mjs')), 'utf8'))[1];") },
+  'require.resolve (CJS test)': { 'tests/p.test.cjs': "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\nconst VALUE = /'(\\w+)'/.exec(fs.readFileSync(require.resolve('../src/data.mjs'), 'utf8'))[1];\ntest('p', () => { assert.equal(VALUE, 'one'); });\n" },
+  'comment between from and the path': { 'tests/p.test.mjs': chk("import { VALUE } from /* c */ '../src/data.mjs';") },
+  'a line that opens with */ then imports': { 'tests/p.test.mjs': chk("/**\n * doc\n */ import { VALUE } from '../src/data.mjs';") },
+  'a JSDoc line closing then code': { 'tests/p.test.mjs': chk("/*\n * doc */ import { VALUE } from '../src/data.mjs';") },
+  'CR-only line endings': { 'tests/p.test.mjs': '// header\r' + chk("import { VALUE } from '../src/data.mjs';").replace(/\n/g, '\r') },
+});
+for (const name of ['import.meta.resolve', 'require.resolve (CJS test)', 'comment between from and the path', 'a line that opens with */ then imports', 'a JSDoc line closing then code', 'CR-only line endings']) {
+  test(`fails closed (round 2): ${name}`, (t) => {
+    const { a, ok } = covers(t, UNSEEN[name], name.startsWith('require') ? 'tests/p.test.cjs' : 'tests/p.test.mjs');
+    assert.ok(ok, JSON.stringify(a));
+  });
+}
+
+test('setup files: whatever a support file under tests/ reaches has no testsFor entry (answers all), imported helpers still narrow', (t) => {
+  const r = repoOf(t, { 'src/polyfill.mjs': 'globalThis.LOCALE = "en";\n', 'src/a.mjs': 'export const a = () => globalThis.LOCALE;\n', 'tests/locale.mjs': "export const L = 'en';\n",
+    'tests/setup.mjs': "import '../src/polyfill.mjs';\nimport './locale.mjs';\n", 'tests/helpers.mjs': 'export const h = 1;\n',
+    'tests/a.test.mjs': "import { a } from '../src/a.mjs';\nimport './helpers.mjs';\n", 'tests/b.test.mjs': "import '../src/a.mjs';\n" });
+  const map = mapOf(r);
+  for (const f of ['tests/setup.mjs', 'src/polyfill.mjs', 'tests/locale.mjs']) { assert.ok(!Object.hasOwn(map.testsFor, f), `${f} has no entry`); assert.equal(M.affectedTests(map, [ch(f)]).all, true, f); }
+  assert.deepEqual(M.affectedTests(map, [ch('src/a.mjs')]), { all: false, tests: ['tests/a.test.mjs', 'tests/b.test.mjs'], why: null });
+  assert.deepEqual(M.affectedTests(map, [ch('tests/helpers.mjs')]).tests, ['tests/a.test.mjs', 'tests/helpers.mjs']);
+});
+
+test('setup files, real failure: a polyfill loaded only by a setup file is never silently skipped', (t) => {
+  const root = fs.realpathSync(tmpDir('affected-setup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, 'app'); fs.mkdirSync(path.join(app, 'src'), { recursive: true }); fs.mkdirSync(path.join(app, 'tests'));
+  fs.writeFileSync(path.join(app, 'package.json'), '{ "name": "s", "private": true, "type": "module" }\n');
+  fs.writeFileSync(path.join(app, 'src', 'polyfill.mjs'), "globalThis.LOCALE = 'en';\n");
+  fs.writeFileSync(path.join(app, 'src', 'a.mjs'), 'export const a = () => globalThis.LOCALE;\n');
+  fs.writeFileSync(path.join(app, 'tests', 'setup.mjs'), "import '../src/polyfill.mjs';\n");
+  fs.writeFileSync(path.join(app, 'tests', 'a.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { a } from '../src/a.mjs';\nawait import(new URL('./setup.mjs', import.meta.url).href); // stands in for --import / setupFiles: no static edge\ntest('a', () => { assert.equal(a(), 'en'); });\n");
+  const edit = path.join(root, 'edit'); fs.cpSync(app, edit, { recursive: true });
+  sh(root, ['init', '-q', '-b', 'main', edit]); sh(edit, ['add', '-A']); sh(edit, ['commit', '-q', '-m', 'base']);
+  fs.writeFileSync(path.join(edit, 'src', 'polyfill.mjs'), "globalThis.LOCALE = 'fr';\n");
+  const cases = path.join(root, 'cases'); fs.mkdirSync(cases);
+  fs.writeFileSync(path.join(cases, 's.patch'), sh(edit, ['diff']) + '\n');
+  fs.writeFileSync(path.join(cases, 'cases.json'), JSON.stringify({ cases: [{ id: 's01', patch: 's.patch' }] }));
+  const res = H.runAffected({ appDir: app, casesDir: cases });
+  assert.equal(res.misses, 0); assert.equal(res.errors, 0);
+  assert.deepEqual(res.cases[0].failing, ['tests/a.test.mjs']);
+  assert.equal(res.cases[0].all, true, 'no entry for the polyfill: all');
+});
+
+test('nearest package.json: a monorepo package narrows on its own declared deps; undeclared or workspace names stay dynamic', (t) => {
+  const r = repoOf(t, {
+    'package.json': '{ "name": "mono", "private": true, "workspaces": ["packages/*"], "devDependencies": { "@acme/lib": "1.0.0" } }\n',
+    'packages/app/package.json': '{ "name": "@acme/app", "dependencies": { "react": "18.0.0" } }\n',
+    'packages/lib/package.json': '{ "name": "@acme/lib" }\n',
+    'packages/lib/src/l.mjs': 'export const l = 1;\n',
+    'packages/app/src/x.mjs': "import react from 'react';\nexport const x = react;\n",
+    'packages/app/tests/x.test.mjs': "import '../src/x.mjs';\n",
+    'packages/other/package.json': '{ "name": "@acme/other" }\n',
+    'packages/other/src/y.mjs': "import react from 'react';\nexport const y = react;\n",
+    'packages/other/tests/y.test.mjs': "import '../src/y.mjs';\n",
+    'packages/app/tests/lib.test.mjs': "import '@acme/lib';\n",
+  });
+  const map = mapOf(r);
+  assert.deepEqual(map.dynamic, ['packages/app/tests/lib.test.mjs', 'packages/other/src/y.mjs'].sort());
+  assert.deepEqual(M.affectedTests(map, [ch('packages/app/src/x.mjs')]).tests, ['packages/app/tests/lib.test.mjs', 'packages/app/tests/x.test.mjs', 'packages/other/tests/y.test.mjs']);
+  assert.ok(!map.dynamic.includes('packages/app/src/x.mjs'), 'react is declared in packages/app/package.json');
+});
+
+test('one import.meta.url test does not erase narrowing of ordinary source changes', (t) => {
+  const r = repoOf(t, { 'src/a.mjs': 'export const a = 1;\n', 'src/b.mjs': 'export const b = 1;\n', 'src/c.mjs': 'export const c = 1;\n',
+    'tests/a.test.mjs': "import '../src/a.mjs';\n", 'tests/b.test.mjs': "import '../src/b.mjs';\n",
+    'tests/loc.test.mjs': "import fs from 'node:fs';\nexport const css = fs.readFileSync(new URL('../x.css', import.meta.url));\n", 'x.css': 'a{}\n' });
+  const map = mapOf(r);
+  assert.deepEqual(map.dynamic, ['tests/loc.test.mjs']);
+  assert.deepEqual(M.affectedTests(map, [ch('src/a.mjs')]), { all: false, tests: ['tests/a.test.mjs', 'tests/loc.test.mjs'], why: null });
+  assert.deepEqual(M.affectedTests(map, [ch('src/b.mjs')]).tests, ['tests/b.test.mjs', 'tests/loc.test.mjs']);
+  assert.equal(M.affectedTests(map, [ch('x.css')]).all, true);
+});
+
+test('harness: test children see none of the caller environment (canary), and a symlinked patch inside the cases dir is refused', (t) => {
+  const root = fs.realpathSync(tmpDir('affected-env-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = path.join(root, 'app'); fs.mkdirSync(path.join(app, 'src'), { recursive: true }); fs.mkdirSync(path.join(app, 'tests'));
+  fs.writeFileSync(path.join(app, 'package.json'), '{ "name": "e", "private": true, "type": "module" }\n');
+  fs.writeFileSync(path.join(app, 'src', 'a.mjs'), 'export const A = 1;\n');
+  fs.writeFileSync(path.join(app, 'tests', 'env.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport '../src/a.mjs';\ntest('env', () => { assert.equal(process.env.AFFECTED_CANARY, undefined); assert.equal(process.env.NODE_OPTIONS, undefined); assert.equal(process.env.GIT_DIR, undefined); });\n");
+  const cases = path.join(root, 'cases'); fs.mkdirSync(cases);
+  const edit = path.join(root, 'edit'); fs.cpSync(app, edit, { recursive: true });
+  sh(root, ['init', '-q', '-b', 'main', edit]); sh(edit, ['add', '-A']); sh(edit, ['commit', '-q', '-m', 'base']);
+  fs.writeFileSync(path.join(edit, 'src', 'a.mjs'), 'export const A = 2;\n');
+  const patchText = sh(edit, ['diff']) + '\n';
+  fs.writeFileSync(path.join(cases, 'e.patch'), patchText);
+  fs.writeFileSync(path.join(root, 'outside.patch'), patchText); fs.symlinkSync(path.join(root, 'outside.patch'), path.join(cases, 'link.patch'));
+  fs.writeFileSync(path.join(cases, 'cases.json'), JSON.stringify({ cases: [{ id: 'e01', patch: 'e.patch' }, { id: 'e02', patch: 'link.patch' }] }));
+  const keep = { c: process.env.AFFECTED_CANARY, g: process.env.GIT_DIR };
+  process.env.AFFECTED_CANARY = 'visible';
+  let res;
+  try { res = H.runAffected({ appDir: app, casesDir: cases }); } finally { if (keep.c === undefined) delete process.env.AFFECTED_CANARY; else process.env.AFFECTED_CANARY = keep.c; }
+  assert.deepEqual(res.cases[0].base_failing, []); assert.deepEqual(res.cases[0].failing, []);
+  assert.match(res.cases[1].error, /outside/); assert.equal(res.errors, 1);
 });

@@ -85,8 +85,8 @@ export function runAffected({ appDir, casesDir, only = null } = {}) {
       results.push(res);
       const work = path.join(root, `case-${results.length}`);
       try {
-        const patch = path.resolve(casesDir, String(c.patch));
-        const rel = path.relative(path.resolve(casesDir), patch);
+        const patch = fs.realpathSync(path.resolve(casesDir, String(c.patch))); // symlinks resolved: a link to a file outside is outside
+        const rel = path.relative(fs.realpathSync(casesDir), patch);
         if (rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('the patch lies outside the cases directory');
         let dir = appDir;
         if (c.app !== undefined) {
