@@ -130,10 +130,11 @@ export function runStop(q) {
   if (q.stop) return q.stop;
   let streak = 0;
   for (const f of [...q.features].reverse()) {
-    if (f.state === 'blocked') streak++;
+    // A convergence hold (Phase 4) is a failure too: a fix loop that repeated itself; any other hold waits for a person and ends the streak.
+    if (f.state === 'blocked' || (f.state === 'awaiting_human' && f.hold_kind === 'no_progress')) streak++;
     else if (f.state === 'merged' || f.state === 'awaiting_human') break;
   }
-  if (streak >= q.max_failures) return `circuit breaker: ${streak} features blocked in a row`;
+  if (streak >= q.max_failures) return `circuit breaker: ${streak} features blocked or held without progress in a row`;
   return null;
 }
 

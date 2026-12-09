@@ -68,7 +68,7 @@ Every key is optional. An unknown key or a wrong type is an error, so a typo can
 | `checks.allow_without_ci` (sensitive) | Allow merging on local evidence when no CI check exists. Without CI there is no independent check on the change. Leave off unless the project truly has no CI. | true or false | `false` |
 | `local_checks` (sensitive) | Commands the orchestrator runs itself before a PR is opened. Each is a name, an argument list and a timeout of 1-3600 seconds (default 900). They run as you, outside the sandbox, so read them like a CI script. factory run: must be empty; run them in CI instead. | a list of { name, command, timeout_s } | `[]` |
 | `limits.max_fix_rounds` | CI fix rounds allowed per feature. After this many failed fix attempts the feature is held for a person. | an integer, 0 to 5 | `2` |
-| `limits.max_failures` | Blocked features in a row before the run stops. Stops a run that keeps failing from burning more budget. | an integer, 1 to 10 | `2` |
+| `limits.max_failures` | Blocked features in a row before the run stops (a convergence hold, `hold_kind: no_progress`, counts as blocked here). Stops a run that keeps failing from burning more budget. | an integer, 1 to 10 | `2` |
 | `limits.ci_budget_s` | Total seconds to wait for CI per feature. A feature whose CI does not finish in this time is held. | an integer, 1 to 86400 | `1800` |
 
 **app**

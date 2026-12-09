@@ -67,12 +67,21 @@ export const canHold = (state, kind) => knownState(state) && !BUDGET_ONLY.has(st
   && (!NO_PROGRESS_ONLY.has(state) || kind === NO_PROGRESS);
 
 // Convergence stop (Phase 4, Ruling 8). A failure signature is a hash of driver-owned data only: the cleaned names of the failing CI
-// checks, or `<scenario id>:<family word or status>` of a failed verdict. The driver records { sig, round: f.fix_rounds, items } at
-// each CI failure and failed verdict (f.fail_sigs, at most FAIL_SIGS_KEPT); the last two equal with a fix round between them means
-// the round changed nothing, and the feature is held (no_progress) instead of getting another round. Nothing from scenario text,
-// agent output or CI logs is ever an item.
+// checks, or `<scenario id>:<family word or status>` of a failed verdict. The driver records failEntry() = { sig, round: f.fix_rounds,
+// items, hidden } at each CI failure and failed verdict (f.fail_sigs, at most FAIL_SIGS_KEPT); the last two equal with a fix round
+// between them means the round changed nothing, and the feature is held (no_progress) instead of getting another round. Nothing from
+// scenario text, agent output or CI logs is ever an item. CI check names come from the PR's workflow files, which the builder can
+// edit: `sig` covers every cleaned name, but only names on a strict allow-list (SAFE_NAME: no markup, no URL) are stored in `items`
+// and shown in the hold reason and the attention row; the rest are counted in `hidden`.
 export const FAIL_SIGS_KEPT = 4;
-const MAX_ITEMS = 20;
+const MAX_ITEMS = 20; // shown
+const MAX_HASHED = 200; // hashed: sorted and de-duplicated first, so the same failures always hash the same
+export const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._,\/()+#@-]{0,79}$/;
+const VERIFY_ITEM = /^S-\d{1,4}:[a-z]{1,16}$/;
+// Not shown either: a bare www. host (autolinked by GFM) and anything that looks like a credential (a known token prefix, or a run of
+// 24+ word characters mixing letters and digits).
+const SECRETISH = /(?:^|[^A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA)|(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{24,}/;
+const showable = (kind, x) => typeof x === 'string' && (kind === 'verify' ? VERIFY_ITEM.test(x) : SAFE_NAME.test(x) && !/www\./i.test(x) && !SECRETISH.test(x));
 const SIG = /^(ci|verify):[0-9a-f]{16}$/;
 const SCEN = /^S-\d{1,4}$/; // scenarios.mjs SCEN_ID
 const FAMILY = /^[a-z]{1,16}$/; // a fixed family word (CLI_FAMILIES, UI_FAMILIES); anything else falls back to the status word
@@ -80,8 +89,24 @@ const UNSAFE = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\u202a-
 const cleanItem = (s, n = 80) => String(s).replace(UNSAFE, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
 const uniqSorted = (items) => [...new Set(items)].sort();
 export const failSig = (kind, items) => `${kind}:${crypto.createHash('sha256').update(JSON.stringify(uniqSorted(items))).digest('hex').slice(0, 16)}`;
-// The failing CI check names (already cleaned by the caller; cleaned again here), at most MAX_ITEMS.
-export const ciItems = (names) => uniqSorted((Array.isArray(names) ? names : []).filter((n) => typeof n === 'string').map((n) => cleanItem(n)).filter(Boolean)).slice(0, MAX_ITEMS);
+// The failing CI check names, cleaned (control and bidi characters), sorted and de-duplicated, at most MAX_HASHED: the hash input.
+export const ciItems = (names) => uniqSorted((Array.isArray(names) ? names : []).filter((n) => typeof n === 'string').map((n) => cleanItem(n, 200)).filter(Boolean)).slice(0, MAX_HASHED);
+// The fail_sigs entry for one failure: the signature over every item; only showable items are kept (at most MAX_ITEMS), the rest
+// counted. No items (no check name reported): sig null, which never matches.
+export function failEntry(kind, items, round) {
+  const all = uniqSorted((Array.isArray(items) ? items : []).filter((x) => typeof x === 'string')).slice(0, MAX_HASHED);
+  const shown = all.filter((x) => showable(kind, x)).slice(0, MAX_ITEMS);
+  return { sig: all.length ? failSig(kind, all) : null, round, items: shown, hidden: all.length - shown.length };
+}
+// What the hold reason and the attention row say: the shown items (checked against the allow-list again: the queue may have been
+// edited), then `+N other check(s)` or `+N other scenario(s)` for the rest.
+export function itemsText(kind, items, hidden) {
+  const list = Array.isArray(items) ? items : [];
+  const shown = list.filter((x) => showable(kind, x)).slice(0, MAX_ITEMS);
+  const n = (isCount(hidden) ? hidden : 0) + (list.length - shown.length);
+  const parts = [...shown, ...(n > 0 ? [`+${n} other ${kind === 'verify' ? 'scenario(s)' : 'check(s)'}`] : [])];
+  return parts.join(', ') || '(not recorded)';
+}
 // `<id>:<family|fail|blocked|flaky>` for each non-passing result with a well-formed scenario id; families: { id: word } or null.
 export function verifyItems(results, families) {
   const fam = families && typeof families === 'object' && !Array.isArray(families) ? families : null;
@@ -89,8 +114,9 @@ export function verifyItems(results, families) {
   for (const r of Array.isArray(results) ? results : []) {
     if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !SCEN.test(r.id)) continue;
     if (r.status === 'pass' && r.flaky !== true) continue;
-    const w = fam && Object.hasOwn(fam, r.id) && typeof fam[r.id] === 'string' && FAMILY.test(fam[r.id]) ? fam[r.id]
-      : r.status === 'pass' ? 'flaky' : r.status === 'blocked' ? 'blocked' : 'fail';
+    // Flaky (the two runs disagreed, verify.mjs) is its own item: a fix that turns a steady failure into a flaky one is progress.
+    const w = r.flaky === true ? 'flaky' : fam && Object.hasOwn(fam, r.id) && typeof fam[r.id] === 'string' && FAMILY.test(fam[r.id]) ? fam[r.id]
+      : r.status === 'blocked' ? 'blocked' : 'fail';
     out.push(`${r.id}:${w}`);
   }
   return uniqSorted(out).slice(0, MAX_ITEMS);
@@ -106,13 +132,6 @@ export function converged(f, kind) {
     if (!sigEntry(prev) || !sigEntry(last) || prev.sig !== last.sig || !(last.round > prev.round)) return false;
     return kind === undefined || last.sig.startsWith(`${kind}:`);
   } catch { return false; }
-}
-// The items of the last failure for the hold reason: only when they still hash to its signature (a hand edit shows nothing).
-function lastItems(f, kind) {
-  const last = f.fail_sigs[f.fail_sigs.length - 1];
-  const items = Array.isArray(last.items) && last.items.every((x) => typeof x === 'string') ? last.items : null;
-  if (!items || failSig(kind, items) !== last.sig) return [];
-  return uniqSorted(items.map((x) => cleanItem(x)).filter(Boolean)).slice(0, MAX_ITEMS);
 }
 
 // The fix brief of a `fixing` feature, from the state it was in before its last "fixing" history entry.
@@ -170,9 +189,11 @@ function fixOrBlock(f, run, what) {
   if (!left) return block(`${what} still failing after ${f.fix_rounds} fix round(s)`);
   const kind = what === 'CI' ? 'ci' : 'verify';
   if (converged(f, kind)) {
-    const items = lastItems(f, kind);
-    const round = f.fail_sigs[f.fail_sigs.length - 1].round;
-    return hold(NO_PROGRESS, `${what} failed the same way after fix round ${round}: ${items.join(', ') || '(not recorded)'}; a person looks at it`, { items });
+    const last = f.fail_sigs[f.fail_sigs.length - 1];
+    const list = Array.isArray(last.items) ? last.items : [];
+    const items = list.filter((x) => showable(kind, x)).slice(0, MAX_ITEMS);
+    const hidden = (isCount(last.hidden) ? last.hidden : 0) + (list.length - items.length);
+    return hold(NO_PROGRESS, `${what} failed the same way after fix round ${last.round}: ${itemsText(kind, items, hidden)}; a person looks at it`, { of: kind, items, hidden });
   }
   return what === 'CI' ? { do: 'fix_ci', brief: 'ci_fix' } : { do: 'fix_verify', brief: 'symptom_fix' };
 }

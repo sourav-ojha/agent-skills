@@ -17,7 +17,7 @@
 | T3 hash binding | The T3 verdict check uses the same recomputed `scenarios_hash` and `criteria_hash` and the anti-gaming checks, whatever `verification.required` says |
 | Anti-gaming override | A G-hit at merge is waived only by a person's `retry --note` at a terminal. The hold records the commit and G-ids; `retry` refuses if the PR head moved since the hold, shows the commit and ids, and binds the override to exactly that commit and those ids (a new G-id or a new commit is not covered). Honoured only from a trusted queue under `FACTORY_HOME`; a check that could not run is never waived |
 | Changes to `.github/`, other CI config, `CODEOWNERS` | Held for a person: a feature must not edit the checks that gate it |
-| Failures | A cap on CI fix rounds; a circuit breaker after consecutive blocked features |
+| Failures | A cap on CI fix rounds; a circuit breaker after consecutive blocked features (convergence holds count) |
 | Interruption | State in `.delivery/queue.json`; `next` resumes; nothing is merged twice |
 | Fork PRs | A PR from a fork with the same branch name is ignored and never merged |
 | Untrusted text | Specs, PR text and CI logs are data; titles and reasons are stripped of control characters; no shell is used |

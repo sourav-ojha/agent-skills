@@ -34,10 +34,13 @@ function load(p) {
   return o;
 }
 
-const cell = (s) => String(s ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
+// A text cell: markdown and HTML metacharacters are escaped (backslash; < and > as entities), so no row text renders as a link, an
+// image, a tag, a code span or emphasis. The run cell is a code span (rendered literally): only the pipe and backticks are handled.
+const cell = (s) => String(s ?? '').replace(/\r?\n/g, ' ').replace(/[\\`*_[\]!~|<>]/g, (c) => (c === '<' ? '&lt;' : c === '>' ? '&gt;' : `\\${c}`));
+const code = (s) => String(s ?? '').replace(/\r?\n/g, ' ').replace(/`/g, "'").replace(/\|/g, '\\|');
 
 function render(items) {
-  const rows = items.map((i) => `| ${cell(i.severity)} | ${cell(`${i.kind}:${i.id}`)} | ${cell(i.what)} | \`${cell(i.run)}\` |`);
+  const rows = items.map((i) => `| ${cell(i.severity)} | ${cell(`${i.kind}:${i.id}`)} | ${cell(i.what)} | \`${code(i.run)}\` |`);
   return `${['| Severity | Item | What | Run |', '| --- | --- | --- | --- |', ...rows].join('\n')}\n`;
 }
 
