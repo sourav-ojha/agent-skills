@@ -127,3 +127,38 @@ database snapshot (readiness C12 checks idempotency on the BASE only), so `i06` 
 scenario (the stub answers every write with 200). The fixture scenarios are not a result: the hidden scenarios for FEATURE-029..032 are authored by a real
 `factory scenarios` session (model spend: ask first) on a repository made from the fixture plus `cases-infra/features/` copied to
 `.product/features/`, and kept in `scenarios/` (gitignored). `run.mjs` does not run these cases yet.
+
+## Cost runs (Phase 4)
+
+`cost.mjs` summarises and compares the token cost of factory runs (exit criterion 2 of
+[phase-4-efficiency.md](../../docs/factory/specs/phase-4-efficiency.md): median tokens per feature down at least 25% with the
+verified-pass rate within 5 points, on at least 10 features). It reads the JSON of `si runs-factory --json` (`{rows, summary}`),
+never starts a model session and prints metadata only. Input is treated as untrusted: malformed, oversized or wrongly typed input
+is a refusal (exit 2) with a message, never a stack trace.
+
+```
+node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
+node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
+```
+
+Exit 0: every check holds. Exit 3: the comparison ran and a check failed (`n_at_least_10`, `reduction_at_least_25`,
+`pass_within_5`, `attribution_rule_met`, `stamps_differ`). Exit 2: a refusal: rows with more than one `project` hash (the fixture
+and OffenFlow are never pooled; report them separately), a different project in the two files, equal, mixed or missing
+`delivery-orchestrator` stamps, or fewer than 10 rows. Coverage means "at least": a transcript can hold more tokens than the
+driver recorded.
+
+**Recording a baseline.** Run the factory on the cost set (`cost-set.json`: the dev features `FEATURE-001..004` and
+`FEATURE-015..018`, which are the selection set; held-out features are not used for selection) from the commit that introduced
+`cost.mjs`, on the bench app as a GitHub repository (see "Authoring the scenarios" step 1). Then:
+
+```
+si runs-factory --repo <owner/name> --json > docs/factory/spikes/cost-baseline-<date>.json
+node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date>.json --set bench/factory/cost-set.json > docs/factory/spikes/cost-baseline-<date>.md
+```
+
+The baseline file records the `delivery-orchestrator` stamp in every row, which is what `compare` uses to refuse a candidate recorded
+from the same skill. The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
+still open (`needs_decision` in `cost-set.json`).
+
+**Status: no run has been done yet and no baseline exists.** The baseline must be recorded from the Task 3 commit (the one adding
+`cost.mjs`) before any saving is enabled; until then no reduction is claimed.
