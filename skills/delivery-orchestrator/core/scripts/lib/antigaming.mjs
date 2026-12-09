@@ -47,7 +47,7 @@ const base = (p) => segs(p).at(-1);
 const dirs = (p) => segs(p).slice(0, -1).map((s) => s.toLowerCase());
 
 // verification.test_globs are repo-relative matchers; absolute globs and globs with a ".." segment are ignored.
-function testGlobs(config) {
+export function testGlobs(config) {
   const g = config?.verification?.test_globs;
   if (!Array.isArray(g)) return [];
   return g.filter((x) => typeof x === 'string' && x.trim() && !/^\s*[/\\]/.test(x) && !/^[A-Za-z]:/.test(x) && !x.split(/[/\\]/).includes('..'))

@@ -181,9 +181,13 @@ test('the scenario-author and evaluator prompts never carry the profile', () => 
   // Structure: the profile is read in exactly one place (profileFromBase), called from the builder brief only.
   const src = fs.readFileSync(path.join(SCRIPTS, 'factory.mjs'), 'utf8');
   const calls = [...src.matchAll(/profileFromBase\(/g)].map((m) => m.index);
-  assert.equal(calls.length, 2, 'the definition plus one call');
+  assert.equal(calls.length, 3, 'the definition plus one call for the brief and one for the repo map rules (Phase 4), both builder only');
   const inBrief = src.slice(src.indexOf('function baseBrief('), src.indexOf('\n}\n', src.indexOf('function baseBrief(')));
   assert.ok(/profileFromBase\(|withProfile\(/.test(inBrief), 'the call sits in baseBrief');
+  const inMap = src.slice(src.indexOf('export function handRepoMap('), src.indexOf('\n}\n', src.indexOf('export function handRepoMap(')));
+  assert.ok(inMap.includes('profileFromBase(ctx)'), 'the other call sits in handRepoMap (builder session only)');
+  const outside = calls.filter((i) => !src.slice(i - 40, i).includes('export function ') && !(i > src.indexOf('export function withProfile(') && i < src.indexOf('\n}\n', src.indexOf('export function withProfile('))) && !(i > src.indexOf('export function handRepoMap(') && i < src.indexOf('\n}\n', src.indexOf('export function handRepoMap('))));
+  assert.deepEqual(outside, [], 'no other caller');
   const author0 = src.indexOf("renderPrompt('scenario-author'");
   const fnStart = Math.max(src.lastIndexOf('\nfunction ', author0), src.lastIndexOf('\nasync function ', author0), src.lastIndexOf('\nexport async function ', author0), src.lastIndexOf('\nexport function ', author0));
   const authorFn = src.slice(fnStart, src.indexOf('\n}\n', author0));

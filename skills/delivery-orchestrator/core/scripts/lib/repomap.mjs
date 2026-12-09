@@ -1,0 +1,233 @@
+// Repo map (Phase 4): a map of one commit of the repository for the builder, so it reads the layout instead of exploring the tree.
+// Built only from a commit sha in the driver clone (`git ls-tree` / `git cat-file`, never a worktree). The tree is repo-written and
+// untrusted, so the map holds paths, identifiers and integers only: names outside SAFE_PATH, symlinks and gitlinks are omitted,
+// only IDENT export names are kept, no file text, comment or import specifier string is copied, and the map is cut to a byte cap.
+// Cached per base commit and config hash under FACTORY_HOME/cache/repo-map/<repo-key>/ (outside the repository, write-denied to the
+// builder). A cache file is trusted only when it is a regular file (opened without following links), within its size cap, in the
+// exact form the driver writes and consistent with the commit's tree; anything else is removed and rebuilt. Safe to delete.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { isTestFile, testGlobs } from './antigaming.mjs';
+import { writeJsonAtomic } from './factoryhome.mjs';
+import { HEADINGS, CITE } from './adoptprofile.mjs';
+
+export const REPO_MAP_VERSION = 1;
+export const MAP_MAX_BYTES = 1048576;
+export const MAX_PARSED = 2000;
+export const SOURCE_MAX_BYTES = 262144;
+export const SAFE_PATH = /^[A-Za-z0-9_.@+-]+(?:\/[A-Za-z0-9_.@+-]+)*$/;
+export const IDENT = /^[A-Za-z_$][\w$]{0,63}$/;
+const CACHE_READ_MAX = 2 * 1024 * 1024;
+const MAX_RULES = 500;
+const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const KEY = /^[A-Za-z0-9_.-]{1,200}$/;
+const EXTS = ['.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx'];
+const SOURCE = /\.(?:mjs|js|cjs|ts|tsx|jsx)$/;
+const KEYS = ['version', 'base_sha', 'config_hash', 'files', 'exports', 'imports', 'dynamic', 'tests', 'rules', 'omitted', 'truncated'];
+const byStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const uniqSorted = (xs) => [...new Set(xs)].sort(byStr);
+const safePath = (p) => p.length <= 200 && SAFE_PATH.test(p) && !p.split('/').some((s) => s === '.' || s === '..');
+
+export const serialiseMap = (map) => `${JSON.stringify(map, null, 2)}\n`; // the exact bytes writeJsonAtomic writes
+
+// ---- parsing (line-based) ------------------------------------------------------------------------------------------------------------
+const REL = /^\.{1,2}\//;
+const FROM = /\bfrom\s*(['"])([^'"\n]+)\1/g;
+const SIDE = /^\s*import\s*(['"])([^'"\n]+)\1/;
+const CALL = /(?<![\w$.])(?:import|require)\s*\(\s*([^)\n]*)/g;
+const DECL = /^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\s*\*?|class|const\s+enum|const|let|var|interface|type|enum|namespace)\s*([A-Za-z_$\u0080-￿][\w$\u0080-￿]*)/;
+const COMMENT = /^\s*(?:\/\/|\/\*|\*)/;
+
+export function parseModule(text) {
+  const imports = []; const exports = []; let dynamic = false; let braces = null;
+  const names = (body) => {
+    for (const part of body.split(',')) {
+      const m = /^\s*(?:type\s+)?([^\s]+)(?:\s+as\s+([^\s]+))?\s*$/.exec(part);
+      if (m) exports.push(m[2] ?? m[1]);
+    }
+  };
+  for (const line of String(text).split('\n')) {
+    if (braces !== null) {
+      const end = line.indexOf('}');
+      braces += ` ${end < 0 ? line : line.slice(0, end)}`;
+      if (end >= 0) { names(braces); braces = null; }
+    } else if (!COMMENT.test(line)) {
+      const open = /^\s*export\s+(?:type\s+)?\{([^}]*)(\})?/.exec(line);
+      if (open) { if (open[2]) names(open[1]); else braces = open[1]; }
+      else if (/^\s*export\s+default\b/.test(line)) exports.push('default');
+      else {
+        const star = /^\s*export\s+\*\s+as\s+([^\s]+)/.exec(line);
+        if (star) exports.push(star[1]);
+        else { const d = DECL.exec(line); if (d) exports.push(d[1]); }
+      }
+    }
+    if (COMMENT.test(line)) continue;
+    for (const m of line.matchAll(FROM)) imports.push(m[2]);
+    const side = SIDE.exec(line); if (side) imports.push(side[2]);
+    for (const m of line.matchAll(CALL)) {
+      const arg = m[1].trim();
+      const lit = /^(['"])([^'"]*)\1$/.exec(arg) || /^`([^`$]*)`$/.exec(arg);
+      if (lit) imports.push(lit[2] ?? lit[1]); else dynamic = true;
+    }
+  }
+  return { imports: [...new Set(imports.filter((s) => REL.test(s)))], exports: [...new Set(exports.filter((n) => IDENT.test(n)))], dynamic };
+}
+
+export function resolveSpecifier(from, spec, files) {
+  if (!REL.test(String(spec))) return null;
+  const p = path.posix.normalize(path.posix.join(path.posix.dirname(from), spec)).replace(/\/+$/, '');
+  if (!p || p === '.' || p === '..' || p.startsWith('../') || p.startsWith('/')) return null;
+  for (const c of [p, ...EXTS.map((e) => p + e), ...EXTS.map((e) => `${p}/index${e}`)]) if (files.has(c)) return c;
+  return null;
+}
+
+// ---- building --------------------------------------------------------------------------------------------------------------------------
+export function configHash(config) {
+  const doc = { v: REPO_MAP_VERSION, test_globs: config?.verification?.test_globs ?? [], features_dir: config?.features_dir ?? null };
+  return crypto.createHash('sha256').update(JSON.stringify(doc)).digest('hex').slice(0, 16);
+}
+
+const LS = /^(\d{6}) (\w+) ([0-9a-f]{40,64}) +(-|\d+)\t([\s\S]*)$/;
+// The commit's tree reduced to safe blobs (sorted), the tests among them and the count of entries left out.
+function listTree(git, sha, config) {
+  if (!SHA.test(String(sha))) throw new Error('repo map: not a commit sha');
+  const r = git('ls-tree', '-r', '-z', '--long', sha);
+  if (r.code !== 0) throw new Error('repo map: git ls-tree failed');
+  let omitted = 0; const entries = [];
+  for (const rec of String(r.out).split('\0')) {
+    if (!rec) continue;
+    const m = LS.exec(rec);
+    if (!m || m[2] !== 'blob' || (m[1] !== '100644' && m[1] !== '100755') || !safePath(m[5])) { omitted++; continue; }
+    entries.push({ path: m[5], oid: m[3], size: Number(m[4]) });
+  }
+  entries.sort((a, b) => byStr(a.path, b.path));
+  const files = entries.map((e) => e.path);
+  const globs = testGlobs(config);
+  return { entries, omitted, files, tests: files.filter((p) => isTestFile(p, globs)) };
+}
+
+function rulesOf(profile, fileSet) {
+  if (typeof profile !== 'string') return [];
+  const out = []; const seen = new Set(); let section = null;
+  for (const line of profile.split('\n')) {
+    const h = /^(#{1,6})\s+(.*?)\s*$/.exec(line);
+    if (h) { section = h[1] === '##' && HEADINGS.includes(h[2]) ? h[2] : null; continue; }
+    if (!section) continue;
+    for (const m of line.matchAll(CITE)) {
+      const file = m[1].replace(/\/{2,}/g, '/').replace(/^(?:\.\/)+/, '');
+      const n = Number(m[2]);
+      const k = `${section}\0${file}\0${n}`;
+      if (!fileSet.has(file) || !Number.isSafeInteger(n) || n < 1 || seen.has(k)) continue;
+      seen.add(k); out.push({ section, file, line: n });
+      if (out.length >= MAX_RULES) return out;
+    }
+  }
+  return out;
+}
+
+function assemble(git, sha, config, profile, listing) {
+  const fileSet = new Set(listing.files);
+  let omitted = listing.omitted; let parsed = 0;
+  const exports = {}; const imports = {}; const dynamic = [];
+  for (const e of listing.entries) {
+    if (!SOURCE.test(e.path)) continue;
+    if (parsed >= MAX_PARSED || !(e.size <= SOURCE_MAX_BYTES)) { omitted++; continue; }
+    const b = git('cat-file', 'blob', e.oid);
+    if (b.code !== 0) throw new Error('repo map: git cat-file failed');
+    const text = String(b.out);
+    if (text.includes('\0')) { omitted++; continue; }
+    parsed++;
+    const p = parseModule(text);
+    const ex = uniqSorted(p.exports);
+    if (ex.length) exports[e.path] = ex;
+    const im = uniqSorted(p.imports.map((s) => resolveSpecifier(e.path, s, fileSet)).filter((x) => x && x !== e.path));
+    if (im.length) imports[e.path] = im;
+    if (p.dynamic) dynamic.push(e.path);
+  }
+  const map = { version: REPO_MAP_VERSION, base_sha: sha, config_hash: configHash(config), files: listing.files, exports, imports, dynamic,
+    tests: listing.tests, rules: rulesOf(profile, fileSet), omitted, truncated: false };
+  return fit(map);
+}
+
+// Over the byte cap: drop exports, then imports, then keep the longest prefix of files that fits (tests, dynamic and rules follow).
+const size = (m) => Buffer.byteLength(serialiseMap(m));
+function fit(map) {
+  if (size(map) <= MAP_MAX_BYTES) return map;
+  let m = { ...map, exports: {}, truncated: true };
+  if (size(m) <= MAP_MAX_BYTES) return m;
+  m = { ...m, imports: {} };
+  if (size(m) <= MAP_MAX_BYTES) return m;
+  const cut = (n) => {
+    const kept = new Set(map.files.slice(0, n));
+    return { ...m, files: map.files.slice(0, n), dynamic: map.dynamic.filter((f) => kept.has(f)), tests: map.tests.filter((f) => kept.has(f)), rules: map.rules.filter((r) => kept.has(r.file)) };
+  };
+  let lo = 0; let hi = map.files.length;
+  while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (size(cut(mid)) <= MAP_MAX_BYTES) lo = mid; else hi = mid - 1; }
+  return cut(lo);
+}
+
+export function buildRepoMap({ git, sha, config, profile }) {
+  return assemble(git, sha, config, profile, listTree(git, sha, config));
+}
+
+// ---- cache ----------------------------------------------------------------------------------------------------------------------------
+// The default directory check (factory.mjs passes its privateDir): created 0700, never a symlink, a directory owned by this user.
+function ownedDir(dir) {
+  try { fs.lstatSync(dir); } catch { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); }
+  const st = fs.lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== process.getuid()) throw new Error('repo map: a cache directory is a symlink, not a directory, or owned by another user');
+  return dir;
+}
+
+// The cache file's text: a regular file opened without following links, at most CACHE_READ_MAX bytes. null otherwise.
+function readCache(file) {
+  let fd;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); } catch { return null; }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > CACHE_READ_MAX) return null;
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) { const n = fs.readSync(fd, buf, off, st.size - off, off); if (n <= 0) break; off += n; }
+    return buf.subarray(0, off).toString('utf8');
+  } catch { return null; } finally { fs.closeSync(fd); }
+}
+
+const strArr = (a) => Array.isArray(a) && a.every((x) => typeof x === 'string');
+const sortedUniq = (a) => a.every((x, i) => i === 0 || byStr(a[i - 1], x) < 0);
+// A cached map is used only in the exact form the driver writes and consistent with the tree it was built from.
+function trusted(doc, raw, sha, config, listing) {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || Object.keys(doc).join() !== KEYS.join()) return false;
+  if (raw !== serialiseMap(doc) || Buffer.byteLength(raw) > MAP_MAX_BYTES) return false;
+  if (doc.version !== REPO_MAP_VERSION || doc.base_sha !== sha || doc.config_hash !== configHash(config) || typeof doc.truncated !== 'boolean') return false;
+  if (!Number.isSafeInteger(doc.omitted) || doc.omitted < listing.omitted) return false;
+  const { files } = doc;
+  if (!strArr(files) || files.length > listing.files.length || (!doc.truncated && files.length !== listing.files.length)) return false;
+  if (files.some((f, i) => f !== listing.files[i])) return false;
+  const kept = new Set(files);
+  if (!strArr(doc.tests) || doc.tests.join('\0') !== listing.tests.filter((f) => kept.has(f)).join('\0')) return false;
+  if (!strArr(doc.dynamic) || !sortedUniq(doc.dynamic) || !doc.dynamic.every((f) => kept.has(f) && SOURCE.test(f))) return false;
+  for (const k of ['exports', 'imports']) if (!doc[k] || typeof doc[k] !== 'object' || Array.isArray(doc[k])) return false;
+  for (const [f, v] of Object.entries(doc.exports)) if (!kept.has(f) || !SOURCE.test(f) || !strArr(v) || !v.length || !sortedUniq(v) || !v.every((n) => IDENT.test(n))) return false;
+  for (const [f, v] of Object.entries(doc.imports)) if (!kept.has(f) || !SOURCE.test(f) || !strArr(v) || !v.length || !sortedUniq(v) || !v.every((x) => kept.has(x))) return false;
+  if (!Array.isArray(doc.rules) || doc.rules.length > MAX_RULES) return false;
+  for (const r of doc.rules) if (!r || typeof r !== 'object' || Object.keys(r).join() !== 'section,file,line' || !HEADINGS.includes(r.section) || !kept.has(r.file) || !Number.isSafeInteger(r.line) || r.line < 1) return false;
+  return true;
+}
+
+export function loadOrBuildRepoMap({ fh, key, git, sha, config, profile, dir = ownedDir }) {
+  if (!KEY.test(String(key)) || key === '.' || key === '..') throw new Error('repo map: invalid repository key');
+  const listing = listTree(git, sha, config);
+  const d = dir(path.join(dir(path.join(dir(path.join(fh, 'cache')), 'repo-map')), key));
+  const file = path.join(d, `${sha}-${configHash(config)}.json`);
+  const raw = readCache(file);
+  if (raw !== null) {
+    let doc = null; try { doc = JSON.parse(raw); } catch { /* rebuilt below */ }
+    if (trusted(doc, raw, sha, config, listing)) return { map: doc, cached: true };
+  }
+  fs.rmSync(file, { force: true, recursive: true }); // a symlink is removed itself, never its target
+  const map = assemble(git, sha, config, profile, listing);
+  writeJsonAtomic(file, map);
+  return { map, cached: false };
+}

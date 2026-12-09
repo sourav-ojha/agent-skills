@@ -37,7 +37,7 @@ export function validateSkillMap(localSkills, decisions) {
 // ---------------------------------------------------------------- profile lint
 const MAX_LINES = 200;
 const MAX_CHARS = 300;
-const HEADINGS = ['Commands', 'Layout', 'Layering rules', 'Security invariants', 'Conventions', 'Docs to read', 'Local skills'];
+export const HEADINGS = ['Commands', 'Layout', 'Layering rules', 'Security invariants', 'Conventions', 'Docs to read', 'Local skills'];
 
 // Same shapes as scripts/validate-skills.mjs SECRET_PATTERNS, slightly widened (ASIA session keys, all gh?_ token kinds, sk- keys with
 // - and _, a private-key header with or without its trailing dashes).
@@ -226,7 +226,7 @@ function contentChecks(l, n, o, push, { hashLine }) {
 // A cite is `[path:line]` or `[path:line-line]` with a repo-relative path. The path is normalised (`./` prefixes dropped, repeated
 // slashes collapsed) before use; backslashes, absolute paths, `.`/`..` segments and credential files are invalid. When the path is a
 // rule document (some extracted rule lives in it), the line must fall inside an extracted rule (first line through end of its block).
-const CITE = /\[([^[\]\s:]+):(\d+)(?:-(\d+))?\]/g;
+export const CITE = /\[([^[\]\s:]+):(\d+)(?:-(\d+))?\]/g;
 const INFERRED = /\binferred:[ \t]*[^\s)\]][^)\]]{9,}/;
 function normPath(file) {
   if (file.includes('\\') || file.startsWith('/') || /^[A-Za-z]:/.test(file)) return null;
