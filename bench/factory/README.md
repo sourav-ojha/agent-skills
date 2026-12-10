@@ -176,15 +176,52 @@ and OffenFlow are never pooled; report them separately), a different project in 
 than 10 rows. Coverage means "at least": a transcript can hold more tokens than the
 driver recorded.
 
-**Recording a baseline.** Run the factory on the cost set (`cost-set.json`: the dev features `FEATURE-001..004` and
-`FEATURE-015..018` and the two dev-only specs `FEATURE-033` and `FEATURE-034`, which are the selection set; held-out features are not used for selection) from the commit that introduced
-`cost.mjs`, on the bench app as a GitHub repository (see "Authoring the scenarios" step 1). Then:
+**Recording a baseline and a candidate (the cost-run procedure).** `cost-set.json` lists the dev features `FEATURE-001..004`,
+`FEATURE-033`, `FEATURE-034` (in `app/`) and `FEATURE-015..018` (in `ui-app/`): the selection set. The sealed held-out features
+(`FEATURE-005..014`, `019..032`) are never run for cost: `cost.mjs` refuses a `--set` file that names one. Every step below is
+model spend; ask first.
+
+1. **Bench repositories from HEAD.** Make `app/` and `ui-app/` GitHub repositories as in "Authoring the scenarios" step 1, from this
+   branch's HEAD (`FEATURE-033`/`034` exist only there), with branch protection, readiness level 4, and `github/merge/checks` added to
+   `ui-app`'s `delivery.json`. Both runs (baseline and candidate) use these same repositories.
+2. **One factory home.** Use a dedicated `HOME`/`FACTORY_HOME` for every cost run (the UI runs need one, see above), with the browser
+   tools checked, and **`fallback_model` unset** in its `config.json` for the baseline and the candidate as well as for route runs (a
+   mid-run model switch changes what the sessions ran on while `models` keeps the configured name). Do not change
+   `verification.model.*` between `factory run --continue` starts: the models come from the `init` policy.
+3. **Hidden scenarios first.** `FEATURE-033` and `FEATURE-034` have none yet, and `FEATURE-015..018` need theirs in this
+   `FACTORY_HOME`: author them with a real `factory scenarios --only <ids>` session and approve them before any cost run. Authoring
+   happens outside every run window, so `si` charges it to no record (it is reported as `author_unattributed`); a re-authoring inside a
+   run's window is charged to that run only. Report the comparison with and without the `author` stage.
+4. **Restrict the queue to the cost ids.** Every spec in `app/.product/features/` is `status: ready`, including the held-out set, so a
+   plain `deliver init` would queue the held-out features. Always pass `--only`:
+   `deliver init --only FEATURE-001,FEATURE-002,FEATURE-003,FEATURE-004,FEATURE-033,FEATURE-034` in the `app` repository and
+   `deliver init --only FEATURE-015,FEATURE-016,FEATURE-017,FEATURE-018` in the `ui-app` repository, then `factory run`.
+5. **Baseline from `3499bb1`.** Run step 4 with the skills from a worktree at commit `3499bb1` (the Task 3 commit; its skill code is
+   identical to `83b12b2`, which added `cost.mjs`). Those records carry the older `SKILL.md`-only stamp and no `models`.
+6. **Candidate from HEAD.** The same runs with the skills from this branch's HEAD (delivery-orchestrator 0.2.0: a different stamp,
+   and `models` in every record).
+7. **One file per bench repository and side.** `si` reads the transcripts under the factory home, so run it with that home
+   (`HOME=<factory home> FACTORY_HOME=<factory home> si ...`, or pass `--projects-dir <factory home>/.claude/projects`); otherwise every
+   session is missing, coverage is 0 and `attribution_rule_met` fails. Read each side's stamp sha from the `skills` field of the rows
+   (`si runs-factory --repo <owner/app> --json`), then cut:
 
 ```
-si runs-factory --repo <owner/app> --json > docs/factory/spikes/cost-baseline-<date>-app.json
-si runs-factory --repo <owner/ui-app> --json > docs/factory/spikes/cost-baseline-<date>-ui-app.json
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/app>    --skills <baseline sha prefix> --json > docs/factory/spikes/cost-baseline-<date>-app.json
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/ui-app> --skills <baseline sha prefix> --json > docs/factory/spikes/cost-baseline-<date>-ui-app.json
 node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date>-app.json --in docs/factory/spikes/cost-baseline-<date>-ui-app.json --set bench/factory/cost-set.json > docs/factory/spikes/cost-baseline-<date>.md
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/app>    --skills <candidate sha prefix> --route '<the configured route>' --json > cand-app.json
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/ui-app> --skills <candidate sha prefix> --route '<the configured route>' --json > cand-ui-app.json
+node bench/factory/cost.mjs compare --baseline docs/factory/spikes/cost-baseline-<date>-app.json --baseline docs/factory/spikes/cost-baseline-<date>-ui-app.json \
+  --candidate cand-app.json --candidate cand-ui-app.json --set bench/factory/cost-set.json
 ```
+
+8. **Read the baseline stage table before judging the result.** On these small bench apps the repo map (orientation) is the only lever
+   aimed at passing features. If the baseline `orient` share (plus any evaluator turn-cap overrun) is well under 25% of the median
+   feature, the 25% target cannot be reached by these levers: report exit criterion 2 as NOT MET rather than tuning toward it.
+   Affected-test selection saves no test files here (each bench app has one test file), so claim 0 test-file savings.
+9. **Turn-cap recalibration trigger.** If any evaluator session used 70% or more of its turn cap (`20 + 4 x steps + 2 x expects`), or
+   any session ended on `max_turns`, recalibrate the cap before claiming anything. Records keep the evaluator `turns` and `scenario`
+   but not the cap, so join the stored scenarios (step and expect counts) by hand.
 
 The baseline file records the `delivery-orchestrator` stamp in every row, which is what `compare` uses to refuse a candidate recorded
 from the same skill. A records file accumulates every run (other stamps, and route comparisons made at one stamp), so cut the baseline
@@ -195,7 +232,7 @@ feature, which would be summed as a retry, so `compare` refuses a file whose row
 true in the `si` row: the record has `models`). A baseline recorded before `models` existed (the Task 3 commit) has only a route derived
 from its sessions, which can differ between features (api-only features have no evaluator session): `compare` tolerates derived routes,
 so cut such a baseline with `--skills <prefix>` alone (it has no single route to name), while `routes` refuses any file with a derived
-route. The cost set lists 10 distinct features (the Phase 4 exit rule needs at least 10 merged).
+route. The cost set lists 10 distinct features (the Phase 4 exit rule needs at least 10 merged), 6 in `app/` and 4 in `ui-app/`.
 
 **Dev-only API specs (`FEATURE-033`, `FEATURE-034`).** The cost set had 8 features; to reach 10 without touching the sealed held-out set
 (`FEATURE-005..014`), two new API specs were added to `app/.product/features/`: `FEATURE-033` (bulk complete tasks, with partial-failure
@@ -251,5 +288,5 @@ points of the best (integer arithmetic, so exactly 5.0 holds and 5.5 does not); 
 route string. Exit 0: a route is picked. Exit 3: it ran and nothing is picked (`pick: null`, "not enough features": fewer than 10
 shared, or a route lacking set features, or no route passed any shared feature). Exit 2: a refusal. `dropped_rows` counts rows without a feature id, which are never compared.
 
-**Status: no run has been done yet and no baseline exists.** The baseline must be recorded from the Task 3 commit (the one adding
-`cost.mjs`) before any saving is enabled; until then no reduction is claimed.
+**Status: no run has been done yet and no baseline exists.** The baseline must be recorded from the Task 3 commit `3499bb1` (see the
+cost-run procedure above) before any saving is enabled; until then no reduction is claimed.

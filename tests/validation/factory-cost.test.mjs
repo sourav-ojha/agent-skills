@@ -16,9 +16,11 @@ const PROJ = 'a'.repeat(12);
 const SHA_A = '0123456789ab';
 const SHA_B = 'ba9876543210';
 
+// Synthetic ids FEATURE-101.. : the bench's held-out ids (FEATURE-005..014, 019..032) are refused in a --set file.
+const fid = (i) => `FEATURE-${i + 101}`;
 function row(i, o = {}) {
   return {
-    run: `r${i}`, feature: `FEATURE-${String(i + 1).padStart(3, '0')}`, project: PROJ,
+    run: `r${i}`, feature: fid(i), project: PROJ,
     skills: { 'delivery-orchestrator': { version: '1.0.0', sha: SHA_A } },
     criteria_count: 4, verdict: 'pass', outcome: 'merged', tokens: 1_000_000, cache_read: 0,
     stages: {}, fix_split: {}, by_role_group: {}, linked_tokens: 1_000_000, unlinked_tokens: 0, missing_tokens: 0,
@@ -104,7 +106,7 @@ describe('compare', () => {
     const r = compare(rows(12), cand(), '--set', set);
     assert.equal(r.status, 0, r.stderr);
     assert.equal(JSON.parse(r.stdout).n_base, 11);
-    const tiny = put('set2.json', JSON.stringify({ fixture: ['FEATURE-001'] }));
+    const tiny = put('set2.json', JSON.stringify({ fixture: ['FEATURE-101'] }));
     assert.equal(compare(rows(12), cand(), '--set', tiny).status, 2);
   });
   test('human output carries metadata only', () => {
@@ -130,7 +132,7 @@ describe('compare evaluates the paired merged features only (Ruling 14)', () => 
     assert.equal(j.median_base, j.median_cand); assert.equal(j.checks.reduction_at_least_25, false);
   });
   test('10 copies of one feature against 12 distinct features refuse', () => {
-    const copies = Array.from({ length: 10 }, (_, i) => row(i, { feature: 'FEATURE-001', skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 }));
+    const copies = Array.from({ length: 10 }, (_, i) => row(i, { feature: 'FEATURE-101', skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 }));
     const r = compare(rows(12), copies);
     assert.equal(r.status, 2); assert.match(r.stderr, /10/);
   });
@@ -234,7 +236,7 @@ describe('summary', () => {
     assert.equal(j.median, 1_550_000); assert.equal(j.p90, 2_000_000);
     assert.equal(j.coverage.rule_met, true);
     const h = run('summary', '--in', put('s.json', rs));
-    assert.match(h.stdout, /coverage/); assert.match(h.stdout, /FEATURE-001/);
+    assert.match(h.stdout, /coverage/); assert.match(h.stdout, /FEATURE-101/);
   });
   test('medians cover merged (pass) features only and say what is needed', () => {
     const rs = rows(12, (i) => ({ verdict: i < 2 ? 'fail' : 'pass', tokens: i < 2 ? 1 : 1_000_000 }));
@@ -416,7 +418,7 @@ describe('routes', () => {
     assert.ok(!r.stdout.includes(PROJ) && !r.stdout.includes(SHA_A) && !r.stdout.includes(TMP));
   });
   test('--set restricts the shared features', () => {
-    const set = put('set.json', { fixture: Array.from({ length: 10 }, (_, i) => `FEATURE-${String(i + 1).padStart(3, '0')}` ) }, false);
+    const set = put('set.json', { fixture: Array.from({ length: 10 }, (_, i) => fid(i)) }, false);
     const j = ok(routes([rr(12, RA), rr(12, RB, { tokens: 700_000, linked_tokens: 700_000 })], '--set', set));
     assert.equal(j.shared, 10);
   });
@@ -427,7 +429,7 @@ describe('routes', () => {
     assert.equal(j.pick, RA);
   });
   test('--set: a route that lacks set features gives no pick, with per-route absent counts', () => {
-    const ids = Array.from({ length: 20 }, (_, i) => `FEATURE-${String(i + 1).padStart(3, '0')}`);
+    const ids = Array.from({ length: 20 }, (_, i) => fid(i));
     const set = put('set20.json', { fixture: ids }, false);
     const a = rows(20, (i) => ({ route: RA, route_configured: true, tokens: i < 10 ? 5_000_000 : 1_000_000, linked_tokens: i < 10 ? 5_000_000 : 1_000_000 }));
     const b = rows(10, () => ({ route: RB, route_configured: true, tokens: 1_000_000, linked_tokens: 1_000_000 })).map((x, i) => ({ ...x, feature: ids[10 + i] }));
@@ -580,5 +582,22 @@ describe('several files per side, one project each (fix wave C2)', () => {
     assert.ok(j.routes.every((x) => x.absent === 0));
     const miss = run('routes', ...files.slice(0, 3).flatMap((x, i) => ['--in', put(`rm${i}.json`, x)]));
     assert.equal(miss.status, 2); assert.match(miss.stderr, /project/);
+  });
+});
+
+// Fix wave I2: a cost set never names a sealed held-out feature (the api, ui and infra held-out ids of cases*/cases.json).
+describe('--set refuses held-out ids', () => {
+  test('a set naming FEATURE-005, FEATURE-019 or FEATURE-029 is refused for summary and compare (exit 2, one line)', () => {
+    for (const id of ['FEATURE-005', 'FEATURE-014', 'FEATURE-019', 'FEATURE-029']) {
+      const set = put(`held-${id}.json`, { fixture: [fid(0), id] }, false);
+      const s = run('summary', '--in', put('ho.json', rows(12)), '--set', set);
+      assert.equal(s.status, 2, id); assert.match(s.stderr, /held-out/); assert.equal(s.stderr.trim().split('\n').length, 1);
+      assert.match(s.stderr, new RegExp(id));
+      assert.equal(compare(rows(12), cand(), '--set', set).status, 2);
+    }
+  });
+  test('the shipped cost-set.json passes the held-out check', () => {
+    const r = run('summary', '--in', put('ok.json', rows(3)), '--set', path.join(REPO, 'bench', 'factory', 'cost-set.json'));
+    assert.equal(r.status, 0, r.stderr);
   });
 });

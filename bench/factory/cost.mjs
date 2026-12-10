@@ -170,7 +170,24 @@ function loadSet(file) {
     for (const id of doc[key]) { if (cleanFeature(id) === null) throw new Refusal(`cost set: ${key} holds a malformed feature id`); ids.add(id); }
   }
   if (!ids.size) throw new Refusal('cost set: no feature ids');
+  const held = [...ids].filter((id) => heldOut().has(id));
+  if (held.length) throw new Refusal(`cost set: ${held.join(', ')} ${held.length > 1 ? 'are' : 'is'} a sealed held-out feature; held-out features are never used for selection or cost runs`);
   return ids;
+}
+
+// The sealed held-out feature ids: every case with set "heldout" in the bench's case lists (api, ui, infra).
+export const HELDOUT_LISTS = ['cases', 'cases-ui', 'cases-infra'].map((d) => path.join(HERE, d, 'cases.json'));
+let heldCache = null;
+function heldOut() {
+  if (heldCache) return heldCache;
+  const out = new Set();
+  for (const f of HELDOUT_LISTS) {
+    const doc = readJson(f, `held-out list ${path.basename(path.dirname(f))}/cases.json`);
+    if (!isObj(doc) || !Array.isArray(doc.cases)) throw new Refusal(`held-out list ${path.basename(path.dirname(f))}/cases.json: expected {cases: [...]}`);
+    for (const c of doc.cases) if (isObj(c) && c.set === 'heldout' && cleanFeature(c.feature)) out.add(c.feature);
+  }
+  heldCache = out;
+  return out;
 }
 
 export function percentile(xs, p) {
