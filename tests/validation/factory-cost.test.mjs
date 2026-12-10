@@ -511,3 +511,74 @@ describe('summary refuses more than one delivery-orchestrator stamp (fix wave C1
     assert.equal(run('summary', '--in', put('one.json', rows(4))).status, 0);
   });
 });
+
+// Fix wave C2 (Ruling a): the cost set spans two bench repositories (app/: 001-004, 033, 034; ui-app/: 015-018). One file per project,
+// several files per side, pooled by (project, feature); the same set of projects on both sides.
+describe('several files per side, one project each (fix wave C2)', () => {
+  const P_API = 'e'.repeat(12); const P_UI = 'f'.repeat(12);
+  const API = ['FEATURE-001', 'FEATURE-002', 'FEATURE-003', 'FEATURE-004', 'FEATURE-033', 'FEATURE-034'];
+  const UI = ['FEATURE-015', 'FEATURE-016', 'FEATURE-017', 'FEATURE-018'];
+  const SET = path.join(REPO, 'bench', 'factory', 'cost-set.json');
+  const side = (project, ids, o = {}) => ids.map((feature, i) => row(i, { project, feature, run: `run-${i}`, ...(typeof o === 'function' ? o(i) : o) }));
+  const B = { skills: STAMP_B, tokens: 700_000, linked_tokens: 700_000 };
+  const cmp = (bs, cs, ...more) => run('compare', ...bs.flatMap((x, i) => ['--baseline', put(`pb${i}.json`, x)]), ...cs.flatMap((x, i) => ['--candidate', put(`pc${i}.json`, x)]), '--json', ...more);
+  test('6 API + 4 UI features pool to 10 paired features and compare (exit 0), with per-project lines', () => {
+    const r = cmp([side(P_API, API), side(P_UI, UI)], [side(P_UI, UI, B), side(P_API, API, B)], '--set', SET);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.paired, 10); assert.equal(j.projects, 2);
+    assert.deepEqual(j.per_project.map((p) => p.paired), [6, 4]);
+    assert.ok(Math.abs(j.reduction - 0.3) < 1e-9);
+    const h = run('compare', '--baseline', put('pb0.json', side(P_API, API)), '--baseline', put('pb1.json', side(P_UI, UI)), '--candidate', put('pc0.json', side(P_API, API, B)), '--candidate', put('pc1.json', side(P_UI, UI, B)));
+    assert.equal(h.status, 0); assert.match(h.stdout, /pooled over 2 projects/); assert.match(h.stdout, /project 2: 4 paired/);
+    assert.ok(!h.stdout.includes(P_API) && !h.stdout.includes(P_UI), 'no project hash printed');
+    // each file alone is below 10 and refuses
+    assert.equal(cmp([side(P_API, API)], [side(P_API, API, B)]).status, 2);
+  });
+  test('a candidate missing one project refuses (exit 2)', () => {
+    const r = cmp([side(P_API, API), side(P_UI, UI)], [side(P_API, API, B)]);
+    assert.equal(r.status, 2); assert.match(r.stderr, /project/);
+    const r2 = cmp([side(P_API, API)], [side(P_API, API, B), side(P_UI, UI, B)]);
+    assert.equal(r2.status, 2); assert.match(r2.stderr, /project/);
+  });
+  test('the same feature id in two projects is two features, never conflated (pairing, attempts, verdict)', () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `FEATURE-${String(i + 101)}`);
+    // same feature ids and same run ids in both repositories; the UI candidate fails FEATURE-101
+    const r = cmp([side(P_API, ids), side(P_UI, ids, { tokens: 2_000_000, linked_tokens: 2_000_000 })],
+      [side(P_API, ids, B), side(P_UI, ids, (i) => ({ ...B, tokens: 1_400_000, linked_tokens: 1_400_000, verdict: i === 0 ? 'fail' : 'pass' }))]);
+    assert.equal(r.status, 3, r.stderr + r.stdout);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.n_base, 12); assert.equal(j.n_cand, 12); assert.equal(j.paired, 11);
+    assert.equal(j.checks.pass_within_5, false, 'the UI FEATURE-101 failure is not hidden by the API FEATURE-101 pass');
+    assert.ok(Math.abs(j.pass_rate_cand - 11 / 12) < 1e-9);
+    assert.deepEqual(j.per_project.map((p) => [p.paired, p.median_base, p.median_cand]), [[6, 1_000_000, 700_000], [5, 2_000_000, 1_400_000]]);
+    assert.equal(j.retried_features_base, 0, 'a shared run id across projects is not a copy or a retry');
+    const s = JSON.parse(run('summary', '--in', put('s1.json', side(P_API, ids)), '--in', put('s2.json', side(P_UI, ids)), '--json').stdout);
+    assert.equal(s.n, 12); assert.equal(s.projects, 2); assert.equal(s.duplicates_replaced, 0);
+  });
+  test('a project file given twice on one side refuses (exit 2), as does a file holding two projects', () => {
+    const a = put('dup.json', side(P_API, API));
+    const r = run('compare', '--baseline', a, '--baseline', a, '--candidate', put('dc.json', side(P_API, API, B)), '--json');
+    assert.equal(r.status, 2); assert.match(r.stderr, /same project/);
+    assert.equal(run('summary', '--in', a, '--in', put('dup2.json', side(P_API, UI))).status, 2, 'two cuts of one project');
+    assert.equal(cmp([[...side(P_API, API), ...side(P_UI, UI)]], [side(P_API, API, B), side(P_UI, UI, B)]).status, 2, 'mixed hashes in one file');
+  });
+  test('the stamp rule and the 10-feature rule apply to the pooled side', () => {
+    const r = cmp([side(P_API, API), side(P_UI, UI, { skills: { 'delivery-orchestrator': { version: '9', sha: 'cccccccccccc' } } })], [side(P_API, API, B), side(P_UI, UI, B)]);
+    assert.equal(r.status, 2); assert.match(r.stderr, /stamp/);
+    const nine = cmp([side(P_API, API), side(P_UI, UI.slice(0, 3))], [side(P_API, API, B), side(P_UI, UI.slice(0, 3), B)]);
+    assert.equal(nine.status, 2); assert.match(nine.stderr, /10/);
+  });
+  test('routes pools files of one route string, one per project, and needs the same projects under every route', () => {
+    const RA = 'builder=claude-opus-5;author=default;evaluator=default';
+    const RB = 'builder=claude-sonnet-5;author=default;evaluator=default';
+    const rt = (p, ids, route, o = {}) => side(p, ids, { route, route_configured: true, ...o });
+    const files = [rt(P_API, API, RA), rt(P_UI, UI, RA), rt(P_API, API, RB, { tokens: 500_000, linked_tokens: 500_000 }), rt(P_UI, UI, RB, { tokens: 500_000, linked_tokens: 500_000 })];
+    const r = run('routes', ...files.flatMap((x, i) => ['--in', put(`rt${i}.json`, x)]), '--set', SET, '--json');
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout); assert.equal(j.shared, 10); assert.equal(j.pick, RB);
+    assert.ok(j.routes.every((x) => x.absent === 0));
+    const miss = run('routes', ...files.slice(0, 3).flatMap((x, i) => ['--in', put(`rm${i}.json`, x)]));
+    assert.equal(miss.status, 2); assert.match(miss.stderr, /project/);
+  });
+});

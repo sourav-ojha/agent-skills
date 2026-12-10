@@ -137,9 +137,19 @@ never starts a model session and prints metadata only. Input is treated as untru
 is a refusal (exit 2) with a message, never a stack trace.
 
 ```
-node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
-node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
+node bench/factory/cost.mjs summary --in si-app.json [--in si-ui-app.json] [--set cost-set.json] [--json]
+node bench/factory/cost.mjs compare --baseline A-app.json --baseline A-ui-app.json --candidate B-app.json --candidate B-ui-app.json [--set cost-set.json] [--json]
 ```
+
+**One file per bench repository.** The cost set spans two repositories (`app/`: `FEATURE-001..004`, `033`, `034`; `ui-app/`:
+`FEATURE-015..018`), and `si runs-factory --repo` reads one repository, so each side is given as one file per repository (repeat
+`--in`, `--baseline`, `--candidate`; `routes` pools the `--in` files of one route string the same way). Every file must hold exactly
+one project hash; two files of one side with the same project are refused (a file passed or cut twice would count its features
+twice), and both sides (every route, for `routes`) must cover the same set of projects. Rows are keyed by (project, feature), so the
+same feature id in two repositories is two features; every rule below (cumulative attempts, last-attempt verdict, zero-token and
+null-coverage refusals, the boundaries) applies per (project, feature), and the pooled count feeds the 10-feature rule. `compare`
+prints the pooled metric and one line per project (numbered, never the hash). Only pool the bench repositories: the tool cannot tell a
+bench project hash from an OffenFlow one, so never pass an OffenFlow file next to them.
 
 `compare` evaluates the metric over the paired set only: features that are verdict `pass` on both sides, one row per feature. The metric is the
 cumulative cost across attempts: `si runs-factory` emits one row per (run, feature), so a retry in a later run is a second row of the
@@ -171,8 +181,9 @@ driver recorded.
 `cost.mjs`, on the bench app as a GitHub repository (see "Authoring the scenarios" step 1). Then:
 
 ```
-si runs-factory --repo <owner/name> --json > docs/factory/spikes/cost-baseline-<date>.json
-node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date>.json --set bench/factory/cost-set.json > docs/factory/spikes/cost-baseline-<date>.md
+si runs-factory --repo <owner/app> --json > docs/factory/spikes/cost-baseline-<date>-app.json
+si runs-factory --repo <owner/ui-app> --json > docs/factory/spikes/cost-baseline-<date>-ui-app.json
+node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date>-app.json --in docs/factory/spikes/cost-baseline-<date>-ui-app.json --set bench/factory/cost-set.json > docs/factory/spikes/cost-baseline-<date>.md
 ```
 
 The baseline file records the `delivery-orchestrator` stamp in every row, which is what `compare` uses to refuse a candidate recorded

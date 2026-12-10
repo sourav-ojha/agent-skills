@@ -3,12 +3,18 @@
 // Zero dependencies. Reads the JSON that `si runs-factory --json` prints ({rows, summary}, or a bare array of rows); never starts a
 // model session and prints metadata only (feature ids, counts, token numbers: no transcript text, no project hash, no paths).
 //
-//   node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
-//   node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
+//   node bench/factory/cost.mjs summary --in si.json [--in si-ui.json ...] [--set cost-set.json] [--json]
+//   node bench/factory/cost.mjs compare --baseline A.json [--baseline A-ui.json ...] --candidate B.json [--candidate B-ui.json ...] [--set cost-set.json] [--json]
 //   node bench/factory/cost.mjs routes --in a.json --in b.json [--in c.json ...] [--set cost-set.json] [--json]
 //
+// One file holds one project (one bench repository; `si runs-factory --repo` reads one repo). Several files per side are pooled, one
+// project per file: rows are keyed by (project, feature), so the same feature id in two repositories is two features; a file with
+// more than one project hash, or two files of one side with the same project, are refused. compare needs the SAME set of projects on
+// both sides; routes groups its files by route string and needs the same set of projects under every route.
+//
 // Exit codes: 0 every check holds, 3 the comparison ran but a check failed, 2 a refusal (malformed input, more than one project
-// hash in a file or across the two files, equal or missing delivery-orchestrator stamps, fewer than 10 rows).
+// hash in a file, a project given twice on one side or missing on one side, equal or missing delivery-orchestrator stamps, fewer
+// than 10 paired features).
 // routes: 0 a route is picked, 3 it ran but no route is picked (fewer than 10 shared features), 2 a refusal (also: fewer than two files,
 // a file without one valid CONFIGURED route string (a row from an older record has only a derived one), equal route strings, differing or missing stamps, mixed projects, a zero-token or
 // null-coverage shared row). The files must carry the SAME skill stamp (same code, only config differs) and DIFFERENT route strings.
@@ -20,10 +26,12 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SET = path.join(HERE, 'cost-set.json');
-const USAGE = `usage: node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
-       node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
-       node bench/factory/cost.mjs routes --in a.json --in b.json [--in c.json ...] [--set cost-set.json] [--json]`;
+const USAGE = `usage: node bench/factory/cost.mjs summary --in si.json [--in ...] [--set cost-set.json] [--json]
+       node bench/factory/cost.mjs compare --baseline A.json [--baseline ...] --candidate B.json [--candidate ...] [--set cost-set.json] [--json]
+       node bench/factory/cost.mjs routes --in a.json --in b.json [--in c.json ...] [--set cost-set.json] [--json]
+       (one file per project; several files per side are pooled by (project, feature))`;
 const MAX_ROUTES = 8;
+const MAX_FILES = 16;
 const MODEL_RE = '(?:default|[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\\[[0-9a-z]{1,8}\\])?)';
 const ROUTE = new RegExp(`^builder=${MODEL_RE};author=${MODEL_RE};evaluator=${MODEL_RE}$`);
 const MAX_BYTES = 64 * 1024 * 1024;
@@ -42,22 +50,22 @@ export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === '--help' || cmd === '-h') throw new Refusal(USAGE);
   if (cmd !== 'summary' && cmd !== 'compare' && cmd !== 'routes') throw new Refusal(`unknown or missing command\n${USAGE}`);
-  const o = { cmd, in: cmd === 'routes' ? [] : null, baseline: null, candidate: null, set: null, json: false };
+  const o = { cmd, in: [], baseline: [], candidate: [], set: null, json: false };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     const value = () => { const v = rest[++i]; if (v === undefined || v.startsWith('--')) throw new Refusal(`${a} needs a value\n${USAGE}`); return v; };
     if (a === '--json') o.json = true;
     else if (a === '--set') o.set = value();
-    else if (cmd === 'summary' && a === '--in') o.in = value();
-    else if (cmd === 'routes' && a === '--in') o.in.push(value());
-    else if (cmd === 'compare' && a === '--baseline') o.baseline = value();
-    else if (cmd === 'compare' && a === '--candidate') o.candidate = value();
+    else if ((cmd === 'summary' || cmd === 'routes') && a === '--in') o.in.push(value());
+    else if (cmd === 'compare' && a === '--baseline') o.baseline.push(value());
+    else if (cmd === 'compare' && a === '--candidate') o.candidate.push(value());
     else if (a === '--help' || a === '-h') throw new Refusal(USAGE);
     else throw new Refusal(`unknown argument ${a}\n${USAGE}`);
   }
-  if (cmd === 'summary' && !o.in) throw new Refusal(`summary needs --in\n${USAGE}`);
-  if (cmd === 'routes' && (o.in.length < 2 || o.in.length > MAX_ROUTES)) throw new Refusal(`routes needs 2 to ${MAX_ROUTES} --in files (one per route)\n${USAGE}`);
-  if (cmd === 'compare' && (!o.baseline || !o.candidate)) throw new Refusal(`compare needs --baseline and --candidate\n${USAGE}`);
+  if (cmd === 'summary' && !o.in.length) throw new Refusal(`summary needs --in\n${USAGE}`);
+  if (cmd === 'routes' && (o.in.length < 2 || o.in.length > MAX_FILES)) throw new Refusal(`routes needs 2 to ${MAX_FILES} --in files (one per route and project)\n${USAGE}`);
+  if (cmd === 'compare' && (!o.baseline.length || !o.candidate.length)) throw new Refusal(`compare needs --baseline and --candidate\n${USAGE}`);
+  for (const k of ['in', 'baseline', 'candidate']) if (o[k].length > MAX_FILES) throw new Refusal(`at most ${MAX_FILES} --${k} files\n${USAGE}`);
   return o;
 }
 
@@ -106,7 +114,6 @@ function loadRows(file, what, setFile) {
   // runs of the same code would be summed as retries of one feature (the parked Task 9 minor), so compare and summary refuse it.
   const cfgKinds = new Map();
   for (const r of rows) { const k = cfgKinds.get(r.stamp) || new Set(); k.add(r.cfg); cfgKinds.set(r.stamp, k); }
-  const cfgMixed = [...cfgKinds.values()].some((k) => k.size > 1);
   const projects = new Set(rows.map((r) => r.project));
   if (projects.size > 1) throw new Refusal(`${what}: rows carry ${projects.size} project hashes; fixture and OffenFlow are never pooled (report them separately)`);
   // Cumulative cost across attempts. si runs-factory emits one row per (run, feature): a retry in a later run is a separate row of the
@@ -132,8 +139,26 @@ function loadRows(file, what, setFile) {
     merged.push(m);
   }
   for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); r.routes = new Set([r.route]); r.cfgRoutes = new Set(r.cfg ? [r.route] : []); r.legacy = !r.cfg; }
-  return { rows: [...merged, ...unnamed], excluded, duplicates, cfgMixed, project: rows.length ? rows[0].project : null };
+  return { rows: [...merged, ...unnamed], excluded, duplicates, cfgKinds, project: rows.length ? rows[0].project : null };
 }
+
+// Several files of one side (one per bench repository), pooled. Each file is one project (loadRows refuses more); two files with the
+// same project are refused (a file passed or cut twice would count its features twice). Rows get key = (project, feature): pairing,
+// attempts and every per-feature rule stay per project, so the same feature id in two repositories is never conflated.
+function loadSide(files, what, setFile) {
+  const parts = files.map((f, i) => loadRows(f, files.length > 1 ? `${what} file ${i + 1}` : what, setFile));
+  const projects = [];
+  for (const p of parts) {
+    if (p.project === null) continue;
+    if (projects.includes(p.project)) throw new Refusal(`${what}: two files carry the same project hash; give one file per bench repository (a file passed or cut twice would count its features twice)`);
+    projects.push(p.project);
+  }
+  const cfgKinds = new Map();
+  for (const p of parts) for (const [stamp, k] of p.cfgKinds) { const all = cfgKinds.get(stamp) || new Set(); for (const v of k) all.add(v); cfgKinds.set(stamp, all); }
+  const rows = parts.flatMap((p) => p.rows.map((r) => ({ ...r, key: r.feature === null ? null : `${r.project}\u0000${r.feature}`, pi: projects.indexOf(r.project) + 1 })));
+  return { rows, projects, excluded: parts.reduce((t, p) => t + p.excluded, 0), duplicates: parts.reduce((t, p) => t + p.duplicates, 0), cfgMixed: [...cfgKinds.values()].some((k) => k.size > 1) };
+}
+const sameProjects = (a, b) => a.length === b.length && a.every((p) => b.includes(p));
 
 function loadSet(file) {
   const doc = readJson(file, 'cost set');
@@ -206,16 +231,16 @@ const num = (x) => (x === null ? 'n/a' : String(Math.round(x)));
 const usable = (r) => r.verdict === 'pass' && r.tokens > 0 && r.counted;
 
 function summary(o) {
-  const l = loadRows(o.in, 'input', o.set);
+  const l = loadSide(o.in, 'input', o.set);
   const { rows, excluded, duplicates } = l;
   stampOf('input', rows); noCfgMix('input', l);
   const pass = rows.filter((r) => r.verdict === 'pass');
   const used = pass.filter(usable);
   const tpc = perCriterion(used);
   const out = {
-    n: rows.length, excluded_by_set: excluded, duplicates_replaced: duplicates,
+    n: rows.length, projects: l.projects.length, excluded_by_set: excluded, duplicates_replaced: duplicates,
     n_pass: pass.length, n_not_pass: rows.length - pass.length, n_pass_unusable: pass.length - used.length,
-    features: rows.map((r) => ({ feature: r.feature, tokens: r.tokens, tokens_per_criterion: r.criteria === null ? null : Math.round(r.tokens / r.criteria), verdict: r.verdict, attempts: r.attempts })),
+    features: rows.map((r) => ({ feature: r.feature, project: r.pi, tokens: r.tokens, tokens_per_criterion: r.criteria === null ? null : Math.round(r.tokens / r.criteria), verdict: r.verdict, attempts: r.attempts })),
     retried_features: rows.filter((r) => r.attempts > 1).length,
     skipped_no_criteria: used.length - tpc.length,
     median: median(used.map((r) => r.tokens)), p90: percentile(used.map((r) => r.tokens), 0.9),
@@ -225,9 +250,9 @@ function summary(o) {
     coverage: coverageOf(used),
   };
   if (o.json) { console.log(JSON.stringify(out, null, 2)); return 0; }
-  console.log(`factory cost summary: ${out.n} feature row(s)${excluded ? `, ${excluded} outside the cost set` : ''}${duplicates ? `, ${duplicates} earlier record(s) of a retried feature replaced` : ''} (one project; never pooled with another)`);
-  console.log('feature | tokens (all attempts) | tokens per criterion | verdict | attempts');
-  for (const f of out.features) console.log(`${f.feature ?? '?'} | ${f.tokens} | ${f.tokens_per_criterion ?? 'n/a'} | ${f.verdict ?? '-'} | ${f.attempts}`);
+  console.log(`factory cost summary: ${out.n} feature row(s)${excluded ? `, ${excluded} outside the cost set` : ''}${duplicates ? `, ${duplicates} earlier record(s) of a retried feature replaced` : ''} (${out.projects} project(s), one file each, pooled by (project, feature))`);
+  console.log('project | feature | tokens (all attempts) | tokens per criterion | verdict | attempts');
+  for (const f of out.features) console.log(`${f.project} | ${f.feature ?? '?'} | ${f.tokens} | ${f.tokens_per_criterion ?? 'n/a'} | ${f.verdict ?? '-'} | ${f.attempts}`);
   console.log(`median ${num(out.median)} p90 ${num(out.p90)} tokens per merged feature, cumulative over all attempts, retried features ${out.retried_features} (verdict pass only; ${out.n_not_pass} not-pass row(s) and ${out.n_pass_unusable} pass row(s) without tokens or coverage left out); per criterion median ${num(out.median_per_criterion)} p90 ${num(out.p90_per_criterion)} (${out.skipped_no_criteria} row(s) skipped: no criteria count)`);
   console.log(`pass rate ${pct(out.pass_rate)} over all ${out.n} row(s)`);
   console.log(`coverage (at least): ${pct(out.coverage.overall)} linked over ${out.coverage.features} feature(s); attribution rule ${out.coverage.rule_met ? 'met' : 'NOT met'} (needs 90% on at least ${MIN_FEATURES})`);
@@ -239,16 +264,16 @@ function summary(o) {
 // list on both sides (Ruling 14). Dropping or failing features in the candidate therefore cannot lower the median. The pass rate
 // is over the baseline feature list: a baseline feature missing or not passing in the candidate counts as not passed.
 function compare(o) {
-  const b = loadRows(o.baseline, 'baseline', o.set);
-  const c = loadRows(o.candidate, 'candidate', o.set);
-  if (b.project !== c.project) throw new Refusal('baseline and candidate carry different project hashes; fixture and OffenFlow are never pooled');
+  const b = loadSide(o.baseline, 'baseline', o.set);
+  const c = loadSide(o.candidate, 'candidate', o.set);
+  if (!sameProjects(b.projects, c.projects)) throw new Refusal(`baseline and candidate cover different project hashes (baseline ${b.projects.length}, candidate ${c.projects.length}); give one file per bench repository on each side, the same repositories on both (fixture and OffenFlow are never pooled)`);
   const sb = stampOf('baseline', b.rows);
   const sc = stampOf('candidate', c.rows);
   singleRoute('baseline', b.rows); singleRoute('candidate', c.rows);
   noCfgMix('baseline', b); noCfgMix('candidate', c);
   if (sb === sc) throw new Refusal(`baseline and candidate carry the same ${STAMP_SKILL} stamp; the candidate must be recorded from a changed skill`);
 
-  const named = (rows) => new Map(rows.filter((r) => r.feature !== null).map((r) => [r.feature, r]));
+  const named = (rows) => new Map(rows.filter((r) => r.key !== null).map((r) => [r.key, r]));
   const mb = named(b.rows); const mc = named(c.rows);
   const pairedIds = [...mb.keys()].filter((f) => mc.has(f) && mb.get(f).verdict === 'pass' && mc.get(f).verdict === 'pass');
   if (pairedIds.length < MIN_FEATURES) throw new Refusal(`only ${pairedIds.length} feature(s) are verdict pass on both sides; needs ${MIN_FEATURES} (baseline ${mb.size} feature(s), candidate ${mc.size})`);
@@ -273,8 +298,13 @@ function compare(o) {
     attribution_rule_met: covB.rule_met && covC.rule_met,
     stamps_differ: sb !== sc,
   };
+  // Per project (numbered in baseline file order; the hash is never printed): paired count and medians, next to the pooled metric.
+  const perProject = b.projects.map((p, i) => {
+    const ids = pairedIds.filter((k) => mb.get(k).project === p);
+    return { project: i + 1, paired: ids.length, median_base: median(ids.map((k) => mb.get(k).tokens)), median_cand: median(ids.map((k) => mc.get(k).tokens)) };
+  });
   const out = {
-    n_base: mb.size, n_cand: mc.size, paired: pairedIds.length,
+    n_base: mb.size, n_cand: mc.size, paired: pairedIds.length, projects: b.projects.length, per_project: perProject,
     n_only_base: [...mb.keys()].filter((f) => !mc.has(f)).length, n_only_cand: [...mc.keys()].filter((f) => !mb.has(f)).length,
     retried_features_base: pb.filter((r) => r.attempts > 1).length, retried_features_cand: pc.filter((r) => r.attempts > 1).length,
     total_tokens_base: b.rows.reduce((t, r) => t + r.tokens, 0), total_tokens_cand: c.rows.reduce((t, r) => t + r.tokens, 0),
@@ -289,7 +319,8 @@ function compare(o) {
   if (o.json) console.log(JSON.stringify(out, null, 2));
   else {
     console.log(`factory cost comparison over ${out.paired} paired merged feature(s) (verdict pass on both sides); baseline ${out.n_base} feature(s), candidate ${out.n_cand}; only in baseline ${out.n_only_base}, only in candidate ${out.n_only_cand}; copies replaced ${b.duplicates}/${c.duplicates}; retried paired features ${out.retried_features_base}/${out.retried_features_cand} (tokens are cumulative over every attempt); total tokens over all rows ${out.total_tokens_base} -> ${out.total_tokens_cand}`);
-    console.log(`median tokens per merged feature ${num(medB)} -> ${num(medC)}: reduction ${pct(reduction)}`);
+    console.log(`median tokens per merged feature ${num(medB)} -> ${num(medC)}: reduction ${pct(reduction)}${out.projects > 1 ? ` (pooled over ${out.projects} projects)` : ''}`);
+    if (out.projects > 1) for (const p of perProject) console.log(`  project ${p.project}: ${p.paired} paired, median ${num(p.median_base)} -> ${num(p.median_cand)}`);
     console.log(`median tokens per criterion ${num(pcB)} -> ${num(pcC)}: reduction ${pct(out.per_criterion.reduction)} (skipped ${out.per_criterion.skipped_base} baseline, ${out.per_criterion.skipped_cand} candidate: no criteria count)`);
     console.log(`pass rate over the baseline feature list ${pct(prB)} -> ${pct(prC)} (${delta >= 0 ? '+' : ''}${delta.toFixed(1)} points)`);
     console.log(`coverage (at least): baseline ${pct(covB.overall)}, candidate ${pct(covC.overall)}`);
@@ -308,19 +339,32 @@ function compare(o) {
 // route string. With fewer than 10 shared features pick is null.
 function routes(o) {
   const files = o.in.map((f, i) => { const l = loadRows(f, `file ${i + 1}`, o.set); return { what: `file ${i + 1}`, ...l, stamp: stampOf(`file ${i + 1}`, l.rows), route: routeOf(`file ${i + 1}`, l.rows) }; });
-  if (new Set(files.map((f) => f.project)).size > 1) throw new Refusal('files carry different project hashes; fixture and OffenFlow are never pooled');
   if (new Set(files.map((f) => f.stamp)).size > 1) throw new Refusal(`files carry different ${STAMP_SKILL} stamps; routes are compared on one skill version (same code, only config differs)`);
-  if (new Set(files.map((f) => f.route)).size < files.length) throw new Refusal('two files carry the same route string; each file must be recorded under a different route');
-  const maps = files.map((f) => new Map(f.rows.filter((r) => r.feature !== null).map((r) => [r.feature, r])));
+  // Files of one route string are pooled (one file per project); the routes must cover the same projects.
+  const byRoute = new Map();
+  for (const f of files) { const g = byRoute.get(f.route) || []; g.push(f); byRoute.set(f.route, g); }
+  if (byRoute.size < 2) throw new Refusal('every file carries the same route string; routes compares at least two different routes (files of one route are pooled only when they hold different projects)');
+  if (byRoute.size > MAX_ROUTES) throw new Refusal(`more than ${MAX_ROUTES} different routes`);
+  const groups = [...byRoute.entries()].map(([route, fs_], gi) => {
+    const projects = [];
+    for (const f of fs_) {
+      if (f.project === null) continue;
+      if (projects.includes(f.project)) throw new Refusal(`route ${gi + 1}: two files of one route string carry the same project hash; each file must be recorded under a different route, or hold a different project`);
+      projects.push(f.project);
+    }
+    return { what: `route ${gi + 1}`, route, projects, rows: fs_.flatMap((f) => f.rows) };
+  });
+  if (groups.some((g) => !sameProjects(g.projects, groups[0].projects))) throw new Refusal('the routes cover different project hashes; give the same bench repositories under every route (fixture and OffenFlow are never pooled)');
+  const maps = groups.map((g) => new Map(g.rows.filter((r) => r.feature !== null).map((r) => [`${r.project}\u0000${r.feature}`, r])));
   const all = new Set(maps.flatMap((m) => [...m.keys()]));
   const shared = [...all].filter((f) => maps.every((m) => m.has(f))).sort();
   const bad = maps.reduce((t, m) => t + shared.filter((f) => !usable({ ...m.get(f), verdict: 'pass' })).length, 0);
   if (bad) throw new Refusal(`${bad} shared row(s) have no tokens or no coverage figure; re-run si runs-factory (a zero-token row is never entered in a comparison)`);
   const n = shared.length;
   const setIds = o.set ? loadSet(o.set) : null;
-  const absentOf = (m) => (setIds ? [...setIds].filter((id) => !m.has(id)).length : 0);
+  const absentOf = (m) => { if (!setIds) return 0; const have = new Set([...m.values()].map((r) => r.feature)); return [...setIds].filter((id) => !have.has(id)).length; };
   const dropped = files.reduce((t, f) => t + f.rows.filter((r) => r.feature === null).length, 0);
-  const per = files.map((f, i) => {
+  const per = groups.map((f, i) => {
     const rs = shared.map((id) => maps[i].get(id));
     const passed = rs.filter((r) => r.verdict === 'pass');
     const total = rs.reduce((t, r) => t + r.tokens, 0);
