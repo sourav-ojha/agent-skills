@@ -174,15 +174,18 @@ from the same skill. A records file accumulates every run (other stamps, and rou
 and the candidate from it by stamp AND route:
 `si runs-factory --repo <owner/name> --skills <baseline sha prefix, 7-12 hex> --route '<the route of the cost runs>' --json > base.json`
 and the same with the candidate prefix. `--skills` alone is not enough: a route comparison at that stamp would add a second run of each
-feature, which would be summed as a retry, so `compare` refuses a file whose rows carry more than one route string (rows with no
-route at all, from older files, count as one). The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
+feature, which would be summed as a retry, so `compare` refuses a file whose rows carry more than one CONFIGURED route string (`route_configured`
+true in the `si` row: the record has `models`). A baseline recorded before `models` existed (the Task 3 commit) has only a route derived
+from its sessions, which can differ between features (api-only features have no evaluator session): `compare` tolerates derived routes,
+so cut such a baseline with `--skills <prefix>` alone (it has no single route to name), while `routes` refuses any file with a derived
+route. The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
 still open (`needs_decision` in `cost-set.json`).
 
 ## Comparing model routes (Phase 4)
 
 A route is the CONFIGURED model per role: `builder=<model|default>;author=<...>;evaluator=<...>`. The driver writes
 `verification.model.builder|author|evaluator` (each kept only when it passes the model pattern) into every run record as `models`,
-and `si runs-factory --json` adds the string to every row (`route`); an unset role is `default`. Because it is the configuration, not
+and `si runs-factory --json` adds the string to every row (`route`); an unset role is `default`. `route_configured` is true on a row whose record carries `models`; an older record yields a derived route and `false`, which `compare` tolerates and `routes` refuses. Because it is the configuration, not
 what the sessions reported, api-only and ui features of one config share one string, a `fallback_model` switch mid-run does not
 change it, and the author role is visible. Records written before this field existed fall back to the most frequent model per role
 over their sessions (a tie takes the smallest; no model is `default`); that guess can differ between features, and `routes` then

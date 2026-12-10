@@ -301,7 +301,7 @@ describe('routes', () => {
   const RA = 'builder=claude-opus-5;author=default;evaluator=default';
   const RB = 'builder=claude-sonnet-5;author=default;evaluator=default';
   const RC = 'builder=claude-haiku-5;author=default;evaluator=default';
-  const rr = (n, route, o = {}) => rows(n, (i) => ({ route, ...(typeof o === 'function' ? o(i) : o) }));
+  const rr = (n, route, o = {}) => rows(n, (i) => ({ route, route_configured: true, ...(typeof o === 'function' ? o(i) : o) }));
   const routes = (files, ...more) => run('routes', ...files.flatMap((f, i) => ['--in', put(`route-${i}.json`, f)]), '--json', ...more);
   const ok = (r) => { assert.ok(r.status === 0 || r.status === 3, r.stderr + r.stdout); return JSON.parse(r.stdout); };
   const find = (j, route) => j.routes.find((x) => x.route === route);
@@ -387,6 +387,13 @@ describe('routes', () => {
     assert.equal(routes([rr(12, RA), rr(12, '../../etc/passwd;builder=x')]).status, 2);
     assert.equal(routes([rr(12, RA), rr(12, RB, (i) => ({ route: i === 0 ? RC : RB }))]).status, 2);
   });
+  test('routes refuses a file with a row whose route is derived from sessions (no route_configured)', () => {
+    const legacy = rows(12, { route: RB });
+    const r = routes([rr(12, RA), legacy]);
+    assert.equal(r.status, 2); assert.match(r.stderr, /configured/); assert.equal(r.stderr.trim().split('\n').length, 1);
+    assert.equal(routes([rr(12, RA), rows(12, (i) => ({ route: RB, route_configured: i !== 3 }))]).status, 2, 'one derived row is enough');
+    assert.equal(routes([rr(12, RA), rows(12, { route: RB, route_configured: 'yes' })]).status, 2, 'only the boolean true counts');
+  });
   test('one file, or an unknown option, refuses with exit 2', () => {
     assert.equal(routes([rr(12, RA)]).status, 2);
     assert.equal(run('routes', '--in').status, 2);
@@ -422,15 +429,15 @@ describe('routes', () => {
   test('--set: a route that lacks set features gives no pick, with per-route absent counts', () => {
     const ids = Array.from({ length: 20 }, (_, i) => `FEATURE-${String(i + 1).padStart(3, '0')}`);
     const set = put('set20.json', { fixture: ids }, false);
-    const a = rows(20, (i) => ({ route: RA, tokens: i < 10 ? 5_000_000 : 1_000_000, linked_tokens: i < 10 ? 5_000_000 : 1_000_000 }));
-    const b = rows(10, () => ({ route: RB, tokens: 1_000_000, linked_tokens: 1_000_000 })).map((x, i) => ({ ...x, feature: ids[10 + i] }));
+    const a = rows(20, (i) => ({ route: RA, route_configured: true, tokens: i < 10 ? 5_000_000 : 1_000_000, linked_tokens: i < 10 ? 5_000_000 : 1_000_000 }));
+    const b = rows(10, () => ({ route: RB, route_configured: true, tokens: 1_000_000, linked_tokens: 1_000_000 })).map((x, i) => ({ ...x, feature: ids[10 + i] }));
     const r = routes([a, b], '--set', set);
     assert.equal(r.status, 3);
     const j = JSON.parse(r.stdout);
     assert.equal(j.pick, null); assert.match(j.reason, /not all set features attempted under every route/);
     assert.equal(find(j, RA).absent, 0); assert.equal(find(j, RB).absent, 10);
     assert.equal(j.shared, 10);
-    const full = routes([a, rows(20, () => ({ route: RB }))], '--set', set);
+    const full = routes([a, rows(20, () => ({ route: RB, route_configured: true }))], '--set', set);
     assert.equal(JSON.parse(full.stdout).pick !== null, true);
     assert.equal(find(JSON.parse(full.stdout), RB).absent, 0);
   });
@@ -447,20 +454,34 @@ describe('routes', () => {
   });
 });
 
-describe('compare refuses a file that carries several routes', () => {
+describe('compare refuses a file that carries several CONFIGURED routes', () => {
   const RA = 'builder=claude-opus-5;author=default;evaluator=default';
   const RB = 'builder=claude-sonnet-5;author=default;evaluator=default';
-  test('twelve features recorded under two routes at one stamp are not summed as retries: exit 2, one line', () => {
-    const c = [...cand({ route: RA }), ...cand((i) => ({ route: RB, run: `later${i}`, tokens: 500_000, linked_tokens: 500_000 }))];
+  const cfg = (route, o = {}) => ({ route, route_configured: true, ...o });
+  test('twelve features recorded under two configured routes at one stamp are not summed as retries: exit 2, one line', () => {
+    const c = [...cand(cfg(RA)), ...cand((i) => cfg(RB, { run: `later${i}`, tokens: 500_000, linked_tokens: 500_000 }))];
     const r = compare(rows(12), c);
     assert.equal(r.status, 2, r.stdout); assert.equal(r.stderr.trim().split('\n').length, 1); assert.match(r.stderr, /route/);
-    const b = compare([...rows(12, { route: RA }), ...rows(12, (i) => ({ route: RB, run: `x${i}` }))], cand());
+    const b = compare([...rows(12, cfg(RA)), ...rows(12, (i) => cfg(RB, { run: `x${i}` }))], cand());
     assert.equal(b.status, 2); assert.match(b.stderr, /baseline.*route/);
   });
-  test('one route on every row compares; no route on any row compares (older files); a mix of route and no route refuses', () => {
-    assert.equal(compare(rows(12, { route: RA }), cand({ route: RB })).status, 0, 'the two files may differ: that is what routes is for');
-    assert.equal(compare(rows(12), cand()).status, 0);
-    const mixed = compare(rows(12), cand((i) => (i === 0 ? {} : { route: RA })));
-    assert.equal(mixed.status, 2); assert.match(mixed.stderr, /route/);
+  test('one configured route per file compares; the two files may differ', () => {
+    assert.equal(compare(rows(12, cfg(RA)), cand(cfg(RB))).status, 0);
+    assert.equal(compare(rows(12), cand()).status, 0, 'no route at all');
+  });
+  test('a legacy baseline whose derived route differs between api-only and ui features compares (the README --skills cut)', () => {
+    const DERIVED_API = 'builder=claude-opus-5;author=default;evaluator=default';
+    const DERIVED_UI = 'builder=claude-opus-5;author=default;evaluator=claude-opus-5';
+    const legacy = rows(12, (i) => ({ route: i < 4 ? DERIVED_API : DERIVED_UI, route_configured: false }));
+    const r = compare(legacy, cand(cfg(RB)));
+    assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).paired, 12);
+    const noFlag = compare(rows(12, (i) => ({ route: i < 4 ? DERIVED_API : DERIVED_UI })), cand());
+    assert.equal(noFlag.status, 0, noFlag.stderr);
+  });
+  test('configured plus legacy rows in one file: refused only when more than one configured route', () => {
+    const mixOne = rows(12, (i) => (i < 6 ? cfg(RA) : { route: 'builder=x;author=default;evaluator=default', route_configured: false }));
+    assert.equal(compare(mixOne, cand()).status, 0);
+    const mixTwo = rows(12, (i) => (i < 4 ? cfg(RA) : i < 8 ? cfg(RB) : { route: 'builder=x;author=default;evaluator=default', route_configured: false }));
+    assert.equal(compare(mixTwo, cand()).status, 2);
   });
 });

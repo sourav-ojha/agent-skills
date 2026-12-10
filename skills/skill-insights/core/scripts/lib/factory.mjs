@@ -126,7 +126,7 @@ export function attributeFeatures(records, byId, windowTurns) {
   });
   const folders = recs.map(() => new Set());
   const rows = recs.map((r, i) => {
-    const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, route: route(r), verdict: r.verdict ?? null, outcome: r.outcome ?? null,
+    const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, route: route(r), route_configured: isPlain(r?.models), verdict: r.verdict ?? null, outcome: r.outcome ?? null,
       tokens: 0, cache_read: 0, stages: zeroStages(), stage_models: {}, fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, short_ids: 0, shared_ids: 0, coverage: null };
     const seen = new Set();
     for (const s of sessionsOf(r)) {

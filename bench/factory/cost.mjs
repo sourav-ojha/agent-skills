@@ -10,7 +10,7 @@
 // Exit codes: 0 every check holds, 3 the comparison ran but a check failed, 2 a refusal (malformed input, more than one project
 // hash in a file or across the two files, equal or missing delivery-orchestrator stamps, fewer than 10 rows).
 // routes: 0 a route is picked, 3 it ran but no route is picked (fewer than 10 shared features), 2 a refusal (also: fewer than two files,
-// a file without one valid route string, equal route strings, differing or missing stamps, mixed projects, a zero-token or
+// a file without one valid CONFIGURED route string (a row from an older record has only a derived one), equal route strings, differing or missing stamps, mixed projects, a zero-token or
 // null-coverage shared row). The files must carry the SAME skill stamp (same code, only config differs) and DIFFERENT route strings.
 // A project hash separates the benchmark fixture from OffenFlow: they are never pooled. Transcript tokens can exceed what the driver
 // recorded, so a coverage figure means "at least".
@@ -96,7 +96,7 @@ function loadRows(file, what, setFile) {
     if (keep && !(feature && keep.has(feature))) { excluded++; return; }
     const cc = Number.isInteger(r.criteria_count) && r.criteria_count > 0 ? r.criteria_count : null;
     rows.push({
-      feature, project: r.project, stamp, route: typeof r.route === 'string' && ROUTE.test(r.route) ? r.route : null, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
+      feature, project: r.project, stamp, route: typeof r.route === 'string' && ROUTE.test(r.route) ? r.route : null, cfg: r.route_configured === true, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
       verdict: r.verdict === 'pass' || r.verdict === 'fail' ? r.verdict : null,
       linked: nonNeg(r.linked_tokens) ?? 0, unlinked: nonNeg(r.unlinked_tokens) ?? 0, missing: nonNeg(r.missing_tokens) ?? 0,
       counted: r.coverage !== null && r.coverage !== undefined && Number.isFinite(r.coverage),
@@ -122,11 +122,11 @@ function loadRows(file, what, setFile) {
   for (const list of attempts.values()) {
     const last = list[list.length - 1];
     const sum = (k) => list.reduce((t, x) => t + x[k], 0);
-    const m = { ...last, attempts: list.length, stamps: new Set(list.map((x) => x.stamp)), routes: new Set(list.map((x) => x.route)), tokens: sum('tokens'), linked: sum('linked'), unlinked: sum('unlinked'), missing: sum('missing'), counted: list.every((x) => x.counted) };
+    const m = { ...last, attempts: list.length, stamps: new Set(list.map((x) => x.stamp)), routes: new Set(list.map((x) => x.route)), cfgRoutes: new Set(list.filter((x) => x.cfg).map((x) => x.route)), legacy: list.some((x) => !x.cfg), tokens: sum('tokens'), linked: sum('linked'), unlinked: sum('unlinked'), missing: sum('missing'), counted: list.every((x) => x.counted) };
     for (const k of ['tokens', 'linked', 'unlinked', 'missing']) if (!Number.isFinite(m[k])) throw new Refusal(`${what}: token totals of feature ${last.feature} are not finite`);
     merged.push(m);
   }
-  for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); r.routes = new Set([r.route]); }
+  for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); r.routes = new Set([r.route]); r.cfgRoutes = new Set(r.cfg ? [r.route] : []); r.legacy = !r.cfg; }
   return { rows: [...merged, ...unnamed], excluded, duplicates, project: rows.length ? rows[0].project : null };
 }
 
@@ -174,6 +174,7 @@ function stampOf(what, rows) {
 }
 
 function routeOf(what, rows) {
+  if (rows.some((r) => r.legacy)) throw new Refusal(`${what}: a row has a route derived from its sessions, not a configured one (records from before si wrote route_configured); a derived route is not a trustworthy label, re-record it`);
   const s = new Set(rows.flatMap((r) => [...r.routes]));
   if (s.has(null)) throw new Refusal(`${what}: a row has no valid route string (builder=<model|default>;author=...;evaluator=...); re-run si runs-factory`);
   if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different route strings; one file is recorded under one route`);
@@ -181,10 +182,11 @@ function routeOf(what, rows) {
 }
 
 // compare: a file records one run configuration. Rows of several routes (a route comparison made at the same stamp) would be summed as
-// retries of one feature, so they are refused. Rows with no route at all (files from before routes) count as one unknown route.
+// retries of one feature, so they are refused. Only CONFIGURED routes (si row route_configured: true, from the record's `models`) count:
+// a route derived from sessions (older records) can differ between features of one run and is tolerated here; `routes` refuses it.
 function singleRoute(what, rows) {
-  const s = new Set(rows.flatMap((r) => [...r.routes]));
-  if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different route strings (or some have none); cut one route out of the records file with si runs-factory --route`);
+  const s = new Set(rows.flatMap((r) => [...r.cfgRoutes]));
+  if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different configured route strings; cut one route out of the records file with si runs-factory --route`);
 }
 
 const pct = (x) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`);

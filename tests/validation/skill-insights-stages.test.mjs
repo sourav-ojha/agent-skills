@@ -522,3 +522,33 @@ test('S27 --route matches the whole string: an author-only difference or a prefi
   assert.deepEqual(runsOf('builder=claude-sonnet-5;author=claude-haiku-5;evaluator=claude-opus-5'), [], 'a prefix of a valid route is another route');
   assert.deepEqual(runsOf('builder=claude-sonnet;author=default;evaluator=default'), []);
 });
+
+test('S28 rows say whether the route is configured: true for a record with models, false for an old record', () => {
+  const f = routeFixture();
+  const rows = JSON.parse(si(f).out).rows;
+  assert.ok(rows.every((x) => typeof x.route_configured === 'boolean'));
+  assert.ok(rows.every((x) => x.route_configured === true), 'new records carry models (also {})');
+  const recFile = path.join(f.fh, 'records', 'o__r.jsonl');
+  const recs = fs.readFileSync(recFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  for (const r of recs.filter((x) => x.run === 'r2')) { delete r.models; r.sessions[0].model = 'claude-opus-5'; }
+  for (const r of recs.filter((x) => x.run === 'r1')) r.models = 'claude-sonnet-5';
+  fs.writeFileSync(recFile, jl(recs));
+  const after = JSON.parse(si(f).out).rows;
+  assert.ok(after.filter((x) => x.run === 'r2').every((x) => x.route_configured === false && x.route === 'builder=claude-opus-5;author=default;evaluator=default'));
+  assert.ok(after.filter((x) => x.run === 'r1').every((x) => x.route_configured === false), 'a malformed models field is not a configured route');
+  assert.ok(after.filter((x) => x.run === 'base').every((x) => x.route_configured === true));
+  const [row] = attributeFeatures([R('FEATURE-1', 'r', 0, 1, [])], new Map(), []); assert.equal(row.route_configured, false);
+  assert.equal(attributeFeatures([R('FEATURE-1', 'r', 0, 1, [], { models: {} })], new Map(), [])[0].route_configured, true);
+});
+
+test('S29 end to end: a legacy baseline (no models, derived routes differ per feature) compared with a configured candidate via --skills cuts', () => {
+  const f = routeFixture();
+  const recFile = path.join(f.fh, 'records', 'o__r.jsonl');
+  const recs = fs.readFileSync(recFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((x) => x.run === 'base' || x.run === 'r1');
+  recs.forEach((r, i) => { if (r.run === 'base') { delete r.models; r.sessions = [S('builder', r.sessions[0].id, 1000, { brief: 'build', model: 'claude-opus-5' }), ...(i % 12 >= 4 ? [S('evaluator', `ev${i}`, 5, { model: 'claude-opus-5' })] : [])]; } });
+  fs.writeFileSync(recFile, jl(recs));
+  const b = costOf(f, 'lb.json', '--skills', '0123456'); const c = costOf(f, 'lc.json', '--skills', 'ba98765');
+  assert.equal(new Set(JSON.parse(fs.readFileSync(b, 'utf8')).rows.map((x) => x.route)).size, 2, 'the derived route differs per feature');
+  const r = cmp(b, c);
+  assert.ok(r.status === 0 || r.status === 3, r.stderr); assert.equal(JSON.parse(r.stdout).paired, 12);
+});
