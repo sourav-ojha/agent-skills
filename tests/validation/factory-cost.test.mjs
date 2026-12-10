@@ -413,4 +413,36 @@ describe('routes', () => {
     const j = ok(routes([rr(12, RA), rr(12, RB, { tokens: 700_000, linked_tokens: 700_000 })], '--set', set));
     assert.equal(j.shared, 10);
   });
+  test('equal cost within the window: the higher pass rate wins even against a smaller route string', () => {
+    // RC sorts before RA, equal total tokens, but RA passes more
+    const j = ok(routes([rr(100, RA), rr(100, RC, (i) => ({ verdict: i < 3 ? 'fail' : 'pass' }))]));
+    assert.equal(find(j, RC).tokens_per_attempted, find(j, RA).tokens_per_attempted);
+    assert.equal(j.pick, RA);
+  });
+  test('--set: a route that lacks set features gives no pick, with per-route absent counts', () => {
+    const ids = Array.from({ length: 20 }, (_, i) => `FEATURE-${String(i + 1).padStart(3, '0')}`);
+    const set = put('set20.json', { fixture: ids }, false);
+    const a = rows(20, (i) => ({ route: RA, tokens: i < 10 ? 5_000_000 : 1_000_000, linked_tokens: i < 10 ? 5_000_000 : 1_000_000 }));
+    const b = rows(10, () => ({ route: RB, tokens: 1_000_000, linked_tokens: 1_000_000 })).map((x, i) => ({ ...x, feature: ids[10 + i] }));
+    const r = routes([a, b], '--set', set);
+    assert.equal(r.status, 3);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.pick, null); assert.match(j.reason, /not all set features attempted under every route/);
+    assert.equal(find(j, RA).absent, 0); assert.equal(find(j, RB).absent, 10);
+    assert.equal(j.shared, 10);
+    const full = routes([a, rows(20, () => ({ route: RB }))], '--set', set);
+    assert.equal(JSON.parse(full.stdout).pick !== null, true);
+    assert.equal(find(JSON.parse(full.stdout), RB).absent, 0);
+  });
+  test('no pick when every route fails every shared feature', () => {
+    const r = routes([rr(12, RA, { verdict: 'fail' }), rr(12, RB, { verdict: 'fail', tokens: 10, linked_tokens: 10 })]);
+    assert.equal(r.status, 3);
+    const j = JSON.parse(r.stdout); assert.equal(j.pick, null); assert.match(j.reason, /no route passed any shared feature/);
+  });
+  test('rows without a feature id are counted as dropped_rows, never compared', () => {
+    const named = rr(12, RA); const unnamed = rr(3, RA).map((x) => ({ ...x, feature: null, run: `u${x.run}` }));
+    const j = ok(routes([[...named, ...unnamed], rr(12, RB, { tokens: 500_000, linked_tokens: 500_000 })]));
+    assert.equal(j.dropped_rows, 3); assert.equal(j.shared, 12);
+    assert.equal(ok(routes([rr(12, RA), rr(12, RB)])).dropped_rows, 0);
+  });
 });

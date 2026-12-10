@@ -81,11 +81,18 @@ function stamps(v) {
   }
   return out;
 }
-// The route string of a record: the most frequent validated model per role over its sessions (tie: the lexicographically smallest;
-// none, or none that passes the pattern: `default`). Metadata only: the string is built from validated model names, never paths or text.
+// The route string of a record: builder=<m|default>;author=<m|default>;evaluator=<m|default>. A record written by the driver since
+// Task 9 fix round 1 carries `models`, the CONFIGURED model per role (verification.model.*), so the route is the same for every
+// feature of one configuration (api-only features have no evaluator session; fallback_model changes what sessions ran on). Each value
+// is re-validated here; a role with no valid model is `default`. An OLD record without the field falls back to the most frequent
+// validated model per role over its sessions (tie: lexicographically smallest), as before; that guess can differ between features
+// of one run, and `cost.mjs routes` refuses such a file. Metadata only: validated model names, never paths or text.
 const ROUTE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function route(r) {
+  const cfg = isPlain(r?.models) ? r.models : null;
   const parts = ['builder', 'author', 'evaluator'].map((role) => {
+    if (cfg) { const v = Object.hasOwn(cfg, role) ? cfg[role] : null; return `${role}=${typeof v === 'string' && ROUTE_MODEL.test(v) ? v : 'default'}`; }
     const n = new Map();
     for (const s of sessionsOf(r)) if (s.role === role && typeof s.model === 'string' && ROUTE_MODEL.test(s.model)) n.set(s.model, (n.get(s.model) || 0) + 1);
     const best = [...n.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))[0];

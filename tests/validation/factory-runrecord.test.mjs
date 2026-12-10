@@ -422,3 +422,14 @@ test('attribution: deliver init stores criteria_count per queued feature; a merg
   for (const id of ['FEATURE-001', 'FEATURE-002']) { assert.equal(ship(e, id).json.result, 'passed'); assert.equal(e.d('merge', id).json.state, 'merged'); }
   assert.deepEqual(records(e).map((r) => r.criteria_count), [3, null]);
 });
+
+test('models: the configured per-role models are recorded, each validated on its own; none configured is an empty object', () => {
+  const f = { id: 'F', state: 'merged' };
+  const build = (policy) => rr.buildRecord({ q: { policy }, f, run: 'r', project: 'p', skills: {} });
+  assert.deepEqual(build({ verification: { model: { builder: 'claude-opus-5', author: 'claude-haiku-5', evaluator: 'claude-sonnet-5[1m]' } } }).models, { builder: 'claude-opus-5', author: 'claude-haiku-5', evaluator: 'claude-sonnet-5[1m]' });
+  assert.deepEqual(build({ verification: { model: { builder: 'claude-opus-5', author: null, evaluator: '' } } }).models, { builder: 'claude-opus-5' });
+  for (const bad of ['../etc/passwd', 'a b', 'x;builder=y', 7, {}, ['a'], 'x'.repeat(81), '/Users/alice/k']) assert.deepEqual(build({ verification: { model: { builder: bad, author: 'claude-haiku-5' } } }).models, { author: 'claude-haiku-5' }, String(bad));
+  for (const none of [undefined, null, {}, { verification: null }, { verification: { model: 'x' } }, { verification: { model: [] } }]) assert.deepEqual(build(none).models, {});
+  assert.deepEqual(rr.buildRecord({ q: {}, f, run: 'r', project: 'p', skills: {} }).models, {});
+  assert.ok(!JSON.stringify(build({ verification: { model: { builder: '../etc/passwd' } } })).includes('passwd'));
+});

@@ -371,3 +371,100 @@ test('S19 CLI: --json rows carry route and stage_models; text prints tokens by s
   assert.match(t.out, /^build \| claude-sonnet-5 \| \d/m);
   assert.deepEqual(leaks(f, t.out + r.out), []);
 });
+
+// ---- Phase 4 Task 9 fix round 1: the configured route, and --route / --skills filters ----
+const DEF = 'builder=default;author=default;evaluator=default';
+test('S20 route comes from the record models field; sessions only matter for an old record without the field', () => {
+  const M = (role, model) => S(role, null, 1, { model });
+  const cfg = { builder: 'claude-opus-5', author: 'claude-haiku-5' };
+  // an api-only feature (no evaluator session) and a ui feature (evaluator session with the CLI's own model) under one config: ONE route
+  const api = route({ models: cfg, sessions: [M('builder', 'claude-opus-5')] });
+  const ui = route({ models: cfg, sessions: [M('builder', 'claude-opus-5'), M('evaluator', 'claude-sonnet-5')] });
+  assert.equal(api, 'builder=claude-opus-5;author=claude-haiku-5;evaluator=default'); assert.equal(ui, api);
+  // fallback_model switched mid-run: later sessions ran on another model, the configured route is unchanged
+  assert.equal(route({ models: cfg, sessions: [M('builder', 'claude-opus-5'), M('builder', 'claude-fallback'), M('builder', 'claude-fallback')] }), api);
+  // an author-only config change is a different route
+  assert.notEqual(route({ models: { ...cfg, author: 'claude-sonnet-5' }, sessions: [] }), api);
+  // an empty field is a record that knows no model was configured: default, not the sessions' models
+  assert.equal(route({ models: {}, sessions: [M('builder', 'claude-opus-5')] }), DEF);
+  // hostile values in the record => default per role
+  assert.equal(route({ models: { builder: '../etc/passwd', author: 'x;builder=evil', evaluator: 7 }, sessions: [] }), DEF);
+  assert.equal(route({ models: { builder: ['a'], author: { x: 1 }, evaluator: 'a b' } }), DEF);
+  for (const bad of ['x', null, [], 5]) assert.equal(route({ models: bad, sessions: [M('builder', 'claude-opus-5')] }), 'builder=claude-opus-5;author=default;evaluator=default', 'a malformed field is a record without it');
+  assert.equal(route({ models: Object.create({ builder: 'claude-opus-5' }) }), DEF, 'inherited keys are not read');
+  // old record: previous behaviour
+  assert.equal(route({ sessions: [M('builder', 'claude-opus-5')] }), 'builder=claude-opus-5;author=default;evaluator=default');
+});
+
+// A records file as the driver writes it: 12 features under skill stamp A (baseline) and the same 12 under stamp B (candidate),
+// api-only and ui features mixed (the cost-set shape), configured models differ per group.
+function filterFixture() {
+  const root = tmpDir('si-filter-');
+  const projects = path.join(root, 'projects'); fs.mkdirSync(projects);
+  const fh = path.join(root, 'fh'); fs.mkdirSync(path.join(fh, 'records'), { recursive: true });
+  const stamp = (sha) => ({ 'delivery-orchestrator': { version: '1.0.0', sha } });
+  const recs = [];
+  const mk = (group, sha, models, tokens, fails) => Array.from({ length: 12 }, (_, i) => {
+    const ui = i >= 4;
+    const sessions = [S('builder', `m-${group}-${i}`, tokens, { brief: 'build', model: 'claude-fallback-x' }), ...(ui ? [S('evaluator', `e-${group}-${i}`, 50, { model: 'claude-eval' })] : [])];
+    return R(`FEATURE-${String(i + 1).padStart(3, '0')}`, group, i * 2, i * 2 + 1, sessions, { project: 'abc123', skills: stamp(sha), models, verdict: i < fails ? 'fail' : 'pass' });
+  });
+  recs.push(...mk('base', '0123456789ab', {}, 1000, 0), ...mk('cand', 'ba9876543210', { builder: 'claude-sonnet-5' }, 700, 0));
+  fs.writeFileSync(path.join(fh, 'records', 'o__r.jsonl'), jl(recs));
+  return { root, projects, fh };
+}
+const COST = path.join(REPO, 'bench', 'factory', 'cost.mjs');
+const si = (f, ...a) => run(f, '--json', ...a);
+
+test('S21 --skills cuts one stamp out of a records file; a candidate file no longer holds baseline rows', () => {
+  const f = filterFixture();
+  const all = JSON.parse(si(f).out).rows; assert.equal(all.length, 24);
+  const base = si(f, '--skills', '0123456'); assert.equal(base.code, 0, base.err);
+  const rb = JSON.parse(base.out).rows; assert.equal(rb.length, 12);
+  assert.ok(rb.every((x) => x.skills['delivery-orchestrator'].sha === '0123456789ab' && x.run === 'base'));
+  assert.equal(JSON.parse(si(f, '--skills', '0123456789AB').out).rows.length, 12, 'case-insensitive, full 12 hex');
+  assert.equal(JSON.parse(si(f, '--skills', 'deadbee').out).rows.length, 0);
+  const text = run(f, '--skills', 'ba98765'); assert.equal(text.code, 0, text.err);
+  assert.ok(!/FEATURE-001 \| .*base/.test(text.out));
+  for (const bad of ['abc', 'xyz1234', '0123456789abcdef0123456789abcdef012345678', '../x', '', '0123456;x']) {
+    const r = si(f, '--skills', bad); assert.equal(r.code, 2, bad); assert.equal(r.err.trim().split('\n').length, 1, bad); assert.match(r.err, /--skills/);
+  }
+  assert.equal(si(f, '--skills').code, 2, 'a missing value');
+});
+
+test('S22 --route selects the records of one configured route', () => {
+  const f = filterFixture();
+  const rows = JSON.parse(si(f).out).rows;
+  const routes = [...new Set(rows.map((x) => x.route))].sort();
+  assert.deepEqual(routes, ['builder=claude-sonnet-5;author=default;evaluator=default', DEF].sort(), 'api and ui rows of one config share one route; the fallback and evaluator session models do not leak in');
+  const cand = JSON.parse(si(f, '--route', 'builder=claude-sonnet-5;author=default;evaluator=default').out).rows;
+  assert.equal(cand.length, 12); assert.ok(cand.every((x) => x.run === 'cand'));
+  assert.equal(JSON.parse(si(f, '--route', DEF).out).rows.length, 12);
+  assert.equal(JSON.parse(si(f, '--route', 'builder=nothing;author=default;evaluator=default').out).rows.length, 0);
+  for (const bad of ['', 'builder=x', 'builder=../x;author=default;evaluator=default', 'x;y;z', 'builder=default;author=default;evaluator=default;extra=1']) assert.equal(si(f, '--route', bad).code, 2, bad);
+  assert.equal(si(f, '--route').code, 2);
+  const both = JSON.parse(si(f, '--route', DEF, '--skills', 'ba98765').out).rows; assert.equal(both.length, 0, 'filters combine with and');
+});
+
+test('S23 end to end from ONE records file: compare on --skills cuts, routes on --route cuts', () => {
+  const f = filterFixture();
+  const out = (name, ...a) => { const r = si(f, ...a); assert.equal(r.code, 0, r.err); const p = path.join(f.root, name); fs.writeFileSync(p, r.out); return p; };
+  const b = out('b.json', '--skills', '0123456'); const c = out('c.json', '--skills', 'ba98765');
+  const cmp = spawnSync(process.execPath, [COST, 'compare', '--baseline', b, '--candidate', c, '--json'], { encoding: 'utf8' });
+  assert.ok(cmp.status === 0 || cmp.status === 3, cmp.stderr); assert.equal(JSON.parse(cmp.stdout).paired, 12);
+  const whole = out('whole.json');
+  assert.equal(spawnSync(process.execPath, [COST, 'compare', '--baseline', whole, '--candidate', whole, '--json'], { encoding: 'utf8' }).status, 2, 'the unfiltered file is refused');
+  // routes need one stamp: cut by route instead of by stamp, then give both files one stamp
+  const ra = out('ra.json', '--route', DEF); const rc = out('rc.json', '--route', 'builder=claude-sonnet-5;author=default;evaluator=default');
+  const same = (p) => { const d = JSON.parse(fs.readFileSync(p, 'utf8')); for (const x of d.rows) x.skills['delivery-orchestrator'].sha = '0123456789ab'; fs.writeFileSync(p, JSON.stringify(d)); };
+  same(ra); same(rc);
+  const rt = spawnSync(process.execPath, [COST, 'routes', '--in', ra, '--in', rc, '--json'], { encoding: 'utf8' });
+  assert.ok(rt.status === 0 || rt.status === 3, rt.stderr);
+  const j = JSON.parse(rt.stdout); assert.equal(j.shared, 12); assert.equal(j.routes.length, 2);
+});
+
+test('S24 the stage and model table says what it pools; with --route it is that route only', () => {
+  const f = filterFixture();
+  const all = run(f); assert.match(all.out, /tokens by stage and model \(all runs in the records file/);
+  const one = run(f, '--route', DEF); assert.match(one.out, /tokens by stage and model \(route builder=default;author=default;evaluator=default only;/);
+});

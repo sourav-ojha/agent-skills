@@ -106,6 +106,15 @@ const session = (s) => (s && typeof s === 'object' && ROLES.includes(s.role) ? {
   ...(typeof s.model === 'string' && MODEL.test(s.model) ? { model: s.model } : {}),
   ...(s.role === 'evaluator' && typeof s.scenario === 'string' && SCEN_ID.test(s.scenario) ? { scenario: s.scenario } : {}),
 } : null);
+// The CONFIGURED per-role models (verification.model.builder|author|evaluator of the run's policy), each kept only when it passes the
+// MODEL pattern. It is what the run was told to use, not what a session reported (fallback_model, a missing evaluator session or a CLI
+// default would change that), so it is the route a comparison can rely on. {} when nothing valid is configured.
+export function configuredModels(q) {
+  const m = q && typeof q === 'object' ? q.policy?.verification?.model : null;
+  const out = {};
+  if (m && typeof m === 'object' && !Array.isArray(m)) for (const role of ROLES) { const v = Object.hasOwn(m, role) ? m[role] : null; if (typeof v === 'string' && MODEL.test(v)) out[role] = v; }
+  return out;
+}
 export function verificationFields(f, author = null) {
   return {
     verify_runs: count(f.verify_runs), verify_ms: count(f.verify_ms),
@@ -167,7 +176,7 @@ export function buildRecord({ q, f, run, project, skills, now = Date.now(), auth
     ts_start: f.ts_start ?? null, ts_end: new Date(now).toISOString(), wall_ms: Number.isFinite(start) ? Math.max(0, now - start) : null,
     fix_rounds: f.fix_rounds ?? 0, ci_runs: f.ci_runs ?? 0, ci_wait_ms: f.ci_wait_ms ?? 0,
     pr: f.pr?.number ?? null, base_sha: f.base_sha ?? null, merge_sha: f.merged_sha ?? null,
-    readiness_level: q.readiness_level ?? null, criteria_count: Number.isInteger(f.criteria_count) && f.criteria_count >= 0 && f.criteria_count <= 1000 ? f.criteria_count : null, skills, project,
+    readiness_level: q.readiness_level ?? null, criteria_count: Number.isInteger(f.criteria_count) && f.criteria_count >= 0 && f.criteria_count <= 1000 ? f.criteria_count : null, skills, project, models: configuredModels(q),
     ...verificationFields(f, author), ...usageFields(f),
   };
 }

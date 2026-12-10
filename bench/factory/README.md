@@ -170,14 +170,20 @@ node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date
 ```
 
 The baseline file records the `delivery-orchestrator` stamp in every row, which is what `compare` uses to refuse a candidate recorded
-from the same skill. The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
+from the same skill. A records file accumulates every run, so cut the baseline and the candidate from it by stamp:
+`si runs-factory --repo <owner/name> --skills <baseline sha prefix> --json > base.json` and the same with the candidate prefix
+(otherwise the candidate file also holds the baseline rows and `compare` refuses it). The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
 still open (`needs_decision` in `cost-set.json`).
 
 ## Comparing model routes (Phase 4)
 
-A route is which model each role runs on: `builder=<model|default>;author=<...>;evaluator=<...>`. `si runs-factory --json` adds it to
-every row (`route`), taken from the sessions of the run record: the most frequent model per role (a tie takes the lexicographically
-smallest; no model, or a name outside the model pattern, is `default`). The string is metadata only. `si runs-factory` also prints
+A route is the CONFIGURED model per role: `builder=<model|default>;author=<...>;evaluator=<...>`. The driver writes
+`verification.model.builder|author|evaluator` (each kept only when it passes the model pattern) into every run record as `models`,
+and `si runs-factory --json` adds the string to every row (`route`); an unset role is `default`. Because it is the configuration, not
+what the sessions reported, api-only and ui features of one config share one string, a `fallback_model` switch mid-run does not
+change it, and the author role is visible. Records written before this field existed fall back to the most frequent model per role
+over their sessions (a tie takes the smallest; no model is `default`); that guess can differ between features, and `routes` then
+refuses the file as holding several routes. The string is metadata only. `si runs-factory` also prints
 tokens by (stage, model) read from the transcripts, so the implementer subagent tiers show up as the model each ran on (a message
 without a model in its transcript is `unknown`; models are never guessed). The switch is `verification.model.<role>` in the project
 config; the implementer's own `reasoning|standard|fast` tiers are in `skills/implementer/core/config.default.json`.
@@ -186,9 +192,17 @@ Procedure:
 
 1. Change `verification.model.<role>` on the bench repo's base branch through a reviewed config PR (as for any policy change). The
    skill code stays the same, so the `delivery-orchestrator` stamp is equal across the runs.
-2. Run the dev features (`cost-set.json`) on that route, recording `si runs-factory --repo <owner/name> --json > route-b.json`. One
-   file holds one route; keep one file per route (the baseline route's file is the first).
+2. Run the dev features (`cost-set.json`) on that route, with `fallback_model` unset in `~/.factory/config.json` for the comparison
+   runs (a model switch mid-run would make the run not what the route says). The records of all routes go to one file
+   (`$FACTORY_HOME/records/<owner>__<repo>.jsonl`); cut one file per route from it:
+   `si runs-factory --repo <owner/name> --route 'builder=...;author=...;evaluator=...' --json > route-b.json`. `--skills <sha prefix, 7-40 hex>`
+   selects by the `delivery-orchestrator` stamp instead (and the two can be combined). A bad value is exit 2.
 3. Compare: `node bench/factory/cost.mjs routes --in route-a.json --in route-b.json [--in ...] [--set bench/factory/cost-set.json] [--json]`.
+   With `--set`, a route that did not attempt every set feature (`absent` > 0 in the output) gives no pick: the comparison would
+   skip exactly the features it did not run. The author spend of a route depends on whether the scenarios were re-authored for
+   it (the bench reuses authored scenarios), so say which when reporting. A change of the implementer tiers only
+   (`skills/implementer/core/config.default.json`) leaves the route string equal and cannot be compared by `routes`; read it off the
+   `si` stage and model table, which prints tokens by (stage, model) (pooled over every run in the file unless `--route` is given).
 4. Ship only a PICKED route. A route that is not picked (or a comparison with fewer than 10 shared features: no pick) is refuted and is not shipped.
 
 `routes` reuses the loading and comparison rules of `compare` (cumulative tokens over every attempt of a feature, pass only when the
@@ -202,7 +216,7 @@ features), `median_tokens` (cumulative, over the shared features that passed und
 route cannot win by failing). `pick` is the route with the lowest `tokens_per_attempted` among those whose pass rate is within 5
 points of the best (integer arithmetic, so exactly 5.0 holds and 5.5 does not); ties go to the higher pass rate, then the smaller
 route string. Exit 0: a route is picked. Exit 3: it ran and nothing is picked (`pick: null`, "not enough features": fewer than 10
-shared). Exit 2: a refusal.
+shared, or a route lacking set features, or no route passed any shared feature). Exit 2: a refusal. `dropped_rows` counts rows without a feature id, which are never compared.
 
 **Status: no run has been done yet and no baseline exists.** The baseline must be recorded from the Task 3 commit (the one adding
 `cost.mjs`) before any saving is enabled; until then no reduction is claimed.

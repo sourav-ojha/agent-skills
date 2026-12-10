@@ -9,7 +9,7 @@ import { parseSession } from './lib/transcripts.mjs';
 import { readConversations, workspaces } from './lib/agyio.mjs';
 import { windows, inventory, dedupeSessions } from './lib/analyze.mjs';
 import { parseRunLog, summarizeRuns } from './lib/runs.mjs';
-import { joinTokens, coverage, latestPerFeature, attributeFeatures, stageSummary } from './lib/factory.mjs';
+import { joinTokens, coverage, latestPerFeature, attributeFeatures, stageSummary, route } from './lib/factory.mjs';
 import { STAGES as STAGE_ORDER } from './lib/stages.mjs';
 import { turnTokens } from './lib/stages.mjs';
 
@@ -187,8 +187,15 @@ function loadById(ids) {
   return { byId, windowTurns };
 }
 
+// Filters (exit 2 on an invalid value, one line): --route selects records of one configured route, --skills a delivery-orchestrator
+// stamp sha prefix (7-40 hex), so a baseline and a candidate file can be cut from one records file.
+const ROUTE_ARG = /^builder=(?:default|[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?);author=(?:default|[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?);evaluator=(?:default|[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?)$/;
+const fail2 = (m) => { console.error(`si: ${m}`); process.exit(2); };
 async function runsFactory() {
   let log, folders, source, missing, fh;
+  if (Object.hasOwn(opt, 'route') && !(typeof opt.route === 'string' && ROUTE_ARG.test(opt.route))) fail2('--route must be builder=<model|default>;author=<model|default>;evaluator=<model|default>');
+  if (Object.hasOwn(opt, 'skills') && !(typeof opt.skills === 'string' && /^[0-9a-fA-F]{7,40}$/.test(opt.skills))) fail2('--skills must be 7 to 40 hex digits (a prefix of the delivery-orchestrator stamp sha)');
+  const skillsPrefix = Object.hasOwn(opt, 'skills') ? opt.skills.toLowerCase() : null;
   if (opt.repo !== undefined) {
     // Driver-mode records: $FACTORY_HOME/records/<owner>__<repo>.jsonl. The record carries only the project hash, so the transcript
     // folders are the ones in the projects dir whose name hashes to a project in the records.
@@ -209,7 +216,8 @@ async function runsFactory() {
   if (!fs.existsSync(log)) { console.log(missing); return; }
   const parsed = [];
   for (const l of fs.readFileSync(log, 'utf8').split('\n')) { if (!l.trim()) continue; try { parsed.push(JSON.parse(l)); } catch { /* skip */ } }
-  const records = latestPerFeature(parsed).filter((r) => Number.isFinite(Date.parse(r.ts_start)) && Number.isFinite(Date.parse(r.ts_end)));
+  const records = latestPerFeature(parsed).filter((r) => Number.isFinite(Date.parse(r.ts_start)) && Number.isFinite(Date.parse(r.ts_end)))
+    .filter((r) => (!Object.hasOwn(opt, 'route') || route(r) === opt.route) && (skillsPrefix === null || (typeof r.skills?.['delivery-orchestrator']?.sha === 'string' && r.skills['delivery-orchestrator'].sha.toLowerCase().startsWith(skillsPrefix))));
   if (!folders) {
     const want = new Set(records.map((r) => r.project));
     folders = fs.existsSync(projectsDir) ? fs.readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && want.has(hash(e.name))).map((e) => e.name) : [];
@@ -261,7 +269,7 @@ async function runsFactory() {
   // with no model (or one outside the pattern) is 'unknown'. Counts only.
   const byModel = new Map();
   for (const r of stageRows) for (const [stage, ms] of Object.entries(r.stage_models || {})) for (const [model, n] of Object.entries(ms)) byModel.set(`${stage}\u0000${model}`, (byModel.get(`${stage}\u0000${model}`) || 0) + n);
-  console.log('\ntokens by stage and model (all rows; the implementer subagent tiers show as the model each ran on)\nstage | model | tokens');
+  console.log(`\ntokens by stage and model (${Object.hasOwn(opt, 'route') ? `route ${opt.route} only` : 'all runs in the records file, every route pooled; cut with --route'}; the implementer subagent tiers show as the model each ran on)\nstage | model | tokens`);
   const order = (st) => { const i = STAGE_ORDER.indexOf(st); return i < 0 ? 99 : i; };
   for (const key of [...byModel.keys()].sort((a, b) => { const [sa, ma] = a.split('\u0000'); const [sb, mb] = b.split('\u0000'); return order(sa) - order(sb) || (ma < mb ? -1 : ma > mb ? 1 : 0); })) { const [stage, model] = key.split('\u0000'); console.log(`${stage} | ${model} | ${k(byModel.get(key))}`); }
   const total = stageRows.filter((r) => r.coverage !== null).reduce((t, r) => t + r.linked_tokens + r.unlinked_tokens + r.missing_tokens, 0);

@@ -294,15 +294,20 @@ function routes(o) {
   const bad = maps.reduce((t, m) => t + shared.filter((f) => !usable({ ...m.get(f), verdict: 'pass' })).length, 0);
   if (bad) throw new Refusal(`${bad} shared row(s) have no tokens or no coverage figure; re-run si runs-factory (a zero-token row is never entered in a comparison)`);
   const n = shared.length;
+  const setIds = o.set ? loadSet(o.set) : null;
+  const absentOf = (m) => (setIds ? [...setIds].filter((id) => !m.has(id)).length : 0);
+  const dropped = files.reduce((t, f) => t + f.rows.filter((r) => r.feature === null).length, 0);
   const per = files.map((f, i) => {
     const rs = shared.map((id) => maps[i].get(id));
     const passed = rs.filter((r) => r.verdict === 'pass');
     const total = rs.reduce((t, r) => t + r.tokens, 0);
     if (!Number.isFinite(total)) throw new Refusal(`${f.what}: token totals are not finite`);
-    return { route: f.route, n, passed: passed.length, pass_rate: n ? passed.length / n : null, median_tokens: median(passed.map((r) => r.tokens)), tokens_per_attempted: n ? total / n : null, total_tokens: total, retried_features: rs.filter((r) => r.attempts > 1).length };
+    return { route: f.route, n, passed: passed.length, pass_rate: n ? passed.length / n : null, median_tokens: median(passed.map((r) => r.tokens)), tokens_per_attempted: n ? total / n : null, total_tokens: total, retried_features: rs.filter((r) => r.attempts > 1).length, absent: absentOf(maps[i]) };
   });
   let pick = null; let reason = null;
-  if (n < MIN_FEATURES) reason = `not enough features: ${n} shared by every route, needs ${MIN_FEATURES}`;
+  if (per.some((r) => r.absent > 0)) reason = 'not all set features attempted under every route; the comparison would skip the features a route did not run';
+  else if (n < MIN_FEATURES) reason = `not enough features: ${n} shared by every route, needs ${MIN_FEATURES}`;
+  else if (Math.max(...per.map((r) => r.passed)) === 0) reason = 'no route passed any shared feature; nothing to pick';
   else {
     const best = Math.max(...per.map((r) => r.passed));
     const eligible = per.filter((r) => (best - r.passed) * 100 <= 5 * n);
@@ -310,10 +315,10 @@ function routes(o) {
     pick = eligible[0].route;
     reason = `lowest tokens per attempted feature among the routes within 5 points of the best pass rate (${pct(best / n)})`;
   }
-  const out = { shared: n, only_in_some: all.size - n, routes: per.map(({ total_tokens, ...r }) => ({ ...r, total_tokens })), pick, reason };
+  const out = { shared: n, only_in_some: all.size - n, dropped_rows: dropped, routes: per.map(({ total_tokens, ...r }) => ({ ...r, total_tokens })), pick, reason };
   if (o.json) console.log(JSON.stringify(out, null, 2));
   else {
-    console.log(`factory route comparison over ${n} feature(s) present under every route; ${out.only_in_some} feature(s) in only some routes are left out of all (tokens are cumulative over every attempt; a feature passes when its last attempt passes)`);
+    console.log(`factory route comparison over ${n} feature(s) present under every route; ${out.only_in_some} feature(s) in only some routes are left out of all${dropped ? `; ${dropped} row(s) without a feature id are not compared` : ''}${setIds ? `; set features absent per route: ${per.map((r) => r.absent).join('/')}` : ''} (tokens are cumulative over every attempt; a feature passes when its last attempt passes)`);
     console.log('route | features | pass rate | tokens per attempted feature | median tokens of passed features (conditional on passing)');
     for (const r of per) console.log(`${r.route} | ${r.n} | ${pct(r.pass_rate)} | ${num(r.tokens_per_attempted)} | ${num(r.median_tokens)}`);
     console.log(pick ? `PICK ${pick}: ${reason}` : `NO PICK: ${reason}`);
