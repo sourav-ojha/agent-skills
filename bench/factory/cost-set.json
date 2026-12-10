@@ -1,5 +1,5 @@
 {
   "note": "Phase 4 cost set: the dev (selection) features of the benchmark fixture. Held-out features are never used for selection. Fixture and OffenFlow rows are reported separately, never pooled.",
-  "fixture": ["FEATURE-001", "FEATURE-002", "FEATURE-003", "FEATURE-004", "FEATURE-015", "FEATURE-016", "FEATURE-017", "FEATURE-018"],
-  "needs_decision": "two more dev features or repeats to reach 10; see the plan's decisions list"
+  "fixture": ["FEATURE-001", "FEATURE-002", "FEATURE-003", "FEATURE-004", "FEATURE-015", "FEATURE-016", "FEATURE-017", "FEATURE-018", "FEATURE-033", "FEATURE-034"],
+  "decided": "two new dev-only API specs, FEATURE-033 and FEATURE-034, added 2026-12-10"
 }

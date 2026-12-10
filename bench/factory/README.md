@@ -161,7 +161,7 @@ and OffenFlow are never pooled; report them separately), a different project in 
 driver recorded.
 
 **Recording a baseline.** Run the factory on the cost set (`cost-set.json`: the dev features `FEATURE-001..004` and
-`FEATURE-015..018`, which are the selection set; held-out features are not used for selection) from the commit that introduced
+`FEATURE-015..018` and the two dev-only specs `FEATURE-033` and `FEATURE-034`, which are the selection set; held-out features are not used for selection) from the commit that introduced
 `cost.mjs`, on the bench app as a GitHub repository (see "Authoring the scenarios" step 1). Then:
 
 ```
@@ -178,8 +178,16 @@ feature, which would be summed as a retry, so `compare` refuses a file whose row
 true in the `si` row: the record has `models`). A baseline recorded before `models` existed (the Task 3 commit) has only a route derived
 from its sessions, which can differ between features (api-only features have no evaluator session): `compare` tolerates derived routes,
 so cut such a baseline with `--skills <prefix>` alone (it has no single route to name), while `routes` refuses any file with a derived
-route. The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
-still open (`needs_decision` in `cost-set.json`).
+route. The cost set lists 10 distinct features (the Phase 4 exit rule needs at least 10 merged).
+
+**Dev-only API specs (`FEATURE-033`, `FEATURE-034`).** The cost set had 8 features; to reach 10 without touching the sealed held-out set
+(`FEATURE-005..014`), two new API specs were added to `app/.product/features/`: `FEATURE-033` (bulk complete tasks, with partial-failure
+semantics) and `FEATURE-034` (duplicate a task). They are `dev-only` cost-set features: never held out, never used by the
+exit-criteria runner (`run.mjs`), with no case patches and no entry in `cases/cases.json`; each spec file says so in a header comment. They
+extend the base app only through new routes, so no existing `src/` or `tests/` file and no `FEATURE-001..014` contract changes
+(`tests/validation/bench-dev-specs.test.mjs` pins this). Their hidden scenarios do NOT exist yet: like the others they must be authored by a real
+`factory scenarios` session on the bench app as a repository (model spend: ask first, not done here), and kept in `scenarios/` (gitignored).
+Until then a factory run on these two specs has no approved scenarios.
 
 ## Comparing model routes (Phase 4)
 
