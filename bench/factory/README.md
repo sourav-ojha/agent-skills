@@ -239,7 +239,7 @@ route. The cost set lists 10 distinct features (the Phase 4 exit rule needs at l
 semantics) and `FEATURE-034` (duplicate a task). They are `dev-only` cost-set features: never held out, never used by the
 exit-criteria runner (`run.mjs`), with no case patches and no entry in `cases/cases.json`; each spec file says so in a header comment. They
 extend the base app only through new routes, so no existing `src/` or `tests/` file and no `FEATURE-001..014` contract changes
-(`tests/validation/bench-dev-specs.test.mjs` pins this). Their hidden scenarios do NOT exist yet: like the others they must be authored by a real
+(`tests/validation/bench-dev-specs.test.mjs` checks the specs parse, the held-out specs exist and stay out of the cost set, and the sets are disjoint; the UI held-out patches and specs are hash-pinned by `cases-ui/heldout-manifest.json`, checked by `run.mjs --kind ui`; the API held-out specs and patches have no hash pin, so review any diff to them). Their hidden scenarios do NOT exist yet: like the others they must be authored by a real
 `factory scenarios` session on the bench app as a repository (model spend: ask first, not done here), and kept in `scenarios/` (gitignored).
 Until then a factory run on these two specs has no approved scenarios.
 
