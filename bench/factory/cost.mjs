@@ -102,6 +102,11 @@ function loadRows(file, what, setFile) {
       counted: r.coverage !== null && r.coverage !== undefined && Number.isFinite(r.coverage),
     });
   });
+  // Per stamp: were rows recorded with configured routes (models), without, or both? Both at one stamp means legacy and configured
+  // runs of the same code would be summed as retries of one feature (the parked Task 9 minor), so compare and summary refuse it.
+  const cfgKinds = new Map();
+  for (const r of rows) { const k = cfgKinds.get(r.stamp) || new Set(); k.add(r.cfg); cfgKinds.set(r.stamp, k); }
+  const cfgMixed = [...cfgKinds.values()].some((k) => k.size > 1);
   const projects = new Set(rows.map((r) => r.project));
   if (projects.size > 1) throw new Refusal(`${what}: rows carry ${projects.size} project hashes; fixture and OffenFlow are never pooled (report them separately)`);
   // Cumulative cost across attempts. si runs-factory emits one row per (run, feature): a retry in a later run is a separate row of the
@@ -127,7 +132,7 @@ function loadRows(file, what, setFile) {
     merged.push(m);
   }
   for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); r.routes = new Set([r.route]); r.cfgRoutes = new Set(r.cfg ? [r.route] : []); r.legacy = !r.cfg; }
-  return { rows: [...merged, ...unnamed], excluded, duplicates, project: rows.length ? rows[0].project : null };
+  return { rows: [...merged, ...unnamed], excluded, duplicates, cfgMixed, project: rows.length ? rows[0].project : null };
 }
 
 function loadSet(file) {
@@ -173,6 +178,11 @@ function stampOf(what, rows) {
   return [...s][0];
 }
 
+// One stamp, and either every row with a configured route (route_configured true) or none: a legacy baseline (no models) keeps working.
+function noCfgMix(what, l) {
+  if (l.cfgMixed) throw new Refusal(`${what}: rows of one ${STAMP_SKILL} stamp mix route_configured true and false (records with and without models); they would be summed as retries, so cut the file with si runs-factory --route, or record it again`);
+}
+
 function routeOf(what, rows) {
   if (rows.some((r) => r.legacy)) throw new Refusal(`${what}: a row has a route derived from its sessions, not a configured one (records from before si wrote route_configured); a derived route is not a trustworthy label, re-record it`);
   const s = new Set(rows.flatMap((r) => [...r.routes]));
@@ -196,7 +206,9 @@ const num = (x) => (x === null ? 'n/a' : String(Math.round(x)));
 const usable = (r) => r.verdict === 'pass' && r.tokens > 0 && r.counted;
 
 function summary(o) {
-  const { rows, excluded, duplicates } = loadRows(o.in, 'input', o.set);
+  const l = loadRows(o.in, 'input', o.set);
+  const { rows, excluded, duplicates } = l;
+  stampOf('input', rows); noCfgMix('input', l);
   const pass = rows.filter((r) => r.verdict === 'pass');
   const used = pass.filter(usable);
   const tpc = perCriterion(used);
@@ -233,6 +245,7 @@ function compare(o) {
   const sb = stampOf('baseline', b.rows);
   const sc = stampOf('candidate', c.rows);
   singleRoute('baseline', b.rows); singleRoute('candidate', c.rows);
+  noCfgMix('baseline', b); noCfgMix('candidate', c);
   if (sb === sc) throw new Refusal(`baseline and candidate carry the same ${STAMP_SKILL} stamp; the candidate must be recorded from a changed skill`);
 
   const named = (rows) => new Map(rows.filter((r) => r.feature !== null).map((r) => [r.feature, r]));

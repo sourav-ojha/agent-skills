@@ -11,7 +11,53 @@ import { SCEN_ID } from './scenarios.mjs';
 // The hash skill-insights computes from a transcript folder name (the project path with non-alphanumerics as "-").
 export const projectHash = (absPath) => crypto.createHash('sha1').update(String(absPath).replace(/[^A-Za-z0-9]/g, '-')).digest('hex').slice(0, 6);
 
-// metadata.version from SKILL.md frontmatter, plus a sha256 prefix of the file (the version string alone does not change between edits).
+// The code a stamp covers besides SKILL.md: the regular files under core/ and references/, as sorted "path NUL sha256" lines.
+// Left out: directories named node_modules, .git, tests, test, __tests__; *.test.* / *.spec.* files; .DS_Store; symlinks (never
+// followed) and anything that is not a regular file. A file over STAMP_FILE_MAX is entered by path and size only; at most
+// STAMP_MAX_FILES files are read (the rest by path only). Paths use "/" and are sorted by code unit, so the digest does not depend on
+// the file system's listing order or the checkout location.
+const STAMP_TREES = ['core', 'references'];
+const STAMP_SKIP_DIRS = new Set(['node_modules', '.git', 'tests', 'test', '__tests__']);
+const STAMP_SKIP_FILE = /(?:^\.DS_Store$|\.(?:test|spec)\.[cm]?[jt]sx?$)/;
+const STAMP_FILE_MAX = 4 * 1024 * 1024;
+const STAMP_MAX_FILES = 5000;
+const STAMP_MAX_DEPTH = 12;
+export function treeDigest(skillDir) {
+  const files = [];
+  const walk = (abs, rel, depth) => {
+    if (depth > STAMP_MAX_DEPTH) return;
+    let ents;
+    try { ents = fs.readdirSync(abs, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) { if (!STAMP_SKIP_DIRS.has(e.name)) walk(path.join(abs, e.name), r, depth + 1); } else if (e.isFile() && !STAMP_SKIP_FILE.test(e.name)) files.push(r);
+    }
+  };
+  for (const t of STAMP_TREES) {
+    const abs = path.join(skillDir, t);
+    try { const st = fs.lstatSync(abs); if (!st.isDirectory()) continue; } catch { continue; }
+    walk(abs, t, 0);
+  }
+  files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const h = crypto.createHash('sha256');
+  files.forEach((rel, i) => {
+    let entry = 'unreadable';
+    try {
+      const abs = path.join(skillDir, ...rel.split('/'));
+      const st = fs.lstatSync(abs);
+      if (!st.isFile()) entry = 'not-a-file';
+      else if (i >= STAMP_MAX_FILES || st.size > STAMP_FILE_MAX) entry = `size:${st.size}`;
+      else entry = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+    } catch { /* stays 'unreadable' */ }
+    h.update(`${rel}\u0000${entry}\n`);
+  });
+  return h.digest('hex');
+}
+
+// metadata.version from SKILL.md frontmatter, plus a sha256 prefix over SKILL.md AND the code tree (treeDigest): a change to core/ or
+// references/ gives a new stamp even when SKILL.md is untouched (the version string alone does not change between edits). The stored
+// shape is unchanged: {version, sha} with a 12-hex sha. Stamps written before this change hashed SKILL.md only; they still differ.
 export function skillStamp(skillDir) {
   const text = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
   const fm = text.replace(/\r\n/g, '\n').match(/^---\n([\s\S]*?)\n---\n/);
@@ -25,7 +71,8 @@ export function skillStamp(skillDir) {
       if (m) { version = m[1].slice(0, 40); break; }
     }
   }
-  return { version, sha: crypto.createHash('sha256').update(text).digest('hex').slice(0, 12) };
+  const sha = crypto.createHash('sha256').update('skill-stamp v2\n').update(text).update('\u0000').update(treeDigest(skillDir)).digest('hex').slice(0, 12);
+  return { version, sha };
 }
 
 // delivery-orchestrator and implementer stamps; a skill that cannot be found or read is left out.

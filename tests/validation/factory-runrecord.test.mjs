@@ -97,6 +97,70 @@ test('skillStamp reads metadata.version and a sha256 prefix; latestPerFeature ke
   assert.deepEqual(l.map((r) => `${r.run}/${r.feature}/${r.outcome}`), ['r/F1/merged', 'r/F2/blocked', 'r2/F1/skipped']);
 });
 
+// Phase 4 fix wave C1: the stamp covers the skill's code (core/ and references/), not SKILL.md alone, so a code-only change gives a
+// new stamp; tests, node_modules, .git and symlinks are left out, and the digest does not depend on file-system order.
+function stampSkill(files, order = Object.keys(files)) {
+  const d = tmpDir('stamp-');
+  for (const rel of order) { const p = path.join(d, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, files[rel]); }
+  return d;
+}
+const STAMP_FILES = {
+  'SKILL.md': '---\nname: x\nmetadata:\n  version: "1.2.0"\n---\n# X\n',
+  'core/scripts/a.mjs': 'export const a = 1;\n',
+  'core/scripts/lib/b.mjs': 'export const b = 2;\n',
+  'references/r.md': '# R\n',
+};
+test('C1: skillStamp changes when a core or references file changes, keeps {version, 12-hex sha}', () => {
+  const d = stampSkill(STAMP_FILES);
+  const s0 = rr.skillStamp(d);
+  assert.deepEqual(Object.keys(s0).sort(), ['sha', 'version']);
+  assert.equal(s0.version, '1.2.0'); assert.match(s0.sha, /^[0-9a-f]{12}$/);
+  fs.writeFileSync(path.join(d, 'core/scripts/lib/b.mjs'), 'export const b = 3;\n');
+  const s1 = rr.skillStamp(d);
+  assert.notEqual(s1.sha, s0.sha, 'a core code change gives a new stamp');
+  fs.writeFileSync(path.join(d, 'core/scripts/lib/b.mjs'), STAMP_FILES['core/scripts/lib/b.mjs']);
+  assert.equal(rr.skillStamp(d).sha, s0.sha, 'reverting restores the stamp');
+  fs.writeFileSync(path.join(d, 'references/r.md'), '# R2\n');
+  assert.notEqual(rr.skillStamp(d).sha, s0.sha, 'a references change gives a new stamp');
+  fs.writeFileSync(path.join(d, 'references/r.md'), STAMP_FILES['references/r.md']);
+  fs.writeFileSync(path.join(d, 'core/scripts/new.mjs'), '');
+  assert.notEqual(rr.skillStamp(d).sha, s0.sha, 'a new (even empty) file gives a new stamp');
+  fs.rmSync(path.join(d, 'core/scripts/new.mjs'));
+  fs.renameSync(path.join(d, 'core/scripts/a.mjs'), path.join(d, 'core/scripts/a2.mjs'));
+  assert.notEqual(rr.skillStamp(d).sha, s0.sha, 'a rename gives a new stamp');
+});
+test('C1: test files, node_modules, .git, .DS_Store and symlinks do not change the stamp', () => {
+  const d = stampSkill(STAMP_FILES);
+  const s0 = rr.skillStamp(d).sha;
+  for (const [rel, text] of [['core/scripts/tests/x.mjs', 'x'], ['core/test/y.mjs', 'y'], ['core/scripts/__tests__/z.mjs', 'z'], ['core/scripts/lib/b.test.mjs', 't'],
+    ['core/scripts/c.spec.js', 's'], ['core/browser/node_modules/pkg/index.js', 'n'], ['core/.git/HEAD', 'ref'], ['core/.DS_Store', 'ds'], ['references/.DS_Store', 'ds']]) {
+    fs.mkdirSync(path.dirname(path.join(d, rel)), { recursive: true }); fs.writeFileSync(path.join(d, rel), text);
+  }
+  fs.symlinkSync(path.join(d, 'core/scripts/a.mjs'), path.join(d, 'core/scripts/link.mjs'));
+  fs.symlinkSync(path.join(d, 'references'), path.join(d, 'core/refs-link'));
+  assert.equal(rr.skillStamp(d).sha, s0);
+  fs.writeFileSync(path.join(d, 'core/scripts/tests/x.mjs'), 'changed');
+  assert.equal(rr.skillStamp(d).sha, s0, 'only a test file changed');
+  // A file outside core/ and references/ (adapters, templates) is not part of the stamp.
+  fs.mkdirSync(path.join(d, 'adapters'), { recursive: true }); fs.writeFileSync(path.join(d, 'adapters/README.md'), 'a');
+  assert.equal(rr.skillStamp(d).sha, s0);
+});
+test('C1: the stamp is the same whatever order the files were created in, and a SKILL.md-only skill still stamps', () => {
+  const order = Object.keys(STAMP_FILES);
+  const a = stampSkill(STAMP_FILES, order);
+  const b = stampSkill(STAMP_FILES, [...order].reverse());
+  assert.deepEqual(rr.skillStamp(a), rr.skillStamp(b));
+  const only = stampSkill({ 'SKILL.md': STAMP_FILES['SKILL.md'] });
+  assert.match(rr.skillStamp(only).sha, /^[0-9a-f]{12}$/);
+  assert.notEqual(rr.skillStamp(only).sha, rr.skillStamp(a).sha);
+});
+test('C1: the delivery-orchestrator stamp at HEAD differs from the Task 3 baseline stamp (3499bb1: SKILL.md-only hash fc0a7b772465)', () => {
+  const s = rr.skillStamps(SK)['delivery-orchestrator'];
+  assert.notEqual(s.sha, 'fc0a7b772465');
+  assert.notEqual(s.version, '0.1.0', 'metadata.version was bumped for the Phase 4 driver changes');
+  assert.match(rr.skillStamps(SK).implementer.sha, /^[0-9a-f]{12}$/);
+});
+
 test('a full pipeline writes one merged record per feature with the spec fields and no event key', () => {
   const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
   e.d('init', '--merge', '--note', 'merge them all');

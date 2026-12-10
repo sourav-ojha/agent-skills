@@ -478,10 +478,36 @@ describe('compare refuses a file that carries several CONFIGURED routes', () => 
     const noFlag = compare(rows(12, (i) => ({ route: i < 4 ? DERIVED_API : DERIVED_UI })), cand());
     assert.equal(noFlag.status, 0, noFlag.stderr);
   });
-  test('configured plus legacy rows in one file: refused only when more than one configured route', () => {
+  test('configured plus legacy rows at one stamp in one file are refused (fix wave C1: they would be summed as retries)', () => {
     const mixOne = rows(12, (i) => (i < 6 ? cfg(RA) : { route: 'builder=x;author=default;evaluator=default', route_configured: false }));
-    assert.equal(compare(mixOne, cand()).status, 0);
+    const r = compare(mixOne, cand());
+    assert.equal(r.status, 2); assert.match(r.stderr, /baseline.*route_configured/);
+    const c = compare(rows(12), cand((i) => (i < 6 ? cfg(RB) : { route_configured: false })));
+    assert.equal(c.status, 2); assert.match(c.stderr, /candidate.*route_configured/);
+    // a retry of one feature recorded once without and once with models: the same mix inside one feature
+    const retry = [...rows(12, cfg(RA)), row(0, { run: 'again', route: 'builder=x;author=default;evaluator=default', route_configured: false })];
+    assert.equal(compare(retry, cand()).status, 2);
     const mixTwo = rows(12, (i) => (i < 4 ? cfg(RA) : i < 8 ? cfg(RB) : { route: 'builder=x;author=default;evaluator=default', route_configured: false }));
     assert.equal(compare(mixTwo, cand()).status, 2);
+  });
+  test('summary refuses the same mix; an all-legacy or all-configured file passes summary', () => {
+    const mix = rows(12, (i) => (i < 6 ? cfg(RA) : { route_configured: false }));
+    const r = run('summary', '--in', put('mix.json', mix));
+    assert.equal(r.status, 2); assert.match(r.stderr, /route_configured/); assert.equal(r.stderr.trim().split('\n').length, 1);
+    assert.equal(run('summary', '--in', put('leg.json', rows(12, { route_configured: false }))).status, 0);
+    assert.equal(run('summary', '--in', put('cfg.json', rows(12, cfg(RA)))).status, 0);
+  });
+});
+
+describe('summary refuses more than one delivery-orchestrator stamp (fix wave C1)', () => {
+  test('two stamps in one file: exit 2, one line, nothing summed', () => {
+    const two = [...rows(6), ...rows(6, (i) => ({ run: `c${i}`, skills: STAMP_B }))];
+    const r = run('summary', '--in', put('two.json', two), '--json');
+    assert.equal(r.status, 2); assert.match(r.stderr, /stamp/); assert.equal(r.stdout, '');
+    assert.equal(r.stderr.trim().split('\n').length, 1);
+  });
+  test('a row without a stamp refuses; one stamp passes', () => {
+    assert.equal(run('summary', '--in', put('nost.json', rows(4, (i) => (i ? {} : { skills: {} })))).status, 2);
+    assert.equal(run('summary', '--in', put('one.json', rows(4))).status, 0);
   });
 });

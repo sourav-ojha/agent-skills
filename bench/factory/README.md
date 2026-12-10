@@ -152,12 +152,18 @@ same list on both sides, so dropping or failing expensive features cannot show a
 (`n_only_base`, `n_only_cand`); fewer than 10 paired features is a refusal, as is a paired row with zero tokens or no coverage
 figure. The pass rate is over the baseline feature list: a feature missing or not passing in the candidate counts as not passed.
 `pass_within_5` also holds when the candidate pass rate is higher (only a drop of more than 5 points fails). The stamp check covers
-the `delivery-orchestrator` skill only: a change to another skill with an equal stamp is refused as "same skill".
+the `delivery-orchestrator` skill only: a change to another skill with an equal stamp is refused as "same skill". Since
+delivery-orchestrator 0.2.0 the stamp hashes `SKILL.md` plus the regular files under `core/` and `references/` (tests, `node_modules`,
+`.git` and symlinks left out), so any code change gives a new stamp; the Task 3 baseline commit (`3499bb1`) still writes the older
+`SKILL.md`-only stamp, which differs. `summary` and `compare` also refuse a file whose rows of one stamp mix `route_configured` true and
+false (records with and without `models`), which would otherwise be summed as retries; a legacy file with no configured row at all is
+fine.
 
 Exit 0: every check holds. Exit 3: the comparison ran and a check failed (`n_at_least_10`, `reduction_at_least_25`,
 `pass_within_5`, `attribution_rule_met`, `stamps_differ`). Exit 2: a refusal: rows with more than one `project` hash (the fixture
 and OffenFlow are never pooled; report them separately), a different project in the two files, equal, mixed or missing
-`delivery-orchestrator` stamps, or fewer than 10 rows. Coverage means "at least": a transcript can hold more tokens than the
+`delivery-orchestrator` stamps (`summary` refuses mixed or missing stamps too), configured and legacy routes at one stamp, or fewer
+than 10 rows. Coverage means "at least": a transcript can hold more tokens than the
 driver recorded.
 
 **Recording a baseline.** Run the factory on the cost set (`cost-set.json`: the dev features `FEATURE-001..004` and

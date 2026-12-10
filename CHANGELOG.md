@@ -4,6 +4,19 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added (delivery-orchestrator 0.2.0, skill-insights 0.4.0: Phase 4 efficiency tooling; built and tested model-free, no cost run done)
+- Builder repo map: before every builder session (build and each fix kind) the driver writes a copy of a per-commit map of `origin/<base>` (files, exports, imports, tests, `testsFor`) to `.implementation/<ID>/repo-map.json` in the builder clone and adds one fixed line to the brief. The map is cached under `FACTORY_HOME/cache/` (private, probed write route); a map that cannot be built hands nothing and logs one note. The scenario author and the evaluator never see it.
+- Affected-test selection from the map (`testsFor`), advisory: the brief asks for quick checks on the tests the map lists and the full command when a file has no entry; CI and verification are unchanged.
+- Convergence stop: a CI or verification fix loop that repeats the same failure signature holds the feature (`no_progress`, new `ci_failed`/`verify_failed -> awaiting_human` edges); the hold counts toward the circuit breaker and shows only safe check names.
+- Per-scenario evaluator turn cap (`20 + 4 x steps + 2 x expects`), lower than the old 60-turn default.
+- Token estimate in `deliver init --dry-run` (advisory; builder-only p90 against the feature cap).
+- Run records: per-session brief kind, continue flag, model and scenario id; `criteria_count`; `models` (the configured model per role).
+- The skill stamp in run records now hashes `SKILL.md` plus the regular files under `core/` and `references/` (tests, `node_modules`, `.git`, symlinks left out), so a code-only change gives a new stamp. Records written before this version carry a `SKILL.md`-only stamp.
+- skill-insights `si runs-factory`: per-stage token attribution joined by session id (orient, build, check, test, review, fix, author, evaluator), tokens by stage and model, `--json` rows with `project`, `skills`, `route`, `route_configured`, and the `--route` and `--skills` filters.
+- Bench: `bench/factory/cost.mjs` (`summary`, `compare`, `routes`), `cost-set.json` (10 dev features), `affected.mjs` (model-free miss-rate harness for affected-test selection), two dev-only API specs (`FEATURE-033`, `FEATURE-034`). Spec: `docs/factory/specs/phase-4-efficiency.md`.
+- **Upgrade note:** a saved probe from before this version shows an `unproven hard stop: hs-factory-state (not denied: write cache/)` attention row until you re-probe (`references/safety.md`); it does not block.
+- **Not done:** no baseline or candidate cost run has been made, so no token saving is claimed; exit criterion 2 is unmeasured.
+
 ### Added (project-adopt 0.1.0)
 - New skill `project-adopt`: onboards an existing repo onto the delivery factory through delivery-orchestrator's `adopt.mjs` helper. The helper inventories the repo and drafts `.product/delivery.json` under `.factory-adopt/`; the agent classifies the repo's written rules (mechanical with a proposed gate, scenario-checkable, judgement), decides each repo-local skill (`use` with a role, or `leave alone`) and writes a cited builder-only project profile; `adopt finish` validates all three and writes the report with the accept commands. A person runs them; the skill never writes application code or merges the draft. Spec: `docs/factory/specs/phase-1d-project-adopt.md`.
 - `SKILL.md`, references (procedure, rule classification, profile template), Claude Code adapter, `docs/guides/project-adopt.md`, `npm run package:project-adopt`. Phase 1d exit criteria are pending.
