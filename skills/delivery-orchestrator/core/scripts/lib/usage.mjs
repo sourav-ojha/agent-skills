@@ -134,7 +134,10 @@ export function readAuthorUsage(fh, repoKey, feature) {
   return sum;
 }
 
-// The author sessions that carry a session id (older lines have none): {id, tokens} for `si` to match against transcripts.
+// The author sessions that carry a session id (older lines have none): {id, at, tokens} for `si` to match against transcripts. `at`
+// (the line's ISO time, kept only when it parses) lets si charge each session to exactly one run record; a line without one is
+// returned without `at` and si reports it as unattributed.
 export function readAuthorSessions(fh, repoKey, feature) {
-  return authorLines(fh, repoKey, feature).filter((r) => typeof r.id === 'string' && SESSION_ID.test(r.id)).map((r) => ({ id: r.id, tokens: tokensOf(r) }));
+  return authorLines(fh, repoKey, feature).filter((r) => typeof r.id === 'string' && SESSION_ID.test(r.id))
+    .map((r) => ({ id: r.id, ...(r.at.length <= 40 && Number.isFinite(Date.parse(r.at)) ? { at: r.at } : {}), tokens: tokensOf(r) }));
 }

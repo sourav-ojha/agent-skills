@@ -9,7 +9,7 @@ import { parseSession } from './lib/transcripts.mjs';
 import { readConversations, workspaces } from './lib/agyio.mjs';
 import { windows, inventory, dedupeSessions } from './lib/analyze.mjs';
 import { parseRunLog, summarizeRuns } from './lib/runs.mjs';
-import { joinTokens, coverage, latestPerFeature, attributeFeatures, stageSummary, route } from './lib/factory.mjs';
+import { joinTokens, coverage, latestPerFeature, attributeFeatures, stageSummary, route, assignAuthorSessions } from './lib/factory.mjs';
 import { STAGES as STAGE_ORDER } from './lib/stages.mjs';
 import { turnTokens } from './lib/stages.mjs';
 
@@ -216,8 +216,8 @@ async function runsFactory() {
   if (!fs.existsSync(log)) { console.log(missing); return; }
   const parsed = [];
   for (const l of fs.readFileSync(log, 'utf8').split('\n')) { if (!l.trim()) continue; try { parsed.push(JSON.parse(l)); } catch { /* skip */ } }
-  const records = latestPerFeature(parsed).filter((r) => Number.isFinite(Date.parse(r.ts_start)) && Number.isFinite(Date.parse(r.ts_end)))
-    .filter((r) => (!Object.hasOwn(opt, 'route') || route(r) === opt.route) && (skillsPrefix === null || (typeof r.skills?.['delivery-orchestrator']?.sha === 'string' && r.skills['delivery-orchestrator'].sha.toLowerCase().startsWith(skillsPrefix))));
+  const allRecords = latestPerFeature(parsed).filter((r) => Number.isFinite(Date.parse(r.ts_start)) && Number.isFinite(Date.parse(r.ts_end)));
+  const records = allRecords.filter((r) => (!Object.hasOwn(opt, 'route') || route(r) === opt.route) && (skillsPrefix === null || (typeof r.skills?.['delivery-orchestrator']?.sha === 'string' && r.skills['delivery-orchestrator'].sha.toLowerCase().startsWith(skillsPrefix))));
   if (!folders) {
     const want = new Set(records.map((r) => r.project));
     folders = fs.existsSync(projectsDir) ? fs.readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory() && want.has(hash(e.name))).map((e) => e.name) : [];
@@ -244,11 +244,18 @@ async function runsFactory() {
     if (typeof readAuthorSessions !== 'function') { readAuthorSessions = null; authorNote ||= 'author sessions not joined: the delivery-orchestrator usage reader has no readAuthorSessions'; }
   }
   const key = opt.repo !== undefined ? String(opt.repo).replace(/\//g, '__') : null;
-  const attrRecs = records.map((r) => ({ ...r, sessions: [...(Array.isArray(r.sessions) ? r.sessions : []), ...(readAuthorSessions && typeof r.feature === 'string' ? readAuthorSessions(fh, key, r.feature).map((a) => ({ role: 'author', id: a.id, tokens: a.tokens })) : [])] }));
+  // Each author session is charged to exactly one record, chosen over ALL records (before the --skills/--route cut): see
+  // assignAuthorSessions. A re-authoring during a candidate period is therefore never added to the baseline's rows.
+  const assigned = readAuthorSessions
+    ? assignAuthorSessions(allRecords, (f) => readAuthorSessions(fh, key, f), allRecords.map((r) => r.feature).filter((f) => typeof f === 'string'))
+    : { byRecord: new Map(), unattributed: [] };
+  const recIndex = new Map(allRecords.map((r, i) => [r, i]));
+  const attrRecs = records.map((r) => ({ ...r, sessions: [...(Array.isArray(r.sessions) ? r.sessions : []), ...(assigned.byRecord.get(recIndex.get(r)) || []).map((a) => ({ role: 'author', id: a.id, tokens: a.tokens }))] }));
   const ids = new Set(attrRecs.flatMap((r) => r.sessions).map((s) => s?.id).filter((id) => typeof id === 'string' && /^[A-Za-z0-9-]{1,128}$/.test(id)));
   const { byId, windowTurns } = loadById(ids);
   const stageRows = attributeFeatures(attrRecs, byId, windowTurns);
   const summary = stageSummary(stageRows);
+  if (readAuthorSessions) summary.author_unattributed = { sessions: assigned.unattributed.length, tokens: assigned.unattributed.reduce((t, a) => t + (Number.isFinite(a.tokens) && a.tokens > 0 ? a.tokens : 0), 0) };
   if (opt.json) { emit(JSON.stringify({ rows: stageRows, summary }, null, 2), log); return; }
 
   if (!haveFolder) console.log('no transcript folder found for this project: the token columns and run coverage below are unavailable (the per-stage tables join by session id instead)');
@@ -278,6 +285,7 @@ async function runsFactory() {
   if (miss) console.log(`note: ${miss} recorded session(s) have no transcript; their recorded tokens count against coverage`);
   if (shared) console.log(`note: ${shared} row(s) share a session id with another record; it is counted once, in the record that ended last`);
   if (authorNote) console.log(`note: ${authorNote}`);
+  if (summary.author_unattributed?.sessions) console.log(`note: ${summary.author_unattributed.sessions} author session(s) (${summary.author_unattributed.tokens} recorded tokens) fall outside every record window of their feature (scenarios authored before or between runs, or no time), so no record is charged for them; an author session is charged only to the record whose window holds it`);
 }
 
 if (cmd === 'export') { exportBundle(); process.exit(0); }

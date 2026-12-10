@@ -97,7 +97,7 @@ test('an author line may carry a session id: it round-trips through readAuthorSe
   U.appendAuthorUsage(h, KEY, rec('FEATURE-001'));
   U.appendAuthorUsage(h, KEY, rec('FEATURE-001', { id: 'bad id; x' }));
   U.appendAuthorUsage(h, KEY, rec('FEATURE-002', { id: 'sess-2' }));
-  assert.deepEqual(U.readAuthorSessions(h, KEY, 'FEATURE-001'), [{ id: 'sess-1', tokens: 175 }]);
+  assert.deepEqual(U.readAuthorSessions(h, KEY, 'FEATURE-001'), [{ id: 'sess-1', at: '2026-11-29T10:00:00.000Z', tokens: 175 }], 'the time is kept so si can attribute each session to one record (fix wave I1)');
   assert.deepEqual(U.readAuthorUsage(h, KEY, 'FEATURE-001'), { in: 300, out: 150, cache_create: 75, cache_read: 27000, turns: 36 });
   assert.deepEqual(U.readAuthorSessions(h, KEY, 'FEATURE-009'), []);
   assert.ok(!fs.readFileSync(file(h), 'utf8').includes('bad id'));

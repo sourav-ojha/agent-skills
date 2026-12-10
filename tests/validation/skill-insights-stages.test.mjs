@@ -552,3 +552,56 @@ test('S29 end to end: a legacy baseline (no models, derived routes differ per fe
   const r = cmp(b, c);
   assert.ok(r.status === 0 || r.status === 3, r.stderr); assert.equal(JSON.parse(r.stdout).paired, 12);
 });
+
+// ---- fix wave I1: each author session is charged to at most ONE record ---------------------------------------------------------
+// Rule: over ALL records of the records file (before --skills/--route cut it), an author session of feature F at time `at` goes to the
+// record of F whose window [ts_start, ts_end] holds `at` (overlap: the one that started last). A session outside every window (the
+// usual case: `factory scenarios` runs before a run) is unattributed and reported, so a one-off authoring before both a baseline and a
+// candidate is charged to neither, and a re-authoring inside the candidate period is never charged to the baseline.
+test('I1 assignAuthorSessions: the record whose window holds the session, one record each; outside every window unattributed', async () => {
+  const { assignAuthorSessions } = await import('../../skills/skill-insights/core/scripts/lib/factory.mjs');
+  const recs = [R('FEATURE-1', 'cand', 60, 90, []), R('FEATURE-1', 'base', 0, 30, []), R('FEATURE-2', 'base', 0, 20, []), R('FEATURE-1', 'cand2', 65, 100, [])];
+  const sessions = { 'FEATURE-1': [{ id: 'a0', at: T(5), tokens: 1 }, { id: 'a1', at: T(30), tokens: 2 }, { id: 'a2', at: T(45), tokens: 3 }, { id: 'a5', at: T(62), tokens: 8 }, { id: 'a6', at: T(70), tokens: 9 },
+    { id: 'a3', at: T(101), tokens: 4 }, { id: 'a4', at: 'not a time', tokens: 5 }],
+  'FEATURE-2': [{ id: 'b0', at: T(10), tokens: 6 }], 'FEATURE-3': [{ id: 'c0', at: T(1), tokens: 7 }] };
+  const { byRecord, unattributed } = assignAuthorSessions(recs, (f) => sessions[f] || [], ['FEATURE-1', 'FEATURE-2', 'FEATURE-3', 'FEATURE-1']);
+  assert.deepEqual(byRecord.get(1).map((s) => s.id), ['a0', 'a1'], 'inside the baseline window (ends inclusive)');
+  assert.deepEqual(byRecord.get(0).map((s) => s.id), ['a5'], 'inside the candidate window only');
+  assert.deepEqual(byRecord.get(3).map((s) => s.id), ['a6'], 'overlapping windows: the record that started last');
+  assert.deepEqual(byRecord.get(2).map((s) => s.id), ['b0']);
+  assert.deepEqual(unattributed.map((s) => s.id).sort(), ['a2', 'a3', 'a4', 'c0'], 'between runs, after every run, no time, no record');
+  const all = [...byRecord.values()].flat().map((s) => s.id);
+  assert.equal(new Set(all).size, all.length, 'no session in two records');
+});
+
+function reauthorFixture() {
+  const root = tmpDir('si-reauthor-');
+  const projects = path.join(root, 'projects'); const one = path.join(projects, '-Users-x-clone'); fs.mkdirSync(one, { recursive: true });
+  fs.writeFileSync(path.join(one, 'ba.jsonl'), jl([asst('ba1', 10, U(1000))]));
+  fs.writeFileSync(path.join(one, 'ca.jsonl'), jl([asst('ca1', 52, U(700))]));
+  const AU = [['au1', 1, 300], ['au0', 20, 100], ['au2', 55, 500], ['au3', 59, 50]]; // before any record, in base, in cand, after all
+  for (const [id, min, n] of AU) fs.writeFileSync(path.join(one, `${id}.jsonl`), jl([asst(`${id}m`, min, U(n))]));
+  const fh = path.join(root, 'fh'); fs.mkdirSync(path.join(fh, 'records', 'o__r'), { recursive: true });
+  const stamp = (sha) => ({ skills: { 'delivery-orchestrator': { version: '1', sha } } });
+  fs.writeFileSync(path.join(fh, 'records', 'o__r.jsonl'), jl([
+    R('FEATURE-1', 'base', 5, 30, [S('builder', 'ba', 1000, { brief: 'build' })], stamp('aaaaaaaaaaaa')),
+    R('FEATURE-1', 'cand', 50, 58, [S('builder', 'ca', 700, { brief: 'build' })], stamp('bbbbbbbbbbbb')),
+  ]));
+  fs.writeFileSync(path.join(fh, 'records', 'o__r', 'author-usage.jsonl'), jl(AU.map(([id, min, n]) => ({ at: T(min), feature: 'FEATURE-1', id, in: n, out: 0, cache_create: 0, cache_read: 0, turns: 1 }))));
+  return { projects, fh };
+}
+test('I1 CLI: a re-authoring in the candidate period is not charged to the baseline cut; sessions outside every window are reported', () => {
+  const f = reauthorFixture();
+  const env = { ...process.env, FACTORY_HOME: f.fh };
+  const cut = (sha) => { const r = spawnSync('node', [SI, 'runs-factory', '--projects-dir', f.projects, '--repo', 'o/r', '--skills', sha, '--json'], { encoding: 'utf8', env }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
+  const base = cut('aaaaaaa'); const cand = cut('bbbbbbb');
+  assert.equal(base.rows.length, 1); assert.equal(cand.rows.length, 1);
+  assert.equal(base.rows[0].stages.author, 100, 'only the session inside the baseline window; not the candidate re-authoring, not the earlier one');
+  assert.equal(base.rows[0].tokens, 1100);
+  assert.equal(cand.rows[0].stages.author, 500, 'the re-authoring, once');
+  assert.equal(cand.rows[0].tokens, 1200);
+  assert.deepEqual(base.summary.author_unattributed, { sessions: 2, tokens: 350 }, 'before any record (300) and after every record (50): reported, not dropped');
+  assert.deepEqual(cand.summary.author_unattributed, { sessions: 2, tokens: 350 });
+  const text = spawnSync('node', [SI, 'runs-factory', '--projects-dir', f.projects, '--repo', 'o/r'], { encoding: 'utf8', env }).stdout;
+  assert.match(text, /2 author session\(s\) \(350 recorded tokens\) fall outside every record window/);
+});

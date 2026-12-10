@@ -105,6 +105,37 @@ const addTo = (a, b) => { for (const k of STAGES) a[k] += b[k]; };
 const sumStages = (s) => STAGES.reduce((t, k) => t + s[k], 0);
 const sessionsOf = (r) => (Array.isArray(r?.sessions) ? r.sessions : []).filter((s) => s && typeof s === 'object' && ['builder', 'author', 'evaluator'].includes(s.role));
 
+// Author sessions (Phase 4 fix wave I1). The author-usage file has no run id, so each session is charged to at most ONE record: over
+// the given records (pass ALL records of the records file, before any --skills/--route cut), the record of the same feature whose
+// window [ts_start, ts_end] holds the session's time; when windows of that feature overlap, the one that started last (ties: the
+// earlier record in the list). A session outside every window of its feature (in practice every `factory scenarios` session before a
+// run: the driver authors outside runs), or without a valid time, is returned in `unattributed` and reported by the caller, never
+// dropped and never charged to a run it did not happen in. So authoring done once before a baseline and a candidate is charged to
+// neither (the two sides stay comparable), and a re-authoring inside a candidate run is charged to that run only.
+// sessionsOf(feature) -> [{id, at, tokens}]. Returns {byRecord: Map(record index -> sessions), unattributed: sessions}.
+export function assignAuthorSessions(records, sessionsOf, features) {
+  const byRecord = new Map(); const unattributed = [];
+  const byFeature = new Map();
+  (records || []).forEach((r, i) => {
+    const a = Date.parse(r?.ts_start); const b = Date.parse(r?.ts_end);
+    if (typeof r?.feature !== 'string' || !Number.isFinite(a) || !Number.isFinite(b)) return;
+    if (!byFeature.has(r.feature)) byFeature.set(r.feature, []);
+    byFeature.get(r.feature).push({ i, a, b });
+  });
+  for (const f of new Set(features || [])) {
+    const list = byFeature.get(f) || [];
+    for (const s of sessionsOf(f) || []) {
+      const at = typeof s?.at === 'string' ? Date.parse(s.at) : NaN;
+      let hit = null;
+      if (Number.isFinite(at)) for (const x of list) if (at >= x.a && at <= x.b && (hit === null || x.a > hit.a)) hit = x;
+      if (!hit) { unattributed.push(s); continue; }
+      if (!byRecord.has(hit.i)) byRecord.set(hit.i, []);
+      byRecord.get(hit.i).push(s);
+    }
+  }
+  return { byRecord, unattributed };
+}
+
 // records: factory-run records (sessions may include author sessions {role:'author', id, tokens}). byId: session id -> {entries,
 // subagents: [{entries}], folder} for every recorded id whose transcript was found (already deduped). windowTurns: usage turns of
 // transcripts whose id is in no record, {id, folder, ts, tokens, cache_read}. A row's coverage is linked / (linked + unlinked +
