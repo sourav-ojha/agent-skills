@@ -173,5 +173,36 @@ The baseline file records the `delivery-orchestrator` stamp in every row, which 
 from the same skill. The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
 still open (`needs_decision` in `cost-set.json`).
 
+## Comparing model routes (Phase 4)
+
+A route is which model each role runs on: `builder=<model|default>;author=<...>;evaluator=<...>`. `si runs-factory --json` adds it to
+every row (`route`), taken from the sessions of the run record: the most frequent model per role (a tie takes the lexicographically
+smallest; no model, or a name outside the model pattern, is `default`). The string is metadata only. `si runs-factory` also prints
+tokens by (stage, model) read from the transcripts, so the implementer subagent tiers show up as the model each ran on (a message
+without a model in its transcript is `unknown`; models are never guessed). The switch is `verification.model.<role>` in the project
+config; the implementer's own `reasoning|standard|fast` tiers are in `skills/implementer/core/config.default.json`.
+
+Procedure:
+
+1. Change `verification.model.<role>` on the bench repo's base branch through a reviewed config PR (as for any policy change). The
+   skill code stays the same, so the `delivery-orchestrator` stamp is equal across the runs.
+2. Run the dev features (`cost-set.json`) on that route, recording `si runs-factory --repo <owner/name> --json > route-b.json`. One
+   file holds one route; keep one file per route (the baseline route's file is the first).
+3. Compare: `node bench/factory/cost.mjs routes --in route-a.json --in route-b.json [--in ...] [--set bench/factory/cost-set.json] [--json]`.
+4. Ship only a PICKED route. A route that is not picked (or a comparison with fewer than 10 shared features: no pick) is refuted and is not shipped.
+
+`routes` reuses the loading and comparison rules of `compare` (cumulative tokens over every attempt of a feature, pass only when the
+last attempt passes, a coverage figure on every attempt, one project, no zero-token rows). The files must carry the **same**
+`delivery-orchestrator` stamp (same code, only config differs) and **different** route strings; mixed projects, equal routes,
+differing stamps, a file with several routes or none, zero-token or null-coverage shared rows, or fewer than two files are refusals
+(exit 2). Only the features present in **every** file are compared; the others are counted as `only_in_some` and left out of all
+routes, so a route cannot look good by skipping hard features. Per route: `pass_rate` (last-attempt passes over the shared
+features), `median_tokens` (cumulative, over the shared features that passed under that route: conditional on passing, read it next to
+`pass_rate`) and `tokens_per_attempted` (all cumulative tokens of the route over every shared feature, divided by their count, so a
+route cannot win by failing). `pick` is the route with the lowest `tokens_per_attempted` among those whose pass rate is within 5
+points of the best (integer arithmetic, so exactly 5.0 holds and 5.5 does not); ties go to the higher pass rate, then the smaller
+route string. Exit 0: a route is picked. Exit 3: it ran and nothing is picked (`pick: null`, "not enough features": fewer than 10
+shared). Exit 2: a refusal.
+
 **Status: no run has been done yet and no baseline exists.** The baseline must be recorded from the Task 3 commit (the one adding
 `cost.mjs`) before any saving is enabled; until then no reduction is claimed.

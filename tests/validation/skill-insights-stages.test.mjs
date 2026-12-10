@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { REPO, tmpDir } from './helpers.mjs';
 import { parseSession } from '../../skills/skill-insights/core/scripts/lib/transcripts.mjs';
 import { STAGES, classifyCommand, subagentRole, sessionStages, splitStages } from '../../skills/skill-insights/core/scripts/lib/stages.mjs';
-import { briefGroup, attributeFeatures, percentile, stageSummary } from '../../skills/skill-insights/core/scripts/lib/factory.mjs';
+import { briefGroup, attributeFeatures, percentile, stageSummary, route } from '../../skills/skill-insights/core/scripts/lib/factory.mjs';
 
 const SI = path.join(REPO, 'skills/skill-insights/core/scripts/si.mjs');
 const T = (min, sec = 0) => new Date(Date.UTC(2026, 11, 9, 10, min, sec)).toISOString();
@@ -322,4 +322,52 @@ test('S16 I4 --json is complete when piped (more than 64 KiB)', () => {
   assert.equal(r.code, 0, r.err);
   assert.ok(r.out.length > 65536, `output is ${r.out.length} bytes`);
   assert.equal(JSON.parse(r.out).rows.length, 302);
+});
+
+// ---- Phase 4 Task 9: route string and tokens by (stage, model) ----
+test('S17 route: most frequent model per role, ties to the lexicographically smallest, anything unvalidated is default', () => {
+  const M = (role, model) => S(role, null, 1, model === undefined ? {} : { model });
+  assert.equal(route({ sessions: [] }), 'builder=default;author=default;evaluator=default');
+  assert.equal(route({ sessions: [M('builder', 'claude-opus-5'), M('builder', 'claude-sonnet-5'), M('builder', 'claude-sonnet-5'), M('author', 'claude-haiku-5'), M('evaluator', 'claude-opus-5')] }),
+    'builder=claude-sonnet-5;author=claude-haiku-5;evaluator=claude-opus-5');
+  assert.equal(route({ sessions: [M('builder', 'b-model'), M('builder', 'a-model')] }), 'builder=a-model;author=default;evaluator=default', 'a tie takes the smallest');
+  assert.equal(route({ sessions: [M('builder', '../etc/passwd'), M('author', 'x;builder=evil'), M('evaluator', 7), M('builder', null), M('builder')] }), 'builder=default;author=default;evaluator=default');
+  assert.equal(route({ sessions: [M('builder', '../x'), M('builder', 'claude-opus-5')] }), 'builder=claude-opus-5;author=default;evaluator=default', 'an invalid model does not count');
+  assert.equal(route({ sessions: [M('reviewer', 'claude-opus-5'), null, 'x', 5] }), 'builder=default;author=default;evaluator=default');
+  assert.equal(route(null), 'builder=default;author=default;evaluator=default'); assert.equal(route({ sessions: 'x' }), 'builder=default;author=default;evaluator=default');
+  const [row] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [M('builder', 'claude-opus-5'), M('evaluator', 'claude-haiku-5')])], new Map(), []);
+  assert.equal(row.route, 'builder=claude-opus-5;author=default;evaluator=claude-haiku-5');
+});
+
+test('S18 stage_models: tokens by stage and model per turn; no model or an invalid one is unknown; counts only', () => {
+  const lines = [
+    asst('q1', 1, U(100), [tu('Read', { file_path: FILE('a') }, 'qt1')], 'claude-opus-5'), res(1, 'qt1'),
+    asst('q2', 2, U(300), [tu('Edit', { file_path: FILE('a'), old_string: 'x', new_string: 'y' }, 'qt2')], '../etc/passwd'), res(2, 'qt2'),
+    asst('q3', 3, U(500), [tu('Bash', { command: 'npm test' }, 'qt3')], 'claude-sonnet-5'), res(3, 'qt3'),
+    asst('q4', 4, U(1000), [tu('Edit', { file_path: FILE('b'), old_string: 'x', new_string: 'y' }, 'qt4')], 'claude-sonnet-5'),
+  ];
+  const byId = new Map([['a', { entries: entries(lines), subagents: [{ entries: entries(subLines('reviewer', 1)) }], folder: 'F1' }], ['e', { entries: entries([asst('e1', 5, U(40), [], 'claude-haiku-5')]), subagents: [], folder: 'F1' }]]);
+  const [row] = attributeFeatures([R('FEATURE-1', 'r1', 0, 30, [S('builder', 'a', 1, { brief: 'build' }), S('evaluator', 'e', 1)])], byId, []);
+  assert.deepEqual(row.stage_models, { orient: { 'claude-opus-5': 100 }, build: { unknown: 300, 'claude-sonnet-5': 1000 }, check: { 'claude-sonnet-5': 500 }, review: { 'claude-sonnet-5': 70 }, evaluator: { 'claude-haiku-5': 40 } });
+  const stageSum = (k) => Object.values(row.stage_models[k] || {}).reduce((t, x) => t + x, 0);
+  for (const k of STAGES) assert.equal(stageSum(k), row.stages[k], k);
+  assert.ok(!JSON.stringify(row).includes('passwd'));
+});
+
+test('S19 CLI: --json rows carry route and stage_models; text prints tokens by stage and model; metadata only', () => {
+  const f = fixture();
+  const recFile = path.join(f.fh, 'records', 'o__r.jsonl');
+  const recs = fs.readFileSync(recFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  recs[0].sessions[0].model = 'claude-opus-5'; recs[0].sessions[1].model = 'not a model;';
+  fs.writeFileSync(recFile, jl(recs));
+  const r = run(f, '--json');
+  assert.equal(r.code, 0, r.err);
+  const rows = JSON.parse(r.out).rows;
+  assert.equal(rows.find((x) => x.feature === 'FEATURE-1').route, 'builder=claude-opus-5;author=default;evaluator=default');
+  assert.equal(rows.find((x) => x.feature === 'FEATURE-2').route, 'builder=default;author=default;evaluator=default');
+  assert.equal(rows.find((x) => x.feature === 'FEATURE-2').stage_models.build['claude-sonnet-5'], 2070);
+  const t = run(f);
+  assert.match(t.out, /tokens by stage and model/);
+  assert.match(t.out, /^build \| claude-sonnet-5 \| \d/m);
+  assert.deepEqual(leaks(f, t.out + r.out), []);
 });

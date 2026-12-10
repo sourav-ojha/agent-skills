@@ -10,6 +10,7 @@ import { readConversations, workspaces } from './lib/agyio.mjs';
 import { windows, inventory, dedupeSessions } from './lib/analyze.mjs';
 import { parseRunLog, summarizeRuns } from './lib/runs.mjs';
 import { joinTokens, coverage, latestPerFeature, attributeFeatures, stageSummary } from './lib/factory.mjs';
+import { STAGES as STAGE_ORDER } from './lib/stages.mjs';
 import { turnTokens } from './lib/stages.mjs';
 
 const argv = process.argv.slice(2);
@@ -256,6 +257,13 @@ async function runsFactory() {
   for (const g of summary.role_group) console.log(`${g.key} | ${g.n} | ${kk(g.median)} | ${kk(g.p90)}`);
   console.log('\ntokens by stage (per feature with linked transcripts; median, p90)\nstage | features | median | p90');
   for (const g of summary.stage) console.log(`${g.stage} | ${g.n} | ${kk(g.median)} | ${kk(g.p90)}`);
+  // Tokens by (stage, model): the model of each assistant message in a linked transcript, from the validated pattern only; a message
+  // with no model (or one outside the pattern) is 'unknown'. Counts only.
+  const byModel = new Map();
+  for (const r of stageRows) for (const [stage, ms] of Object.entries(r.stage_models || {})) for (const [model, n] of Object.entries(ms)) byModel.set(`${stage}\u0000${model}`, (byModel.get(`${stage}\u0000${model}`) || 0) + n);
+  console.log('\ntokens by stage and model (all rows; the implementer subagent tiers show as the model each ran on)\nstage | model | tokens');
+  const order = (st) => { const i = STAGE_ORDER.indexOf(st); return i < 0 ? 99 : i; };
+  for (const key of [...byModel.keys()].sort((a, b) => { const [sa, ma] = a.split('\u0000'); const [sb, mb] = b.split('\u0000'); return order(sa) - order(sb) || (ma < mb ? -1 : ma > mb ? 1 : 0); })) { const [stage, model] = key.split('\u0000'); console.log(`${stage} | ${model} | ${k(byModel.get(key))}`); }
   const total = stageRows.filter((r) => r.coverage !== null).reduce((t, r) => t + r.linked_tokens + r.unlinked_tokens + r.missing_tokens, 0);
   console.log(`attribution: ${pct(summary.coverage.overall)} of ${k(total)} tokens over ${summary.coverage.features} features; rule (>=90% on >=10 features): ${summary.coverage.rule_met ? 'met' : 'not met'}`);
   const miss = stageRows.reduce((t, r) => t + r.missing_ids, 0); const shared = stageRows.filter((r) => r.shared_ids).length;

@@ -1,7 +1,7 @@
 // Join factory run records (<project>/.skill-runs/factory-runs.jsonl) to transcript token turns. Pure; no I/O.
 // A turn belongs to a record when it is from the same project hash and its timestamp is inside [ts_start, ts_end].
 // A turn that falls inside several records' windows is counted in each and marks them all 'ambiguous'.
-import { STAGES, subagentRole, sessionStages, splitStages } from './stages.mjs';
+import { STAGES, subagentRole, sessionTurns, splitStages } from './stages.mjs';
 
 // Latest record per (run, feature): a feature can be written more than once (e.g. failed, then merged).
 export function latestPerFeature(lines) {
@@ -81,6 +81,18 @@ function stamps(v) {
   }
   return out;
 }
+// The route string of a record: the most frequent validated model per role over its sessions (tie: the lexicographically smallest;
+// none, or none that passes the pattern: `default`). Metadata only: the string is built from validated model names, never paths or text.
+const ROUTE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
+export function route(r) {
+  const parts = ['builder', 'author', 'evaluator'].map((role) => {
+    const n = new Map();
+    for (const s of sessionsOf(r)) if (s.role === role && typeof s.model === 'string' && ROUTE_MODEL.test(s.model)) n.set(s.model, (n.get(s.model) || 0) + 1);
+    const best = [...n.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))[0];
+    return `${role}=${best ? best[0] : 'default'}`;
+  });
+  return parts.join(';');
+}
 const zeroStages = () => Object.fromEntries(STAGES.map((k) => [k, 0]));
 const addTo = (a, b) => { for (const k of STAGES) a[k] += b[k]; };
 const sumStages = (s) => STAGES.reduce((t, k) => t + s[k], 0);
@@ -107,8 +119,8 @@ export function attributeFeatures(records, byId, windowTurns) {
   });
   const folders = recs.map(() => new Set());
   const rows = recs.map((r, i) => {
-    const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, verdict: r.verdict ?? null, outcome: r.outcome ?? null,
-      tokens: 0, cache_read: 0, stages: zeroStages(), fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, short_ids: 0, shared_ids: 0, coverage: null };
+    const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, route: route(r), verdict: r.verdict ?? null, outcome: r.outcome ?? null,
+      tokens: 0, cache_read: 0, stages: zeroStages(), stage_models: {}, fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, short_ids: 0, shared_ids: 0, coverage: null };
     const seen = new Set();
     for (const s of sessionsOf(r)) {
       const id = typeof s.id === 'string' && s.id ? s.id : null;
@@ -124,7 +136,11 @@ export function attributeFeatures(records, byId, windowTurns) {
       const group = s.role === 'builder' ? briefGroup(s) : null;
       let total = 0;
       for (const p of [{ entries: t.entries, sub: null, subagent: false }, ...(Array.isArray(t.subagents) ? t.subagents : []).map((x) => ({ entries: x.entries, sub: subagentRole(x.entries), subagent: true }))]) {
-        const st = sessionStages(p.entries, { role: s.role, group, subagentRole: p.sub, subagent: p.subagent });
+        const st = zeroStages();
+        for (const x of sessionTurns(p.entries, { role: s.role, group, subagentRole: p.sub, subagent: p.subagent })) {
+          st[x.stage] += x.tokens;
+          if (x.tokens > 0) { const m = (row.stage_models[x.stage] ||= {}); m[x.model] = (Object.hasOwn(m, x.model) ? m[x.model] : 0) + x.tokens; }
+        }
         addTo(row.stages, st); total += sumStages(st);
         if (group === 'fix' || group === 'continue') addTo(row.fix_split, splitStages(p.entries, { subagentRole: p.sub, subagent: p.subagent }));
         for (const e of p.entries || []) if (e.usage) row.cache_read += cnt(e.usage.cacheRead);

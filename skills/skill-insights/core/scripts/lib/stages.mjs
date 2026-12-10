@@ -70,38 +70,47 @@ const num = (n) => (Number.isFinite(n) && n > 0 ? n : 0);
 export const turnTokens = (u) => num(u?.in) + num(u?.out) + num(u?.cacheWrite);
 const zero = () => Object.fromEntries(STAGES.map((s) => [s, 0]));
 
+// Same pattern as transcripts.mjs and the driver's run records: a model name outside it is never carried (it becomes 'unknown').
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
+export const UNKNOWN_MODEL = 'unknown';
+const modelOf = (m) => (typeof m === 'string' && MODEL.test(m) ? m : UNKNOWN_MODEL);
+
 // A turn is one assistant message: its tool entries, then its usage entry (parseSession order). Tool results are user lines.
+// The turn carries its message's model (null when the transcript has none).
 function turns(entries) {
   const out = []; let tools = [];
   for (const e of entries || []) {
-    if (e.usage) { out.push({ tools, tokens: turnTokens(e.usage) }); tools = []; } else if (e.tool || e.read) tools.push(e);
+    if (e.usage) { out.push({ tools, tokens: turnTokens(e.usage), model: modelOf(e.model) }); tools = []; } else if (e.tool || e.read) tools.push(e);
   }
   return out;
 }
+const fold = (list) => { const s = zero(); for (const t of list) s[t.stage] += t.tokens; return s; };
 
 // Builder heuristics on one transcript: check (a test, lint, typecheck or build command), orient (main thread only, before the first
 // write), build (the rest). A subagent that read a known implementer role file goes whole to that role's stage; any other subagent turn
-// is check or build.
-export function splitStages(entries, { subagentRole: role = null, subagent = false } = {}) {
-  const s = zero();
+// is check or build. splitTurns lists [{stage, tokens, model}] per turn; splitStages folds it.
+function splitTurns(entries, { subagentRole: role = null, subagent = false } = {}) {
   const ts = turns(entries);
-  if (role && ROLE_STAGE[role]) { s[ROLE_STAGE[role]] = ts.reduce((t, x) => t + x.tokens, 0); return s; }
+  if (role && ROLE_STAGE[role]) return ts.map((t) => ({ stage: ROLE_STAGE[role], tokens: t.tokens, model: t.model }));
   let wrote = false;
-  for (const t of ts) {
+  return ts.map((t) => {
     const writes = t.tools.some((e) => e.wrote);
-    if (t.tools.some((e) => e.tool === 'Bash' && e.check)) s.check += t.tokens;
-    else if (!subagent && !wrote && !writes) s.orient += t.tokens;
-    else s.build += t.tokens;
+    let stage;
+    if (t.tools.some((e) => e.tool === 'Bash' && e.check)) stage = 'check';
+    else if (!subagent && !wrote && !writes) stage = 'orient';
+    else stage = 'build';
     if (writes) wrote = true;
-  }
-  return s;
+    return { stage, tokens: t.tokens, model: t.model };
+  });
 }
+export const splitStages = (entries, opts) => fold(splitTurns(entries, opts));
 
 // Stages of one session (or one of its subagents). Author and evaluator sessions are whole stages; a builder session of the fix or
 // continue group is stage `fix` overall (its sub-split comes from splitStages); any other builder session is split.
-export function sessionStages(entries, { role, group = null, subagentRole: sub = null, subagent = false } = {}) {
-  if (role === 'author' || role === 'evaluator') { const s = zero(); s[role] = turns(entries).reduce((t, x) => t + x.tokens, 0); return s; }
-  const split = splitStages(entries, { subagentRole: sub, subagent });
-  if (group !== 'fix' && group !== 'continue') return split;
-  const s = zero(); s.fix = STAGES.reduce((t, k) => t + split[k], 0); return s;
+// sessionTurns keeps the model of every turn: [{stage, tokens, model}].
+export function sessionTurns(entries, { role, group = null, subagentRole: sub = null, subagent = false } = {}) {
+  if (role === 'author' || role === 'evaluator') return turns(entries).map((t) => ({ stage: role, tokens: t.tokens, model: t.model }));
+  const split = splitTurns(entries, { subagentRole: sub, subagent });
+  return group === 'fix' || group === 'continue' ? split.map((t) => ({ ...t, stage: 'fix' })) : split;
 }
+export const sessionStages = (entries, opts) => fold(sessionTurns(entries, opts));

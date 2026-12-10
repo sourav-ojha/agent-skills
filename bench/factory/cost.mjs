@@ -5,9 +5,13 @@
 //
 //   node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
 //   node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
+//   node bench/factory/cost.mjs routes --in a.json --in b.json [--in c.json ...] [--set cost-set.json] [--json]
 //
 // Exit codes: 0 every check holds, 3 the comparison ran but a check failed, 2 a refusal (malformed input, more than one project
 // hash in a file or across the two files, equal or missing delivery-orchestrator stamps, fewer than 10 rows).
+// routes: 0 a route is picked, 3 it ran but no route is picked (fewer than 10 shared features), 2 a refusal (also: fewer than two files,
+// a file without one valid route string, equal route strings, differing or missing stamps, mixed projects, a zero-token or
+// null-coverage shared row). The files must carry the SAME skill stamp (same code, only config differs) and DIFFERENT route strings.
 // A project hash separates the benchmark fixture from OffenFlow: they are never pooled. Transcript tokens can exceed what the driver
 // recorded, so a coverage figure means "at least".
 import fs from 'node:fs';
@@ -17,7 +21,11 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SET = path.join(HERE, 'cost-set.json');
 const USAGE = `usage: node bench/factory/cost.mjs summary --in si.json [--set cost-set.json] [--json]
-       node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]`;
+       node bench/factory/cost.mjs compare --baseline A.json --candidate B.json [--set cost-set.json] [--json]
+       node bench/factory/cost.mjs routes --in a.json --in b.json [--in c.json ...] [--set cost-set.json] [--json]`;
+const MAX_ROUTES = 8;
+const MODEL_RE = '(?:default|[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\\[[0-9a-z]{1,8}\\])?)';
+const ROUTE = new RegExp(`^builder=${MODEL_RE};author=${MODEL_RE};evaluator=${MODEL_RE}$`);
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_ROWS = 100_000;
 const MIN_FEATURES = 10;
@@ -33,20 +41,22 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === '--help' || cmd === '-h') throw new Refusal(USAGE);
-  if (cmd !== 'summary' && cmd !== 'compare') throw new Refusal(`unknown or missing command\n${USAGE}`);
-  const o = { cmd, in: null, baseline: null, candidate: null, set: null, json: false };
+  if (cmd !== 'summary' && cmd !== 'compare' && cmd !== 'routes') throw new Refusal(`unknown or missing command\n${USAGE}`);
+  const o = { cmd, in: cmd === 'routes' ? [] : null, baseline: null, candidate: null, set: null, json: false };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     const value = () => { const v = rest[++i]; if (v === undefined || v.startsWith('--')) throw new Refusal(`${a} needs a value\n${USAGE}`); return v; };
     if (a === '--json') o.json = true;
     else if (a === '--set') o.set = value();
     else if (cmd === 'summary' && a === '--in') o.in = value();
+    else if (cmd === 'routes' && a === '--in') o.in.push(value());
     else if (cmd === 'compare' && a === '--baseline') o.baseline = value();
     else if (cmd === 'compare' && a === '--candidate') o.candidate = value();
     else if (a === '--help' || a === '-h') throw new Refusal(USAGE);
     else throw new Refusal(`unknown argument ${a}\n${USAGE}`);
   }
   if (cmd === 'summary' && !o.in) throw new Refusal(`summary needs --in\n${USAGE}`);
+  if (cmd === 'routes' && (o.in.length < 2 || o.in.length > MAX_ROUTES)) throw new Refusal(`routes needs 2 to ${MAX_ROUTES} --in files (one per route)\n${USAGE}`);
   if (cmd === 'compare' && (!o.baseline || !o.candidate)) throw new Refusal(`compare needs --baseline and --candidate\n${USAGE}`);
   return o;
 }
@@ -86,7 +96,7 @@ function loadRows(file, what, setFile) {
     if (keep && !(feature && keep.has(feature))) { excluded++; return; }
     const cc = Number.isInteger(r.criteria_count) && r.criteria_count > 0 ? r.criteria_count : null;
     rows.push({
-      feature, project: r.project, stamp, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
+      feature, project: r.project, stamp, route: typeof r.route === 'string' && ROUTE.test(r.route) ? r.route : null, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
       verdict: r.verdict === 'pass' || r.verdict === 'fail' ? r.verdict : null,
       linked: nonNeg(r.linked_tokens) ?? 0, unlinked: nonNeg(r.unlinked_tokens) ?? 0, missing: nonNeg(r.missing_tokens) ?? 0,
       counted: r.coverage !== null && r.coverage !== undefined && Number.isFinite(r.coverage),
@@ -112,11 +122,11 @@ function loadRows(file, what, setFile) {
   for (const list of attempts.values()) {
     const last = list[list.length - 1];
     const sum = (k) => list.reduce((t, x) => t + x[k], 0);
-    const m = { ...last, attempts: list.length, stamps: new Set(list.map((x) => x.stamp)), tokens: sum('tokens'), linked: sum('linked'), unlinked: sum('unlinked'), missing: sum('missing'), counted: list.every((x) => x.counted) };
+    const m = { ...last, attempts: list.length, stamps: new Set(list.map((x) => x.stamp)), routes: new Set(list.map((x) => x.route)), tokens: sum('tokens'), linked: sum('linked'), unlinked: sum('unlinked'), missing: sum('missing'), counted: list.every((x) => x.counted) };
     for (const k of ['tokens', 'linked', 'unlinked', 'missing']) if (!Number.isFinite(m[k])) throw new Refusal(`${what}: token totals of feature ${last.feature} are not finite`);
     merged.push(m);
   }
-  for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); }
+  for (const r of unnamed) { r.attempts = 1; r.stamps = new Set([r.stamp]); r.routes = new Set([r.route]); }
   return { rows: [...merged, ...unnamed], excluded, duplicates, project: rows.length ? rows[0].project : null };
 }
 
@@ -160,6 +170,13 @@ function stampOf(what, rows) {
   const s = new Set(rows.flatMap((r) => [...r.stamps]));
   if (s.has(null)) throw new Refusal(`${what}: a row has no ${STAMP_SKILL} stamp, so the runs cannot be tied to a skill version`);
   if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different ${STAMP_SKILL} stamps; one baseline or candidate is recorded from one commit`);
+  return [...s][0];
+}
+
+function routeOf(what, rows) {
+  const s = new Set(rows.flatMap((r) => [...r.routes]));
+  if (s.has(null)) throw new Refusal(`${what}: a row has no valid route string (builder=<model|default>;author=...;evaluator=...); re-run si runs-factory`);
+  if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different route strings; one file is recorded under one route`);
   return [...s][0];
 }
 
@@ -259,10 +276,55 @@ function compare(o) {
   return ok ? 0 : 3;
 }
 
+// routes: the same features under several model routes (Task 9). Compared on the features PRESENT IN EVERY FILE only (a route cannot look
+// good by skipping hard features); a feature missing from some file is excluded from all and counted in only_in_some. Per route over
+// the shared list: pass_rate = last-attempt passes / shared; median_tokens = median cumulative tokens of the shared features that PASSED
+// under that route (conditional on passing: read it next to pass_rate); tokens_per_attempted = all cumulative tokens of the route over
+// every shared feature / shared (a route cannot win by failing cheap or expensive). pick = the lowest tokens_per_attempted among the
+// routes whose pass rate is within 5 points of the best (integer arithmetic at the boundary); ties: higher pass rate, then the smaller
+// route string. With fewer than 10 shared features pick is null.
+function routes(o) {
+  const files = o.in.map((f, i) => { const l = loadRows(f, `file ${i + 1}`, o.set); return { what: `file ${i + 1}`, ...l, stamp: stampOf(`file ${i + 1}`, l.rows), route: routeOf(`file ${i + 1}`, l.rows) }; });
+  if (new Set(files.map((f) => f.project)).size > 1) throw new Refusal('files carry different project hashes; fixture and OffenFlow are never pooled');
+  if (new Set(files.map((f) => f.stamp)).size > 1) throw new Refusal(`files carry different ${STAMP_SKILL} stamps; routes are compared on one skill version (same code, only config differs)`);
+  if (new Set(files.map((f) => f.route)).size < files.length) throw new Refusal('two files carry the same route string; each file must be recorded under a different route');
+  const maps = files.map((f) => new Map(f.rows.filter((r) => r.feature !== null).map((r) => [r.feature, r])));
+  const all = new Set(maps.flatMap((m) => [...m.keys()]));
+  const shared = [...all].filter((f) => maps.every((m) => m.has(f))).sort();
+  const bad = maps.reduce((t, m) => t + shared.filter((f) => !usable({ ...m.get(f), verdict: 'pass' })).length, 0);
+  if (bad) throw new Refusal(`${bad} shared row(s) have no tokens or no coverage figure; re-run si runs-factory (a zero-token row is never entered in a comparison)`);
+  const n = shared.length;
+  const per = files.map((f, i) => {
+    const rs = shared.map((id) => maps[i].get(id));
+    const passed = rs.filter((r) => r.verdict === 'pass');
+    const total = rs.reduce((t, r) => t + r.tokens, 0);
+    if (!Number.isFinite(total)) throw new Refusal(`${f.what}: token totals are not finite`);
+    return { route: f.route, n, passed: passed.length, pass_rate: n ? passed.length / n : null, median_tokens: median(passed.map((r) => r.tokens)), tokens_per_attempted: n ? total / n : null, total_tokens: total, retried_features: rs.filter((r) => r.attempts > 1).length };
+  });
+  let pick = null; let reason = null;
+  if (n < MIN_FEATURES) reason = `not enough features: ${n} shared by every route, needs ${MIN_FEATURES}`;
+  else {
+    const best = Math.max(...per.map((r) => r.passed));
+    const eligible = per.filter((r) => (best - r.passed) * 100 <= 5 * n);
+    eligible.sort((a, b) => a.total_tokens - b.total_tokens || b.passed - a.passed || (a.route < b.route ? -1 : a.route > b.route ? 1 : 0));
+    pick = eligible[0].route;
+    reason = `lowest tokens per attempted feature among the routes within 5 points of the best pass rate (${pct(best / n)})`;
+  }
+  const out = { shared: n, only_in_some: all.size - n, routes: per.map(({ total_tokens, ...r }) => ({ ...r, total_tokens })), pick, reason };
+  if (o.json) console.log(JSON.stringify(out, null, 2));
+  else {
+    console.log(`factory route comparison over ${n} feature(s) present under every route; ${out.only_in_some} feature(s) in only some routes are left out of all (tokens are cumulative over every attempt; a feature passes when its last attempt passes)`);
+    console.log('route | features | pass rate | tokens per attempted feature | median tokens of passed features (conditional on passing)');
+    for (const r of per) console.log(`${r.route} | ${r.n} | ${pct(r.pass_rate)} | ${num(r.tokens_per_attempted)} | ${num(r.median_tokens)}`);
+    console.log(pick ? `PICK ${pick}: ${reason}` : `NO PICK: ${reason}`);
+  }
+  return pick ? 0 : 3;
+}
+
 async function main(argv) {
   try {
     const o = parseArgs(argv);
-    return o.cmd === 'summary' ? summary(o) : compare(o);
+    return o.cmd === 'summary' ? summary(o) : o.cmd === 'routes' ? routes(o) : compare(o);
   } catch (e) {
     if (e instanceof Refusal) { console.error(e.message); return 2; }
     console.error(`cost.mjs: unexpected failure (${e && e.name ? e.name : 'error'}); input rejected`);

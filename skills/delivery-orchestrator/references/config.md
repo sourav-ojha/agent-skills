@@ -145,6 +145,8 @@ All optional. `readiness` absent (`null`) means the project has not opted in to 
 
 Optional object; absent means `required: false`. Unknown keys inside it are errors.
 
+`verification.model.<role>` is the model-routing switch: the model each role (builder, author, evaluator) runs on, which `si runs-factory` reports as the run's route string. Compare a route against the current one with `node bench/factory/cost.mjs routes` (see `bench/factory/README.md`, "Comparing model routes") and ship it only when it is picked. The implementer's own `reasoning|standard|fast` tiers are not set here: they live in `skills/implementer/core/config.default.json` (Claude Code aliases `opus`, `sonnet`, `haiku`).
+
 `factory run` additionally refuses unless, on `origin/<base>`: `verification.required` is `true`; `readiness.min_level` is `4`; `local_checks` is `[]` (they would run outside the untrusted-code sandbox: run them in CI); `checks.required` does not name `factory/verified`; and `github.host` is the origin host. It merges only with `merge.mode: "squash"`. Verification also needs `app.start`, `app.base_url` with a port, and `app.ready` (a `ready.url` must use the same port). The app gets `HOST=127.0.0.1` and `PORT=<port>` and must listen on 127.0.0.1: a `localhost` base URL is contacted as 127.0.0.1. Full list: [factory-driver.md](factory-driver.md#refusals-at-start-factory-run).
 
 Local run-control settings (`wait_for_reset`, `max_wait_h`, `max_wait_weekly_h`, `keep_awake`, `fallback_model`, `budgets.day_tokens`) live in `~/.factory/config.json`, not in this file: [run-control.md](run-control.md#config-reference).

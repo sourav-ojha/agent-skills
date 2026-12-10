@@ -295,3 +295,122 @@ describe('untrusted input never produces a stack trace', () => {
     }
   });
 });
+
+// ---- Phase 4 Task 9: `routes` compares model routes on the same features (one skill stamp, different route strings) ----
+describe('routes', () => {
+  const RA = 'builder=claude-opus-5;author=default;evaluator=default';
+  const RB = 'builder=claude-sonnet-5;author=default;evaluator=default';
+  const RC = 'builder=claude-haiku-5;author=default;evaluator=default';
+  const rr = (n, route, o = {}) => rows(n, (i) => ({ route, ...(typeof o === 'function' ? o(i) : o) }));
+  const routes = (files, ...more) => run('routes', ...files.flatMap((f, i) => ['--in', put(`route-${i}.json`, f)]), '--json', ...more);
+  const ok = (r) => { assert.ok(r.status === 0 || r.status === 3, r.stderr + r.stdout); return JSON.parse(r.stdout); };
+  const find = (j, route) => j.routes.find((x) => x.route === route);
+
+  test('route B 30% cheaper and 3 points lower is picked; its numbers are over the shared features', () => {
+    const a = rr(100, RA);
+    const b = rr(100, RB, (i) => ({ tokens: 700_000, linked_tokens: 700_000, verdict: i < 3 ? 'fail' : 'pass' }));
+    const r = routes([a, b]); assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.pick, RB); assert.equal(j.shared, 100); assert.equal(j.only_in_some, 0);
+    assert.deepEqual([find(j, RA).n, find(j, RA).pass_rate, find(j, RA).median_tokens, find(j, RA).tokens_per_attempted], [100, 1, 1_000_000, 1_000_000]);
+    assert.deepEqual([find(j, RB).n, find(j, RB).pass_rate, find(j, RB).median_tokens, find(j, RB).tokens_per_attempted], [100, 0.97, 700_000, 700_000]);
+  });
+  test('6 points lower is not picked', () => {
+    const a = rr(100, RA);
+    const b = rr(100, RB, (i) => ({ tokens: 700_000, linked_tokens: 700_000, verdict: i < 6 ? 'fail' : 'pass' }));
+    assert.equal(ok(routes([a, b])).pick, RA);
+  });
+  test('exactly 5.0 points lower picks the cheaper route; 5.5 does not', () => {
+    const cheap = (fails) => rr(200, RB, (i) => ({ tokens: 700_000, linked_tokens: 700_000, verdict: i < fails ? 'fail' : 'pass' }));
+    assert.equal(ok(routes([rr(200, RA), cheap(10)])).pick, RB);
+    assert.equal(ok(routes([rr(200, RA), cheap(11)])).pick, RA);
+  });
+  test('features run under only one route are excluded from both and counted', () => {
+    const a = rr(12, RA);
+    const b = [...rr(10, RB, { tokens: 500_000, linked_tokens: 500_000 }), ...rr(14, RB, { tokens: 1, linked_tokens: 1, verdict: 'fail' }).slice(10).map((x, i) => ({ ...x, feature: `ONLY-B-${i}` }))];
+    const j = ok(routes([a, b]));
+    assert.equal(j.shared, 10); assert.equal(j.only_in_some, 6);
+    assert.equal(find(j, RA).n, 10); assert.equal(find(j, RB).n, 10);
+    assert.equal(find(j, RB).pass_rate, 1);
+    assert.equal(j.pick, RB);
+  });
+  test('9 shared features give pick null with a not-enough-features reason (exit 3)', () => {
+    const r = routes([rr(12, RA), rr(9, RB, { tokens: 500_000, linked_tokens: 500_000 })]);
+    assert.equal(r.status, 3);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.pick, null); assert.equal(j.shared, 9); assert.match(j.reason, /not enough features/);
+    assert.equal(find(j, RA).n, 9);
+  });
+  test('a route that wins on the passing-only median by failing its expensive features is not picked', () => {
+    const a = rr(100, RA);
+    const b = rr(100, RB, (i) => (i < 5 ? { verdict: 'fail', tokens: 10_000_000, linked_tokens: 10_000_000 } : { tokens: 900_000, linked_tokens: 900_000 }));
+    const j = ok(routes([a, b]));
+    assert.ok(find(j, RB).median_tokens < find(j, RA).median_tokens, 'the conditional median looks cheaper');
+    assert.ok(find(j, RB).tokens_per_attempted > find(j, RA).tokens_per_attempted);
+    assert.equal(j.pick, RA);
+  });
+  test('a much cheaper route that is 6 points worse is not picked; equal cost and pass rate break to the smaller route string', () => {
+    const j = ok(routes([rr(100, RA), rr(100, RB, (i) => ({ tokens: 100_000, linked_tokens: 100_000, verdict: i < 6 ? 'fail' : 'pass' })), rr(100, RC)]));
+    assert.equal(j.pick, RC, 'RA and RC tie on pass rate and cost: the smaller route string wins; RB is 6 points worse');
+  });
+  test('retries are summed per feature and the last attempt decides the pass', () => {
+    const a = rr(10, RA);
+    const b = [...rr(10, RB, { tokens: 400_000, linked_tokens: 400_000 }), ...rr(10, RB, (i) => ({ run: `later${i}`, tokens: 300_000, linked_tokens: 300_000 }))];
+    const j = ok(routes([a, b]));
+    assert.equal(find(j, RB).median_tokens, 700_000); assert.equal(find(j, RB).tokens_per_attempted, 700_000);
+    const c = [...rr(10, RB, { tokens: 400_000, linked_tokens: 400_000 }), ...rr(10, RB, (i) => ({ run: `later${i}`, tokens: 300_000, linked_tokens: 300_000, verdict: i === 0 ? 'fail' : 'pass' }))];
+    assert.equal(find(ok(routes([a, c])), RB).pass_rate, 0.9);
+  });
+  test('equal route strings refuse', () => {
+    const r = routes([rr(12, RA), rr(12, RA)]);
+    assert.equal(r.status, 2); assert.match(r.stderr, /route/);
+  });
+  test('differing skill stamps refuse (same code, only config differs)', () => {
+    const b = rr(12, RB, { skills: { 'delivery-orchestrator': { version: '1.1.0', sha: SHA_B } } });
+    const r = routes([rr(12, RA), b]);
+    assert.equal(r.status, 2); assert.match(r.stderr, /stamp/);
+  });
+  test('mixed projects refuse, within a file and across files', () => {
+    const r = routes([rr(12, RA), rr(12, RB, { project: 'c'.repeat(12) })]);
+    assert.equal(r.status, 2); assert.match(r.stderr, /project/);
+    const w = routes([rr(12, RA), rr(12, RB, (i) => ({ project: i === 0 ? 'b'.repeat(12) : PROJ }))]);
+    assert.equal(w.status, 2); assert.match(w.stderr, /project/);
+  });
+  test('a zero-token or null-coverage shared row refuses', () => {
+    const z = routes([rr(12, RA), rr(12, RB, (i) => (i === 0 ? { tokens: 0, linked_tokens: 0 } : {}))]);
+    assert.equal(z.status, 2); assert.match(z.stderr, /tokens|coverage/);
+    const n = routes([rr(12, RA), rr(12, RB, (i) => (i === 1 ? { coverage: null } : {}))]);
+    assert.equal(n.status, 2);
+  });
+  test('a missing, malformed or mixed route inside a file refuses', () => {
+    assert.equal(routes([rr(12, RA), rows(12)]).status, 2);
+    assert.equal(routes([rr(12, RA), rr(12, '../../etc/passwd;builder=x')]).status, 2);
+    assert.equal(routes([rr(12, RA), rr(12, RB, (i) => ({ route: i === 0 ? RC : RB }))]).status, 2);
+  });
+  test('one file, or an unknown option, refuses with exit 2', () => {
+    assert.equal(routes([rr(12, RA)]).status, 2);
+    assert.equal(run('routes', '--in').status, 2);
+    assert.equal(run('routes', '--baseline', 'x').status, 2);
+  });
+  test('malformed or hostile JSON exits 2 without a stack trace', () => {
+    const good = put('good-route.json', rr(12, RA));
+    for (const [name, body] of [['nothing', ''], ['junk', '{{{'], ['str', '"x"'], ['proto', '{"rows":[{"__proto__":{"route":"x"},"tokens":1}]}'], ['rowstr', '{"rows":["x"]}'], ['norows', '{"rows":{"length":3}}']]) {
+      const r = run('routes', '--in', good, '--in', put(`hostile-${name}.json`, body));
+      assert.equal(r.status, 2, name);
+      assert.doesNotMatch(r.stderr + r.stdout, /at .*\.mjs:\d+|node:internal/, name);
+    }
+    const r = run('routes', '--in', good, '--in', path.join(TMP, 'does-not-exist.json'));
+    assert.equal(r.status, 2);
+  });
+  test('human output is metadata only: routes, counts, tokens, the pick', () => {
+    const r = run('routes', '--in', put('h1.json', rr(12, RA)), '--in', put('h2.json', rr(12, RB, { tokens: 700_000, linked_tokens: 700_000 })));
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /PICK/); assert.ok(r.stdout.includes(RB));
+    assert.ok(!r.stdout.includes(PROJ) && !r.stdout.includes(SHA_A) && !r.stdout.includes(TMP));
+  });
+  test('--set restricts the shared features', () => {
+    const set = put('set.json', { fixture: Array.from({ length: 10 }, (_, i) => `FEATURE-${String(i + 1).padStart(3, '0')}` ) }, false);
+    const j = ok(routes([rr(12, RA), rr(12, RB, { tokens: 700_000, linked_tokens: 700_000 })], '--set', set));
+    assert.equal(j.shared, 10);
+  });
+});
