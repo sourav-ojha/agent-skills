@@ -37,7 +37,7 @@ export const SCHEMA = [
   e('checks.allow_without_ci', 'ci', 'bool', { default: false, sensitive: true, what: 'Allow merging on local evidence when no CI check exists.', why: 'Without CI there is no independent check on the change. Leave off unless the project truly has no CI.', readBy: ['deliver init', 'factory run'] }),
   e('local_checks', 'ci', 'local_checks', { default: [], max: 10, sensitive: true, children: ['name', 'command', 'timeout_s'], what: 'Commands the orchestrator runs itself before a PR is opened.', why: 'Each is a name, an argument list and a timeout of 1-3600 seconds (default 900). They run as you, outside the sandbox, so read them like a CI script.', readBy: ['deliver init'], factory: 'must be empty; run them in CI instead' }),
   int('limits.max_fix_rounds', 'ci', 0, 5, 2, { what: 'CI fix rounds allowed per feature.', why: 'After this many failed fix attempts the feature is held for a person.', readBy: ['deliver init', 'factory run'] }),
-  int('limits.max_failures', 'ci', 1, 10, 2, { what: 'Blocked features in a row before the run stops.', why: 'Stops a run that keeps failing from burning more budget.', readBy: ['deliver init', 'factory run'] }),
+  int('limits.max_failures', 'ci', 1, 10, 2, { what: 'Blocked features in a row before the run stops (a convergence hold, `hold_kind: no_progress`, counts as blocked here).', why: 'Stops a run that keeps failing from burning more budget.', readBy: ['deliver init', 'factory run'] }),
   int('limits.ci_budget_s', 'ci', 1, 86400, 1800, { what: 'Total seconds to wait for CI per feature.', why: 'A feature whose CI does not finish in this time is held.', readBy: ['deliver init', 'factory run'] }),
 
   // app

@@ -231,7 +231,7 @@ test('init capture: the first system/init event gives init.tools and init.mcpSer
   const r = rig(t);
   const f = fake(t, { mode: 'script', chunks: [chunk(INIT, DONE)] });
   const res = await S.runSession(evalOpts(r, f.bin));
-  assert.deepEqual(res.init, { tools: [`${PFX}browser_navigate`, `${PFX}browser_snapshot`], mcpServers: [{ name: 'browser', status: 'connected' }] });
+  assert.deepEqual(res.init, { tools: [`${PFX}browser_navigate`, `${PFX}browser_snapshot`], mcpServers: [{ name: 'browser', status: 'connected' }], model: null });
   assert.deepEqual(res.tools, { uses: [], errors: 0, truncated: false });
   const g = fake(t, { mode: 'script', chunks: [chunk(DONE)] });
   const none = await S.runSession(evalOpts(r, g.bin));
@@ -242,7 +242,7 @@ test('init capture: the first system/init event gives init.tools and init.mcpSer
   // builder sessions carry the fields too
   const b = setupBuilder(t); const k = fake(t, { mode: 'echo-argv' });
   const br = await S.runSession({ role: 'builder', cwd: b.cwd, prompt: 'p', settingsFile: b.settingsFile, maxTurns: 2, timeoutS: 10, claudeBin: k.bin });
-  assert.deepEqual(br.init, { tools: ['Read', 'Edit', 'Bash'], mcpServers: [] });
+  assert.deepEqual(br.init, { tools: ['Read', 'Edit', 'Bash'], mcpServers: [], model: 'claude-test' });
   assert.deepEqual(br.tools, { uses: [], errors: 0, truncated: false });
 });
 function setupBuilder(t) {
@@ -260,7 +260,7 @@ test('init capture is capped at 500 tools and tolerates odd shapes', async (t) =
   assert.ok(res.init.mcpServers.every((s) => typeof s.name === 'string' && typeof s.status === 'string'));
   const g = fake(t, { mode: 'script', chunks: [chunk({ type: 'system', subtype: 'init', session_id: 's1', tools: 'nope', mcp_servers: 5 }, DONE)] });
   const odd = await S.runSession(evalOpts(r, g.bin));
-  assert.deepEqual(odd.init, { tools: [], mcpServers: [] });
+  assert.deepEqual(odd.init, { tools: [], mcpServers: [], model: null });
 });
 
 test('tool use capture: 3 uses and 1 error; ids are counted once; truncated is set when a line is over the cap', async (t) => {

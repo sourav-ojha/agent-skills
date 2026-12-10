@@ -142,7 +142,7 @@ test('a ui set passes: two sessions per scenario, each with its own browser run 
   const c = uis[0][2];
   assert.equal(c.origin, `http://127.0.0.1:${w.port}`); assert.equal(c.startUrl, `http://127.0.0.1:${w.port}/`);
   assert.equal(uis[2][2].startUrl, `http://127.0.0.1:${w.port}/projects`);
-  assert.equal(c.timeoutS, 900); assert.equal(c.maxTurns, 60); assert.equal(c.model, null); assert.equal(c.canary, CANARY);
+  assert.equal(c.timeoutS, 900); assert.equal(c.maxTurns, 26); assert.equal(c.model, null); assert.equal(c.canary, CANARY);
   assert.equal(c.prefix, S.MCP_TOOL_PREFIX);
   assert.ok(c.evidenceRoot.startsWith(path.join(w.fhReal, 'evidence', 'o__r', 'FEATURE-001', w.sha, 'S-1') + path.sep));
   assert.notEqual(uis[0][2].evidenceRoot, uis[1][2].evidenceRoot);
@@ -256,7 +256,7 @@ test('U29: the session timeout is clipped to the time left; with under 60 s left
   const cfg = { ...w3.config, verification: { ...w3.config.verification, session_timeout_s: { ...w3.config.verification.session_timeout_s, evaluator: 600 }, max_turns: { ...w3.config.verification.max_turns, evaluator: 30 }, model: { ...w3.config.verification.model, evaluator: 'sonnet' } } };
   let t0 = 0;
   await VF.verifyFeature(w3.args({ config: cfg }), useams(w3, { now: () => t0 }));
-  assert.deepEqual(of(w3.log, 'ui').map((e) => [e[2].timeoutS, e[2].maxTurns, e[2].model]), [[600, 30, 'sonnet'], [600, 30, 'sonnet']]);
+  assert.deepEqual(of(w3.log, 'ui').map((e) => [e[2].timeoutS, e[2].maxTurns, e[2].model]), [[600, 26, 'sonnet'], [600, 26, 'sonnet']]);
   const w4 = await uworld(t, { scenarios: doc([ui1]) });
   let clock = 0;
   await VF.verifyFeature(w4.args(), useams(w4, { now: () => clock, runUiScenario: async (sc, ctx) => { clock += (7200 + 4 * (900 + 180) - 30) * 1000; return stubUi(w4.log, 'pass')(sc, ctx); } })).then(() => null, (x) => x);

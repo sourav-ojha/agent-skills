@@ -10,8 +10,8 @@ export const TRANSITIONS = {
   building: ['built', 'blocked', 'awaiting_human'], // awaiting_human: a budget hold only (deliver hold --kind budget)
   built: ['pr_open', 'blocked'],
   pr_open: ['ci_passed', 'ci_failed', 'awaiting_human', 'blocked'],
-  ci_failed: ['fixing', 'blocked'],
-  verify_failed: ['fixing', 'blocked'],
+  ci_failed: ['fixing', 'blocked', 'awaiting_human'], // awaiting_human: the convergence stop only (deliver hold --kind no_progress)
+  verify_failed: ['fixing', 'blocked', 'awaiting_human'], // awaiting_human: the convergence stop only
   fixing: ['pr_open', 'blocked', 'awaiting_human'], // awaiting_human: a budget hold only
   ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'], // awaiting_human: also a verification budget hold (U48)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
@@ -130,10 +130,11 @@ export function runStop(q) {
   if (q.stop) return q.stop;
   let streak = 0;
   for (const f of [...q.features].reverse()) {
-    if (f.state === 'blocked') streak++;
+    // A convergence hold (Phase 4) is a failure too: a fix loop that repeated itself; any other hold waits for a person and ends the streak.
+    if (f.state === 'blocked' || (f.state === 'awaiting_human' && f.hold_kind === 'no_progress')) streak++;
     else if (f.state === 'merged' || f.state === 'awaiting_human') break;
   }
-  if (streak >= q.max_failures) return `circuit breaker: ${streak} features blocked in a row`;
+  if (streak >= q.max_failures) return `circuit breaker: ${streak} features blocked or held without progress in a row`;
   return null;
 }
 

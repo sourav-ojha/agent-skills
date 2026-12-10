@@ -99,6 +99,16 @@ const deletion = { id: 'S-3', covers: ['AC-3'], kind: 'ui', setup: [`Add a row n
 
 const runFault = async (r, sc, ctx) => { try { await EV.runUiScenario(sc, ctx); } catch (e) { return e; } return null; };
 
+test('the evaluator session handed to onSession carries the scenario id it ran and the session model', async (t) => {
+  const a = await app(t);
+  const r = rig(t, a);
+  const out = await EV.runUiScenario(plain, r.ctx());
+  assert.equal(out.status, 'pass', JSON.stringify(out));
+  assert.equal(r.rec.sessions.length, 1);
+  assert.equal(r.rec.sessions[0].scenario, 'S-1');
+  assert.equal(r.rec.sessions[0].model, 'claude-test');
+});
+
 test('honest pass: its own browser run temp (recorded), its server group recorded and torn down, evidence archived, the run token in the prompt', async (t) => {
   const a = await app(t);
   const r = rig(t, a);
@@ -198,6 +208,22 @@ test('faults: every false pass, broken surface, broken reply or stream, and a ti
     assert.equal(e.session?.role, 'evaluator', plan);
     assert.equal(r.rec.sessions.length, 1, plan);
   }
+});
+
+test('a session that hits max_turns is an EvaluatorFault (a hold), never a pass, even when its stream carries a perfect pass reply', async (t) => {
+  const a = await app(t);
+  const opts = [];
+  let r;
+  r = rig(t, a, { seams: { runSession: async (o) => {
+    opts.push(o.maxTurns);
+    const res = await S.runSession({ ...o, claudeBin: r.f.bin, killGraceMs: 300 }); // the honest-pass stream, then the cap reported as hit
+    return { ...res, ok: false, failure: { kind: 'max_turns', resetAt: null } };
+  } } });
+  const e = await runFault(r, plain, r.ctx({ maxTurns: 26 }));
+  assert.ok(e instanceof EV.EvaluatorFault, String(e));
+  assert.equal(e.reason, 'max_turns');
+  assert.deepEqual(opts, [26], 'the cap reaches the session');
+  assert.equal(r.rec.sessions.length, 1);
 });
 
 test('faults: a truncated stream and a timeout', async (t) => {

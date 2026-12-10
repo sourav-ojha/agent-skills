@@ -1,0 +1,12 @@
+diff --git a/src/lib/format.mjs b/src/lib/format.mjs
+index 616e2e0..6b1a04e 100644
+--- a/src/lib/format.mjs
++++ b/src/lib/format.mjs
+@@ -1,6 +1,6 @@
+ // Formats item names for display.
+ export function formatName(name) {
+-  return String(name).trim();
++  return String(name).trim().toUpperCase();
+ }
+ 
+ export const SEPARATOR = ', ';

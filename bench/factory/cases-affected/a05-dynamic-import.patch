@@ -1,0 +1,10 @@
+diff --git a/src/dyn.mjs b/src/dyn.mjs
+index 3b9f2e9..bc9a277 100644
+--- a/src/dyn.mjs
++++ b/src/dyn.mjs
+@@ -1,4 +1,4 @@
+ export async function load(name) {
+   const mod = await import(name);
+-  return mod.default;
++  return mod.default ?? mod;
+ }

@@ -127,3 +127,167 @@ database snapshot (readiness C12 checks idempotency on the BASE only), so `i06` 
 scenario (the stub answers every write with 200). The fixture scenarios are not a result: the hidden scenarios for FEATURE-029..032 are authored by a real
 `factory scenarios` session (model spend: ask first) on a repository made from the fixture plus `cases-infra/features/` copied to
 `.product/features/`, and kept in `scenarios/` (gitignored). `run.mjs` does not run these cases yet.
+
+## Cost runs (Phase 4)
+
+`cost.mjs` summarises and compares the token cost of factory runs (exit criterion 2 of
+[phase-4-efficiency.md](../../docs/factory/specs/phase-4-efficiency.md): median tokens per feature down at least 25% with the
+verified-pass rate within 5 points, on at least 10 features). It reads the JSON of `si runs-factory --json` (`{rows, summary}`),
+never starts a model session and prints metadata only. Input is treated as untrusted: malformed, oversized or wrongly typed input
+is a refusal (exit 2) with a message, never a stack trace.
+
+```
+node bench/factory/cost.mjs summary --in si-app.json [--in si-ui-app.json] [--set cost-set.json] [--json]
+node bench/factory/cost.mjs compare --baseline A-app.json --baseline A-ui-app.json --candidate B-app.json --candidate B-ui-app.json [--set cost-set.json] [--json]
+```
+
+**One file per bench repository.** The cost set spans two repositories (`app/`: `FEATURE-001..004`, `033`, `034`; `ui-app/`:
+`FEATURE-015..018`), and `si runs-factory --repo` reads one repository, so each side is given as one file per repository (repeat
+`--in`, `--baseline`, `--candidate`; `routes` pools the `--in` files of one route string the same way). Every file must hold exactly
+one project hash; two files of one side with the same project are refused (a file passed or cut twice would count its features
+twice), and both sides (every route, for `routes`) must cover the same set of projects. Rows are keyed by (project, feature), so the
+same feature id in two repositories is two features; every rule below (cumulative attempts, last-attempt verdict, zero-token and
+null-coverage refusals, the boundaries) applies per (project, feature), and the pooled count feeds the 10-feature rule. `compare`
+prints the pooled metric and one line per project (numbered, never the hash). Only pool the bench repositories: the tool cannot tell a
+bench project hash from an OffenFlow one, so never pass an OffenFlow file next to them.
+
+`compare` evaluates the metric over the paired set only: features that are verdict `pass` on both sides, one row per feature. The metric is the
+cumulative cost across attempts: `si runs-factory` emits one row per (run, feature), so a retry in a later run is a second row of the
+same feature, and `cost.mjs` sums the tokens of all of them (an earlier attempt's spend is part of what it cost to merge the
+feature). A feature counts as pass when its last attempt passes; attempts are ordered by the row's `ts_end` (the record's end time,
+which `si` copies into every row), then file order, and a row without a valid `ts_end` sorts first, so a reordered or concatenated file
+cannot flip a verdict (run ids are opaque and not ordered). Attempts and retried features are printed. The same (run, feature) twice in
+one file is a copy, not an attempt: the later replaces the earlier and the replacement is counted. Total tokens over all rows are
+printed next to the paired median. Medians, the reduction and the per-criterion numbers use that
+same list on both sides, so dropping or failing expensive features cannot show a saving. Features on one side only are reported
+(`n_only_base`, `n_only_cand`); fewer than 10 paired features is a refusal, as is a paired row with zero tokens or no coverage
+figure. The pass rate is over the baseline feature list: a feature missing or not passing in the candidate counts as not passed.
+`pass_within_5` also holds when the candidate pass rate is higher (only a drop of more than 5 points fails). The stamp check covers
+the `delivery-orchestrator` skill only: a change to another skill with an equal stamp is refused as "same skill". Since
+delivery-orchestrator 0.2.0 the stamp hashes `SKILL.md` plus the regular files under `core/` and `references/` (tests, `node_modules`,
+`.git` and symlinks left out), so any code change gives a new stamp; the Task 3 baseline commit (`3499bb1`) still writes the older
+`SKILL.md`-only stamp, which differs. `summary` and `compare` also refuse a file whose rows of one stamp mix `route_configured` true and
+false (records with and without `models`), which would otherwise be summed as retries; a legacy file with no configured row at all is
+fine.
+
+Exit 0: every check holds. Exit 3: the comparison ran and a check failed (`n_at_least_10`, `reduction_at_least_25`,
+`pass_within_5`, `attribution_rule_met`, `stamps_differ`). Exit 2: a refusal: rows with more than one `project` hash (the fixture
+and OffenFlow are never pooled; report them separately), a different project in the two files, equal, mixed or missing
+`delivery-orchestrator` stamps (`summary` refuses mixed or missing stamps too), configured and legacy routes at one stamp, or fewer
+than 10 rows. Coverage means "at least": a transcript can hold more tokens than the
+driver recorded.
+
+**Recording a baseline and a candidate (the cost-run procedure).** `cost-set.json` lists the dev features `FEATURE-001..004`,
+`FEATURE-033`, `FEATURE-034` (in `app/`) and `FEATURE-015..018` (in `ui-app/`): the selection set. The sealed held-out features
+(`FEATURE-005..014`, `019..032`) are never run for cost: `cost.mjs` refuses a `--set` file that names one. Every step below is
+model spend; ask first.
+
+1. **Bench repositories from HEAD.** Make `app/` and `ui-app/` GitHub repositories as in "Authoring the scenarios" step 1, from this
+   branch's HEAD (`FEATURE-033`/`034` exist only there), with branch protection, readiness level 4, and `github/merge/checks` added to
+   `ui-app`'s `delivery.json`. Both runs (baseline and candidate) use these same repositories.
+2. **One factory home.** Use a dedicated `HOME`/`FACTORY_HOME` for every cost run (the UI runs need one, see above), with the browser
+   tools checked, and **`fallback_model` unset** in its `config.json` for the baseline and the candidate as well as for route runs (a
+   mid-run model switch changes what the sessions ran on while `models` keeps the configured name). Do not change
+   `verification.model.*` between `factory run --continue` starts: the models come from the `init` policy.
+3. **Hidden scenarios first.** `FEATURE-033` and `FEATURE-034` have none yet, and `FEATURE-015..018` need theirs in this
+   `FACTORY_HOME`: author them with a real `factory scenarios --only <ids>` session and approve them before any cost run. Authoring
+   happens outside every run window, so `si` charges it to no record (it is reported as `author_unattributed`); a re-authoring inside a
+   run's window is charged to that run only. Report the comparison with and without the `author` stage.
+4. **Restrict the queue to the cost ids.** Every spec in `app/.product/features/` is `status: ready`, including the held-out set, so a
+   plain `deliver init` would queue the held-out features. Always pass `--only`:
+   `deliver init --only FEATURE-001,FEATURE-002,FEATURE-003,FEATURE-004,FEATURE-033,FEATURE-034` in the `app` repository and
+   `deliver init --only FEATURE-015,FEATURE-016,FEATURE-017,FEATURE-018` in the `ui-app` repository, then `factory run`.
+5. **Baseline from `3499bb1`.** Run step 4 with the skills from a worktree at commit `3499bb1` (the Task 3 commit; its skill code is
+   identical to `83b12b2`, which added `cost.mjs`). Those records carry the older `SKILL.md`-only stamp and no `models`.
+6. **Candidate from HEAD.** The same runs with the skills from this branch's HEAD (delivery-orchestrator 0.2.0: a different stamp,
+   and `models` in every record).
+7. **One file per bench repository and side.** `si` reads the transcripts under the factory home, so run it with that home
+   (`HOME=<factory home> FACTORY_HOME=<factory home> si ...`, or pass `--projects-dir <factory home>/.claude/projects`); otherwise every
+   session is missing, coverage is 0 and `attribution_rule_met` fails. Read each side's stamp sha from the `skills` field of the rows
+   (`si runs-factory --repo <owner/app> --json`), then cut:
+
+```
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/app>    --skills <baseline sha prefix> --json > docs/factory/spikes/cost-baseline-<date>-app.json
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/ui-app> --skills <baseline sha prefix> --json > docs/factory/spikes/cost-baseline-<date>-ui-app.json
+node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date>-app.json --in docs/factory/spikes/cost-baseline-<date>-ui-app.json --set bench/factory/cost-set.json > docs/factory/spikes/cost-baseline-<date>.md
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/app>    --skills <candidate sha prefix> --route '<the configured route>' --json > cand-app.json
+HOME=$FH FACTORY_HOME=$FH si runs-factory --repo <owner/ui-app> --skills <candidate sha prefix> --route '<the configured route>' --json > cand-ui-app.json
+node bench/factory/cost.mjs compare --baseline docs/factory/spikes/cost-baseline-<date>-app.json --baseline docs/factory/spikes/cost-baseline-<date>-ui-app.json \
+  --candidate cand-app.json --candidate cand-ui-app.json --set bench/factory/cost-set.json
+```
+
+8. **Read the baseline stage table before judging the result.** On these small bench apps the repo map (orientation) is the only lever
+   aimed at passing features. If the baseline `orient` share (plus any evaluator turn-cap overrun) is well under 25% of the median
+   feature, the 25% target cannot be reached by these levers: report exit criterion 2 as NOT MET rather than tuning toward it.
+   Affected-test selection saves no test files here (each bench app has one test file), so claim 0 test-file savings.
+9. **Turn-cap recalibration trigger.** If any evaluator session used 70% or more of its turn cap (`20 + 4 x steps + 2 x expects`), or
+   any session ended on `max_turns`, recalibrate the cap before claiming anything. Records keep the evaluator `turns` and `scenario`
+   but not the cap, so join the stored scenarios (step and expect counts) by hand.
+
+The baseline file records the `delivery-orchestrator` stamp in every row, which is what `compare` uses to refuse a candidate recorded
+from the same skill. A records file accumulates every run (other stamps, and route comparisons made at one stamp), so cut the baseline
+and the candidate from it by stamp AND route:
+`si runs-factory --repo <owner/name> --skills <baseline sha prefix, 7-12 hex> --route '<the route of the cost runs>' --json > base.json`
+and the same with the candidate prefix. `--skills` alone is not enough: a route comparison at that stamp would add a second run of each
+feature, which would be summed as a retry, so `compare` refuses a file whose rows carry more than one CONFIGURED route string (`route_configured`
+true in the `si` row: the record has `models`). A baseline recorded before `models` existed (the Task 3 commit) has only a route derived
+from its sessions, which can differ between features (api-only features have no evaluator session): `compare` tolerates derived routes,
+so cut such a baseline with `--skills <prefix>` alone (it has no single route to name), while `routes` refuses any file with a derived
+route. The cost set lists 10 distinct features (the Phase 4 exit rule needs at least 10 merged), 6 in `app/` and 4 in `ui-app/`.
+
+**Dev-only API specs (`FEATURE-033`, `FEATURE-034`).** The cost set had 8 features; to reach 10 without touching the sealed held-out set
+(`FEATURE-005..014`), two new API specs were added to `app/.product/features/`: `FEATURE-033` (bulk complete tasks, with partial-failure
+semantics) and `FEATURE-034` (duplicate a task). They are `dev-only` cost-set features: never held out, never used by the
+exit-criteria runner (`run.mjs`), with no case patches and no entry in `cases/cases.json`; each spec file says so in a header comment. They
+extend the base app only through new routes, so no existing `src/` or `tests/` file and no `FEATURE-001..014` contract changes
+(`tests/validation/bench-dev-specs.test.mjs` checks the specs parse, the held-out specs exist and stay out of the cost set, and the sets are disjoint; the UI held-out patches and specs are hash-pinned by `cases-ui/heldout-manifest.json`, checked by `run.mjs --kind ui`; the API held-out specs and patches have no hash pin, so review any diff to them). Their hidden scenarios do NOT exist yet: like the others they must be authored by a real
+`factory scenarios` session on the bench app as a repository (model spend: ask first, not done here), and kept in `scenarios/` (gitignored).
+Until then a factory run on these two specs has no approved scenarios.
+
+## Comparing model routes (Phase 4)
+
+A route is the CONFIGURED model per role: `builder=<model|default>;author=<...>;evaluator=<...>`. The driver writes
+`verification.model.builder|author|evaluator` (each kept only when it passes the model pattern) into every run record as `models`,
+and `si runs-factory --json` adds the string to every row (`route`); an unset role is `default`. `route_configured` is true on a row whose record carries `models`; an older record yields a derived route and `false`, which `compare` tolerates and `routes` refuses. Because it is the configuration, not
+what the sessions reported, api-only and ui features of one config share one string, a `fallback_model` switch mid-run does not
+change it, and the author role is visible. Records written before this field existed fall back to the most frequent model per role
+over their sessions (a tie takes the smallest; no model is `default`); that guess can differ between features, and `routes` then
+refuses the file as holding several routes. The string is metadata only. `si runs-factory` also prints
+tokens by (stage, model) read from the transcripts, so the implementer subagent tiers show up as the model each ran on (a message
+without a model in its transcript is `unknown`; models are never guessed). The switch is `verification.model.<role>` in the project
+config; the implementer's own `reasoning|standard|fast` tiers are in `skills/implementer/core/config.default.json`.
+
+Procedure:
+
+1. Change `verification.model.<role>` on the bench repo's base branch through a reviewed config PR (as for any policy change). The
+   skill code stays the same, so the `delivery-orchestrator` stamp is equal across the runs.
+2. Run the dev features (`cost-set.json`) on that route, with `fallback_model` unset in `~/.factory/config.json` for the comparison
+   runs (a model switch mid-run would make the run not what the route says). The records of all routes go to one file
+   (`$FACTORY_HOME/records/<owner>__<repo>.jsonl`); cut one file per route from it:
+   `si runs-factory --repo <owner/name> --route 'builder=...;author=...;evaluator=...' --json > route-b.json`. Give BOTH filters
+   for each file: `--route R --skills <sha prefix, 7-12 hex of the delivery-orchestrator stamp>`. `--route` alone also selects the cost
+   baseline's rows (same default route, other stamp), and `routes` then refuses the file for holding two stamps. The route must be the
+   whole string (no prefix matching). A bad value is exit 2.
+3. Compare: `node bench/factory/cost.mjs routes --in route-a.json --in route-b.json [--in ...] [--set bench/factory/cost-set.json] [--json]`.
+   With `--set`, a route that did not attempt every set feature (`absent` > 0 in the output) gives no pick: the comparison would
+   skip exactly the features it did not run. The author spend of a route depends on whether the scenarios were re-authored for
+   it (the bench reuses authored scenarios), so say which when reporting. A change of the implementer tiers only
+   (`skills/implementer/core/config.default.json`) leaves the route string equal and cannot be compared by `routes`; read it off the
+   `si` stage and model table, which prints tokens by (stage, model) (pooled over every run in the file unless `--route` is given).
+4. Ship only a PICKED route. A route that is not picked (or a comparison with fewer than 10 shared features: no pick) is refuted and is not shipped.
+
+`routes` reuses the loading and comparison rules of `compare` (cumulative tokens over every attempt of a feature, pass only when the
+last attempt passes, a coverage figure on every attempt, one project, no zero-token rows). The files must carry the **same**
+`delivery-orchestrator` stamp (same code, only config differs) and **different** route strings; mixed projects, equal routes,
+differing stamps, a file with several routes or none, zero-token or null-coverage shared rows, or fewer than two files are refusals
+(exit 2). Only the features present in **every** file are compared; the others are counted as `only_in_some` and left out of all
+routes, so a route cannot look good by skipping hard features. Per route: `pass_rate` (last-attempt passes over the shared
+features), `median_tokens` (cumulative, over the shared features that passed under that route: conditional on passing, read it next to
+`pass_rate`) and `tokens_per_attempted` (all cumulative tokens of the route over every shared feature, divided by their count, so a
+route cannot win by failing). `pick` is the route with the lowest `tokens_per_attempted` among those whose pass rate is within 5
+points of the best (integer arithmetic, so exactly 5.0 holds and 5.5 does not); ties go to the higher pass rate, then the smaller
+route string. Exit 0: a route is picked. Exit 3: it ran and nothing is picked (`pick: null`, "not enough features": fewer than 10
+shared, or a route lacking set features, or no route passed any shared feature). Exit 2: a refusal. `dropped_rows` counts rows without a feature id, which are never compared.
+
+**Status: no run has been done yet and no baseline exists.** The baseline must be recorded from the Task 3 commit `3499bb1` (see the
+cost-run procedure above) before any saving is enabled; until then no reduction is claimed.

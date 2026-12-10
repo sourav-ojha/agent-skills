@@ -1039,6 +1039,14 @@ test('factory run: two API features delivered end to end; factory/verified poste
   assert.match(r.out, /features: merged 2/);
 });
 
+test('factory run: the run record holds the configured verification.model per role, not what a session reported', (t) => {
+  const w = ready(t, { config: { ...BASE_CONFIG, verification: { required: true, model: { builder: 'claude-opus-5', author: 'claude-haiku-5' } } }, specs: { 'FEATURE-001': 'Items one' }, fake: { plan: { 'FEATURE-001': [good('FEATURE-001')] } } });
+  const r = w.factory(['run']);
+  assert.equal(r.code, 0, r.out + r.err);
+  const rec = w.records().filter((x) => x.feature === 'FEATURE-001').pop();
+  assert.deepEqual(rec.models, { builder: 'claude-opus-5', author: 'claude-haiku-5' }, 'the unset evaluator model is not recorded (an invalid one cannot get past config validation; the unit test covers a forged queue)');
+});
+
 test('factory run: a wrong build fails verification; the symptom-fix session gets only the brief; fixed; merged; run record fields', (t) => {
   const w = ready(t, { specs: { 'FEATURE-001': 'Items one' }, fake: { plan: { 'FEATURE-001': [{ ...good('FEATURE-001'), files: { 'src/FEATURE-001.txt': 'wrong\n' } }, { files: { 'src/FEATURE-001.txt': 'good\n' }, commit: true }] } } });
   const r = w.factory(['run']);
@@ -1062,8 +1070,9 @@ test('factory run: a wrong build fails verification; the symptom-fix session get
   assert.equal(rec.verdict, 'pass'); assert.equal(rec.verdict_sha, f.ci_sha);
   assert.deepEqual(rec.gap_criteria, ['AC-1', 'EC-1']);
   assert.deepEqual(rec.antigaming, []); assert.equal(rec.override_note, false);
+  assert.deepEqual(rec.models, {}, 'no verification.model configured: nothing recorded (si reads that as default)');
   assert.equal(rec.sessions.length, 2);
-  assert.deepEqual(rec.sessions[0], { role: 'builder', id: '00000000-0000-4000-8000-000000000001', in: 120, out: 45, cache_create: 300, cache_read: 9000, turns: 2 });
+  assert.deepEqual(rec.sessions[0], { role: 'builder', id: '00000000-0000-4000-8000-000000000001', in: 120, out: 45, cache_create: 300, cache_read: 9000, turns: 2, brief: 'build', continue: false, model: 'claude-test' });
   const raw = fs.readFileSync(w.recordsFile, 'utf8');
   for (const x of [doc.canary, HIDDEN, '/api/items', 'json_path', w.root]) assert.ok(!raw.includes(x), `the run record leaks ${x}`);
 });

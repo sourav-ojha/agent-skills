@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { REPO, tmpDir } from './helpers.mjs';
+import { ready, good } from './factory-world.mjs';
 
 const SK = path.join(REPO, 'skills', 'delivery-orchestrator');
 const DELIVER = path.join(SK, 'core', 'scripts', 'deliver.mjs');
@@ -94,6 +95,70 @@ test('skillStamp reads metadata.version and a sha256 prefix; latestPerFeature ke
     { kind: 'factory-run', run: 'r', feature: 'F1', outcome: 'merged' }, { kind: 'factory-run', run: 'r2', feature: 'F1', outcome: 'skipped' },
   ]);
   assert.deepEqual(l.map((r) => `${r.run}/${r.feature}/${r.outcome}`), ['r/F1/merged', 'r/F2/blocked', 'r2/F1/skipped']);
+});
+
+// Phase 4 fix wave C1: the stamp covers the skill's code (core/ and references/), not SKILL.md alone, so a code-only change gives a
+// new stamp; tests, node_modules, .git and symlinks are left out, and the digest does not depend on file-system order.
+function stampSkill(files, order = Object.keys(files)) {
+  const d = tmpDir('stamp-');
+  for (const rel of order) { const p = path.join(d, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, files[rel]); }
+  return d;
+}
+const STAMP_FILES = {
+  'SKILL.md': '---\nname: x\nmetadata:\n  version: "1.2.0"\n---\n# X\n',
+  'core/scripts/a.mjs': 'export const a = 1;\n',
+  'core/scripts/lib/b.mjs': 'export const b = 2;\n',
+  'references/r.md': '# R\n',
+};
+test('C1: skillStamp changes when a core or references file changes, keeps {version, 12-hex sha}', () => {
+  const d = stampSkill(STAMP_FILES);
+  const s0 = rr.skillStamp(d);
+  assert.deepEqual(Object.keys(s0).sort(), ['sha', 'version']);
+  assert.equal(s0.version, '1.2.0'); assert.match(s0.sha, /^[0-9a-f]{12}$/);
+  fs.writeFileSync(path.join(d, 'core/scripts/lib/b.mjs'), 'export const b = 3;\n');
+  const s1 = rr.skillStamp(d);
+  assert.notEqual(s1.sha, s0.sha, 'a core code change gives a new stamp');
+  fs.writeFileSync(path.join(d, 'core/scripts/lib/b.mjs'), STAMP_FILES['core/scripts/lib/b.mjs']);
+  assert.equal(rr.skillStamp(d).sha, s0.sha, 'reverting restores the stamp');
+  fs.writeFileSync(path.join(d, 'references/r.md'), '# R2\n');
+  assert.notEqual(rr.skillStamp(d).sha, s0.sha, 'a references change gives a new stamp');
+  fs.writeFileSync(path.join(d, 'references/r.md'), STAMP_FILES['references/r.md']);
+  fs.writeFileSync(path.join(d, 'core/scripts/new.mjs'), '');
+  assert.notEqual(rr.skillStamp(d).sha, s0.sha, 'a new (even empty) file gives a new stamp');
+  fs.rmSync(path.join(d, 'core/scripts/new.mjs'));
+  fs.renameSync(path.join(d, 'core/scripts/a.mjs'), path.join(d, 'core/scripts/a2.mjs'));
+  assert.notEqual(rr.skillStamp(d).sha, s0.sha, 'a rename gives a new stamp');
+});
+test('C1: test files, node_modules, .git, .DS_Store and symlinks do not change the stamp', () => {
+  const d = stampSkill(STAMP_FILES);
+  const s0 = rr.skillStamp(d).sha;
+  for (const [rel, text] of [['core/scripts/tests/x.mjs', 'x'], ['core/test/y.mjs', 'y'], ['core/scripts/__tests__/z.mjs', 'z'], ['core/scripts/lib/b.test.mjs', 't'],
+    ['core/scripts/c.spec.js', 's'], ['core/browser/node_modules/pkg/index.js', 'n'], ['core/.git/HEAD', 'ref'], ['core/.DS_Store', 'ds'], ['references/.DS_Store', 'ds']]) {
+    fs.mkdirSync(path.dirname(path.join(d, rel)), { recursive: true }); fs.writeFileSync(path.join(d, rel), text);
+  }
+  fs.symlinkSync(path.join(d, 'core/scripts/a.mjs'), path.join(d, 'core/scripts/link.mjs'));
+  fs.symlinkSync(path.join(d, 'references'), path.join(d, 'core/refs-link'));
+  assert.equal(rr.skillStamp(d).sha, s0);
+  fs.writeFileSync(path.join(d, 'core/scripts/tests/x.mjs'), 'changed');
+  assert.equal(rr.skillStamp(d).sha, s0, 'only a test file changed');
+  // A file outside core/ and references/ (adapters, templates) is not part of the stamp.
+  fs.mkdirSync(path.join(d, 'adapters'), { recursive: true }); fs.writeFileSync(path.join(d, 'adapters/README.md'), 'a');
+  assert.equal(rr.skillStamp(d).sha, s0);
+});
+test('C1: the stamp is the same whatever order the files were created in, and a SKILL.md-only skill still stamps', () => {
+  const order = Object.keys(STAMP_FILES);
+  const a = stampSkill(STAMP_FILES, order);
+  const b = stampSkill(STAMP_FILES, [...order].reverse());
+  assert.deepEqual(rr.skillStamp(a), rr.skillStamp(b));
+  const only = stampSkill({ 'SKILL.md': STAMP_FILES['SKILL.md'] });
+  assert.match(rr.skillStamp(only).sha, /^[0-9a-f]{12}$/);
+  assert.notEqual(rr.skillStamp(only).sha, rr.skillStamp(a).sha);
+});
+test('C1: the delivery-orchestrator stamp at HEAD differs from the Task 3 baseline stamp (3499bb1: SKILL.md-only hash fc0a7b772465)', () => {
+  const s = rr.skillStamps(SK)['delivery-orchestrator'];
+  assert.notEqual(s.sha, 'fc0a7b772465');
+  assert.notEqual(s.version, '0.1.0', 'metadata.version was bumped for the Phase 4 driver changes');
+  assert.match(rr.skillStamps(SK).implementer.sha, /^[0-9a-f]{12}$/);
 });
 
 test('a full pipeline writes one merged record per feature with the spec fields and no event key', () => {
@@ -356,4 +421,79 @@ test('an interrupted-by-stop feature records stopped_by_user; other interruption
   assert.equal(b.stopped_by_user, true);
   const c = rr.buildRecord({ q: {}, f: { ...base, interruptions: [{ kind: 'stop', step: 'fix', minutes_waited: 0 }, { kind: 'rate_limit', step: 'fix', minutes_waited: 7, method: 'continue_brief' }] }, run: 'r', project: 'p', skills: {} });
   assert.equal(c.stopped_by_user, false); assert.equal(c.budget_hit, false); assert.equal(c.interruptions[1].minutes_waited, 7);
+});
+
+// ---- Phase 4 attribution fields (brief, continue, model, scenario, criteria_count) ----------------------------------------------------
+const sess4 = (role, over = {}) => ({ role, id: 's-1', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5, ...over });
+
+test('attribution: valid brief, continue, model and scenario are kept; each invalid one is dropped and the session stays', () => {
+  const f = { id: 'F', state: 'merged', sessions: [
+    sess4('builder', { brief: 'symptom_fix', continue: true, model: 'claude-sonnet-5[1m]' }),
+    sess4('builder', { id: 's-2', brief: 'rm -rf', continue: 'yes', model: '../x' }),
+    sess4('evaluator', { id: 's-3', scenario: 'S-12', model: 'm1' }),
+    sess4('evaluator', { id: 's-4', scenario: 'S-1; x' }),
+  ] };
+  const ss = rr.buildRecord({ q: {}, f, run: 'r', project: 'p', skills: {} }).sessions;
+  assert.equal(ss.length, 4);
+  assert.deepEqual(ss[0], { role: 'builder', id: 's-1', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5, brief: 'symptom_fix', continue: true, model: 'claude-sonnet-5[1m]' });
+  assert.deepEqual(ss[1], { role: 'builder', id: 's-2', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5 });
+  assert.equal(ss[2].scenario, 'S-12'); assert.equal(ss[2].model, 'm1');
+  assert.deepEqual(ss[3], { role: 'evaluator', id: 's-4', in: 1, out: 2, cache_create: 3, cache_read: 4, turns: 5 });
+  // brief and continue are builder-only, scenario evaluator-only
+  const x = rr.buildRecord({ q: {}, f: { id: 'F', state: 'merged', sessions: [sess4('author', { brief: 'build', continue: true, scenario: 'S-1' })] }, run: 'r', project: 'p', skills: {} }).sessions[0];
+  assert.deepEqual(Object.keys(x).sort(), ['cache_create', 'cache_read', 'id', 'in', 'out', 'role', 'turns']);
+});
+
+test('attribution: criteria_count is an integer 0-1000, else null; no prompt, path or command text reaches the record', () => {
+  const b = (f) => rr.buildRecord({ q: {}, f: { id: 'F', state: 'merged', ...f }, run: 'r', project: 'p', skills: {} });
+  assert.equal(b({ criteria_count: 5 }).criteria_count, 5);
+  assert.equal(b({ criteria_count: 0 }).criteria_count, 0);
+  assert.equal(b({}).criteria_count, null);
+  for (const v of [-1, 1001, 1.5, '3', null, NaN]) assert.equal(b({ criteria_count: v }).criteria_count, null, String(v));
+  const r = b({ sessions: [sess4('builder', { brief: 'ci_fix', model: 'm1', prompt: 'SECRET PROMPT', cwd: '/Users/x/p', argv: ['rm', '-rf'] })] });
+  assert.ok(!/SECRET|\/Users|rm -rf/.test(JSON.stringify(r)));
+});
+
+test('attribution: builder sessions written by the driver carry brief, continue and model, and the merged record keeps them', (t) => {
+  const w = ready(t, { specs: { 'FEATURE-001': 'Items one' }, fake: { plan: { 'FEATURE-001': [
+    { files: { 'src/x.wip': 'x\n' }, status: 'error' }, { ...good('FEATURE-001'), require_files: ['src/x.wip'] }] } } });
+  assert.equal(w.factory(['run']).code, 2); // interrupted: the next run continues from the branch
+  assert.equal(w.factory(['run']).code, 0);
+  const ss = w.queue().features[0].sessions.filter((s) => s.role === 'builder');
+  assert.deepEqual(ss.map((s) => [s.brief, s.continue, s.model]), [['build', false, 'claude-test'], ['build', true, 'claude-test']]);
+  const rec = w.records().find((r) => r.feature === 'FEATURE-001' && r.outcome === 'merged');
+  assert.deepEqual(rec.sessions.filter((s) => s.role === 'builder').map((s) => [s.brief, s.continue, s.model]), [['build', false, 'claude-test'], ['build', true, 'claude-test']]);
+});
+
+test('attribution: usageEntry extras cannot override role, id or counts', async () => {
+  const FX = await import(path.join(SK, 'core', 'scripts', 'factory.mjs'));
+  const e = FX.usageEntry('builder', { sessionId: 'sess-9', usage: { in: 1, out: 2, cache_create: 3, cache_read: 4 }, turns: 2 }, { role: 'author', id: 'x', in: 99, brief: 'ci_fix' });
+  assert.deepEqual([e.role, e.id, e.in, e.brief], ['builder', 'sess-9', 1, 'ci_fix']);
+});
+
+test('attribution: deliver init stores criteria_count per queued feature; a merged record carries it; a legacy feature has null', () => {
+  const rows = (n) => Array.from({ length: n }, (_, i) => `| AC-${i + 1} | Given a When b Then c${i} |`).join('\n');
+  const specN = (id, n) => `---\ntype: feature-spec\nid: ${id}\nopportunity: OPP-001\nstatus: ready\n---\n# ${id}\n\n## Acceptance criteria\n\n| ID | Criterion |\n|---|---|\n${rows(n)}\n`;
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': {} });
+  for (const [id, n] of [['FEATURE-001', 3], ['FEATURE-002', 5]]) fs.writeFileSync(path.join(e.work, `.product/features/${id}.md`), specN(id, n));
+  sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', 'specs'); sh(e.work, 'push', '-q', 'origin', 'main');
+  assert.equal(e.d('init', '--merge', '--note', 'go').code, 0);
+  const qp = path.join(e.work, '.delivery', 'queue.json');
+  const qf = JSON.parse(fs.readFileSync(qp, 'utf8'));
+  assert.deepEqual(qf.features.map((f) => f.criteria_count), [3, 5]);
+  delete qf.features[1].criteria_count; // a queue written before Phase 4
+  fs.writeFileSync(qp, JSON.stringify(qf));
+  for (const id of ['FEATURE-001', 'FEATURE-002']) { assert.equal(ship(e, id).json.result, 'passed'); assert.equal(e.d('merge', id).json.state, 'merged'); }
+  assert.deepEqual(records(e).map((r) => r.criteria_count), [3, null]);
+});
+
+test('models: the configured per-role models are recorded, each validated on its own; none configured is an empty object', () => {
+  const f = { id: 'F', state: 'merged' };
+  const build = (policy) => rr.buildRecord({ q: { policy }, f, run: 'r', project: 'p', skills: {} });
+  assert.deepEqual(build({ verification: { model: { builder: 'claude-opus-5', author: 'claude-haiku-5', evaluator: 'claude-sonnet-5[1m]' } } }).models, { builder: 'claude-opus-5', author: 'claude-haiku-5', evaluator: 'claude-sonnet-5[1m]' });
+  assert.deepEqual(build({ verification: { model: { builder: 'claude-opus-5', author: null, evaluator: '' } } }).models, { builder: 'claude-opus-5' });
+  for (const bad of ['../etc/passwd', 'a b', 'x;builder=y', 7, {}, ['a'], 'x'.repeat(81), '/Users/alice/k']) assert.deepEqual(build({ verification: { model: { builder: bad, author: 'claude-haiku-5' } } }).models, { author: 'claude-haiku-5' }, String(bad));
+  for (const none of [undefined, null, {}, { verification: null }, { verification: { model: 'x' } }, { verification: { model: [] } }]) assert.deepEqual(build(none).models, {});
+  assert.deepEqual(rr.buildRecord({ q: {}, f, run: 'r', project: 'p', skills: {} }).models, {});
+  assert.ok(!JSON.stringify(build({ verification: { model: { builder: '../etc/passwd' } } })).includes('passwd'));
 });

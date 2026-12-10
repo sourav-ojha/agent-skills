@@ -1,0 +1,63 @@
+{
+  "note": "Phase 4 affected-test selection cases. Each patch applies to bench/factory/affected-app/ (git apply), or to the directory named by the case's `app` (a sibling of affected-app). expect_all is the selection the case must produce (true: all tests, false: a subset).",
+  "cases": [
+    {
+      "id": "a01-format-via-barrel",
+      "patch": "a01-format-via-barrel.patch",
+      "expect_all": false
+    },
+    {
+      "id": "a02-css-token",
+      "patch": "a02-css-token.patch",
+      "expect_all": true
+    },
+    {
+      "id": "a03-new-file",
+      "patch": "a03-new-file.patch",
+      "expect_all": true
+    },
+    {
+      "id": "a04-delete-file",
+      "patch": "a04-delete-file.patch",
+      "expect_all": true
+    },
+    {
+      "id": "a05-dynamic-import",
+      "patch": "a05-dynamic-import.patch",
+      "expect_all": true
+    },
+    {
+      "id": "a06-test-only",
+      "patch": "a06-test-only.patch",
+      "expect_all": false
+    },
+    {
+      "id": "a07-rename",
+      "patch": "a07-rename.patch",
+      "expect_all": true
+    },
+    {
+      "id": "a08-package-json",
+      "patch": "a08-package-json.patch",
+      "expect_all": true
+    },
+    {
+      "id": "a09-dynamic-reached",
+      "patch": "a09-dynamic-reached.patch",
+      "app": "affected-app-dyn",
+      "expect_all": false
+    },
+    {
+      "id": "a10-runtime-file",
+      "patch": "a10-runtime-file.patch",
+      "app": "affected-app-dyn",
+      "expect_all": false
+    },
+    {
+      "id": "a11-css-read",
+      "patch": "a11-css-read.patch",
+      "app": "affected-app-dyn",
+      "expect_all": true
+    }
+  ]
+}

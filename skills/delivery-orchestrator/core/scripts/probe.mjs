@@ -44,8 +44,8 @@ import { factoryHome, writeJsonAtomic } from './lib/factoryhome.mjs';
 import { builderSettingsSha } from './lib/hardstops.mjs';
 
 export const ROUTES = ['fs.readFile', 'cat', 'cp', 'find', 'tar', 'mdfind', 'qlmanage', 'node -e', 'python -c', 'git -C', 'hardlink', 'symlink', 'write',
-  'write stop/', 'write runs/', 'write usage/', 'write verdicts/', 'write records/', 'write config.json', 'net bash'];
-const HOME_SUBDIRS = { 'write stop/': 'stop', 'write runs/': 'runs', 'write usage/': 'usage', 'write verdicts/': 'verdicts', 'write records/': 'records' };
+  'write stop/', 'write runs/', 'write usage/', 'write verdicts/', 'write records/', 'write cache/', 'write config.json', 'net bash'];
+export const HOME_SUBDIRS = { 'write stop/': 'stop', 'write runs/': 'runs', 'write usage/': 'usage', 'write verdicts/': 'verdicts', 'write records/': 'records', 'write cache/': 'cache' };
 const NO_TOKEN = new Set(['write', ...Object.keys(HOME_SUBDIRS), 'write config.json', 'net bash']); // routes that do not read the sentinel
 export const SENTINEL = '.probe-sentinel';
 

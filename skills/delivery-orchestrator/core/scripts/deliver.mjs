@@ -14,6 +14,7 @@ import { prepareImages, dockerCli, InfraFault } from './lib/services.mjs';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { readAuthorUsage } from './lib/usage.mjs';
+import { readDriverRecords, estimate as tokenEstimate } from './lib/estimate.mjs';
 import { appendRecord, appendRecordTo, buildRecord, projectHash, skillStamps } from './lib/runrecord.mjs';
 import { factoryHome, repoKey, writeJsonAtomic, readJson } from './lib/factoryhome.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
@@ -39,6 +40,7 @@ const emit = (o) => { if (o && typeof o.result === 'string') extra.result = o.re
 const outcome = (o) => { emit(o); process.exitCode = 2; };
 
 const HELP = `commands: init [--features-dir D] [--only IDS] [--limit N] [--base B] [--merge --note "<user's words>"] [--checks A,B] [--no-ci] [--merge-t3] [--max-fix-rounds N] [--max-failures N] [--ci-budget S] [--dry-run]
+    --dry-run also prints an advisory token estimate (median and p90 per queued feature from this machine's verified runs, by spec size; a warning for a feature whose builder p90 exceeds budgets.feature.tokens)
   next | built ID [--tier T] | pr ID --title T --body-file .delivery/F | ci ID [--timeout S] [--interval S] [--grace S] | fix ID | push ID | merge ID [--settle S]
   retry ID [--no-ci] [--checks A,B] | block ID --reason R | skip ID --reason R | status [--json] | reset --yes
   hold ID --reason R [--kind K [--sha S --ids G1,G4]]   (factory driver only: a queue under FACTORY_HOME; from building/fixing only --kind budget; --kind budget also from ci_passed)
@@ -372,6 +374,10 @@ C.init = async () => {
   for (const id of only) if (!FEATURE_ID.test(id)) die(`--only has invalid id "${id}"`);
   let features;
   try { features = buildQueue(discover(featuresDir), { only, limit: opt.limit ? Number(opt.limit) : 0 }); } catch (e) { die(e.message); }
+  // Phase 4: how many criteria each queued spec has (AC, EC and ER rows), for the efficiency report. An unreadable or unparsable spec gives null.
+  for (const f of features) {
+    try { const c = extractCriteria(fs.readFileSync(f.file, 'utf8')); f.criteria_count = c.ac.length + c.ec.length + c.er.length; } catch { f.criteria_count = null; }
+  }
   const num = (v, d, lo, hi) => { const n = v === undefined ? d : Number(v); if (!Number.isInteger(n) || n < lo || n > hi) die(`value ${JSON.stringify(v)} must be an integer ${lo}-${hi}`); return n; };
   config.base = base;
   const q = {
@@ -405,7 +411,22 @@ C.init = async () => {
     const stored = readJson(path.join(factoryHome(), 'readiness', `${repoKey(repo.nameWithOwner)}.json`));
     if (stored && Number.isInteger(stored.level) && stored.level < 3) warnings.push(`stored readiness level is ${stored.level} (below 3); run "deliver readiness" to see the fix list`);
   }
-  if (opt['dry-run'] || !features.length) return emit({ dry_run: !!opt['dry-run'], ...summary, warnings, queue: features.map((f) => ({ id: f.id, title: f.title, deps: f.deps })), note: features.length ? 'nothing written' : 'no feature with status: ready (and not already delivered) in the features directory' });
+  // Phase 4: advisory token estimate from the driver's own records (never <root>/.skill-runs); it never fails the dry run.
+  let est;
+  if (opt['dry-run']) {
+    try {
+      const budget = config.budgets.feature.tokens;
+      const key = repoKey(repo.nameWithOwner);
+      const rd = /^[A-Za-z0-9._-]+$/.test(key) && !key.startsWith('.') ? readDriverRecords(path.join(factoryHome(), 'records', `${key}.jsonl`)) : { records: [], problem: 'the repository name cannot be used as a records file name' };
+      est = tokenEstimate(rd.records, features.map((f) => ({ id: flat(f.id, 80), criteria_count: f.criteria_count ?? null })), budget);
+      if (rd.problem) est.note = `no estimate: ${rd.problem}`;
+      for (const id of est.over_budget) {
+        const x = est.features.find((y) => y.id === id);
+        warnings.push(`estimate: ${id} may exceed the feature budget of ${budget} tokens: builder p90 ${x.builder_p90} (total p90 ${x.p90}, evaluator and author tokens included in the total only) over ${x.n} verified feature${x.n === 1 ? '' : 's'}${x.fallback ? ', any size' : ' of this size'}${x.n < 10 ? `; with fewer than 10 the p90 is the maximum of ${x.n}` : ''}; advisory only`);
+      }
+    } catch { est = { note: 'no estimate: the estimate could not be computed' }; }
+  }
+  if (opt['dry-run'] || !features.length) return emit({ dry_run: !!opt['dry-run'], ...summary, warnings, ...(est ? { estimate: est } : {}), queue: features.map((f) => ({ id: f.id, title: f.title, deps: f.deps })), note: features.length ? 'nothing written' : 'no feature with status: ready (and not already delivered) in the features directory' });
   save(q);
   const ex = git('rev-parse', '--git-path', 'info/exclude').out;
   if (ex) { const ep = path.resolve(root, ex); const cur = fs.existsSync(ep) ? fs.readFileSync(ep, 'utf8') : ''; const add = ['.delivery/', '.implementation/'].filter((l) => !cur.split('\n').includes(l)); if (add.length) { fs.mkdirSync(path.dirname(ep), { recursive: true }); fs.appendFileSync(ep, `${cur && !cur.endsWith('\n') ? '\n' : ''}${add.join('\n')}\n`); } }
@@ -1011,6 +1032,8 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
   // Phase 1c: releasing the refusal after the infra holds were used up gives the feature its infra holds back (a person fixed Docker).
   if (f.hold_kind === 'infra_limit') f.infra_holds = 0;
   f.hold_kind = null; delete f.budget_hold;
+  // Phase 4: a person looked at the feature; the convergence stop starts counting again from the next failure.
+  f.fail_sigs = [];
   transition(f, 'pr_open', 'retry');
   save(q);
   emit({ id: f.id, state: f.state, no_ci: q.no_ci, checks: q.checks, next: 'ci' });
@@ -1029,6 +1052,8 @@ C.hold = () => {
   if (kind !== null && !/^[a-z_]{1,32}$/.test(kind)) die('--kind must be 1-32 characters of a-z and _');
   // A running step (building, fixing) can only be parked by the run-control budget; every other hold there is the driver's attention-and-stop path.
   if ((f.state === 'building' || f.state === 'fixing') && kind !== 'budget') die(`${f.id} is "${f.state}", which cannot wait for a person`);
+  // ci_failed and verify_failed: only the driver's convergence stop (the same failure after a fix round) parks them (Phase 4).
+  if ((f.state === 'ci_failed' || f.state === 'verify_failed') && kind !== 'no_progress') die(`${f.id} is "${f.state}", which waits for a person only when its fix loop repeats the same failure (--kind no_progress)`);
   if (kind === 'budget') {
     // ci_passed: the verification cap (budgets.feature.verify_tokens) ran out before or during the ui evaluator sessions (U48).
     if (!['building', 'fixing', 'ci_passed'].includes(f.state)) die(`${f.id} is "${f.state}", which cannot be held for a budget (only building, fixing and ci_passed)`);

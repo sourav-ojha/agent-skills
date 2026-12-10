@@ -68,7 +68,7 @@ Every key is optional. An unknown key or a wrong type is an error, so a typo can
 | `checks.allow_without_ci` (sensitive) | Allow merging on local evidence when no CI check exists. Without CI there is no independent check on the change. Leave off unless the project truly has no CI. | true or false | `false` |
 | `local_checks` (sensitive) | Commands the orchestrator runs itself before a PR is opened. Each is a name, an argument list and a timeout of 1-3600 seconds (default 900). They run as you, outside the sandbox, so read them like a CI script. factory run: must be empty; run them in CI instead. | a list of { name, command, timeout_s } | `[]` |
 | `limits.max_fix_rounds` | CI fix rounds allowed per feature. After this many failed fix attempts the feature is held for a person. | an integer, 0 to 5 | `2` |
-| `limits.max_failures` | Blocked features in a row before the run stops. Stops a run that keeps failing from burning more budget. | an integer, 1 to 10 | `2` |
+| `limits.max_failures` | Blocked features in a row before the run stops (a convergence hold, `hold_kind: no_progress`, counts as blocked here). Stops a run that keeps failing from burning more budget. | an integer, 1 to 10 | `2` |
 | `limits.ci_budget_s` | Total seconds to wait for CI per feature. A feature whose CI does not finish in this time is held. | an integer, 1 to 86400 | `1800` |
 
 **app**
@@ -144,6 +144,8 @@ All optional. `readiness` absent (`null`) means the project has not opted in to 
 ## Verification keys: `verification`
 
 Optional object; absent means `required: false`. Unknown keys inside it are errors.
+
+`verification.model.<role>` is the model-routing switch: the model each role (builder, author, evaluator) runs on, which `si runs-factory` reports as the run's route string. Compare a route against the current one with `node bench/factory/cost.mjs routes` (see `bench/factory/README.md`, "Comparing model routes") and ship it only when it is picked. The implementer's own `reasoning|standard|fast` tiers are not set here: they live in `skills/implementer/core/config.default.json` (Claude Code aliases `opus`, `sonnet`, `haiku`).
 
 `factory run` additionally refuses unless, on `origin/<base>`: `verification.required` is `true`; `readiness.min_level` is `4`; `local_checks` is `[]` (they would run outside the untrusted-code sandbox: run them in CI); `checks.required` does not name `factory/verified`; and `github.host` is the origin host. It merges only with `merge.mode: "squash"`. Verification also needs `app.start`, `app.base_url` with a port, and `app.ready` (a `ready.url` must use the same port). The app gets `HOST=127.0.0.1` and `PORT=<port>` and must listen on 127.0.0.1: a `localhost` base URL is contacted as 127.0.0.1. Full list: [factory-driver.md](factory-driver.md#refusals-at-start-factory-run).
 

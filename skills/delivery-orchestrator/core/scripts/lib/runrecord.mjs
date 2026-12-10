@@ -5,11 +5,59 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { tokensOf } from './usage.mjs';
+import { BRIEFS } from './driver.mjs';
+import { SCEN_ID } from './scenarios.mjs';
 
 // The hash skill-insights computes from a transcript folder name (the project path with non-alphanumerics as "-").
 export const projectHash = (absPath) => crypto.createHash('sha1').update(String(absPath).replace(/[^A-Za-z0-9]/g, '-')).digest('hex').slice(0, 6);
 
-// metadata.version from SKILL.md frontmatter, plus a sha256 prefix of the file (the version string alone does not change between edits).
+// The code a stamp covers besides SKILL.md: the regular files under core/ and references/, as sorted "path NUL sha256" lines.
+// Left out: directories named node_modules, .git, tests, test, __tests__; *.test.* / *.spec.* files; .DS_Store; symlinks (never
+// followed) and anything that is not a regular file. A file over STAMP_FILE_MAX is entered by path and size only; at most
+// STAMP_MAX_FILES files are read (the rest by path only). Paths use "/" and are sorted by code unit, so the digest does not depend on
+// the file system's listing order or the checkout location.
+const STAMP_TREES = ['core', 'references'];
+const STAMP_SKIP_DIRS = new Set(['node_modules', '.git', 'tests', 'test', '__tests__']);
+const STAMP_SKIP_FILE = /(?:^\.DS_Store$|\.(?:test|spec)\.[cm]?[jt]sx?$)/;
+const STAMP_FILE_MAX = 4 * 1024 * 1024;
+const STAMP_MAX_FILES = 5000;
+const STAMP_MAX_DEPTH = 12;
+export function treeDigest(skillDir) {
+  const files = [];
+  const walk = (abs, rel, depth) => {
+    if (depth > STAMP_MAX_DEPTH) return;
+    let ents;
+    try { ents = fs.readdirSync(abs, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) { if (!STAMP_SKIP_DIRS.has(e.name)) walk(path.join(abs, e.name), r, depth + 1); } else if (e.isFile() && !STAMP_SKIP_FILE.test(e.name)) files.push(r);
+    }
+  };
+  for (const t of STAMP_TREES) {
+    const abs = path.join(skillDir, t);
+    try { const st = fs.lstatSync(abs); if (!st.isDirectory()) continue; } catch { continue; }
+    walk(abs, t, 0);
+  }
+  files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const h = crypto.createHash('sha256');
+  files.forEach((rel, i) => {
+    let entry = 'unreadable';
+    try {
+      const abs = path.join(skillDir, ...rel.split('/'));
+      const st = fs.lstatSync(abs);
+      if (!st.isFile()) entry = 'not-a-file';
+      else if (i >= STAMP_MAX_FILES || st.size > STAMP_FILE_MAX) entry = `size:${st.size}`;
+      else entry = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+    } catch { /* stays 'unreadable' */ }
+    h.update(`${rel}\u0000${entry}\n`);
+  });
+  return h.digest('hex');
+}
+
+// metadata.version from SKILL.md frontmatter, plus a sha256 prefix over SKILL.md AND the code tree (treeDigest): a change to core/ or
+// references/ gives a new stamp even when SKILL.md is untouched (the version string alone does not change between edits). The stored
+// shape is unchanged: {version, sha} with a 12-hex sha. Stamps written before this change hashed SKILL.md only; they still differ.
 export function skillStamp(skillDir) {
   const text = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
   const fm = text.replace(/\r\n/g, '\n').match(/^---\n([\s\S]*?)\n---\n/);
@@ -23,7 +71,8 @@ export function skillStamp(skillDir) {
       if (m) { version = m[1].slice(0, 40); break; }
     }
   }
-  return { version, sha: crypto.createHash('sha256').update(text).digest('hex').slice(0, 12) };
+  const sha = crypto.createHash('sha256').update('skill-stamp v2\n').update(text).update('\u0000').update(treeDigest(skillDir)).digest('hex').slice(0, 12);
+  return { version, sha };
 }
 
 // delivery-orchestrator and implementer stamps; a skill that cannot be found or read is left out.
@@ -90,6 +139,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const CRIT = /^(AC|EC|ER)-[1-9]\d{0,3}$/;
 const GID = /^G[1-7]$/;
 const SESSION_ID = /^[A-Za-z0-9-]{1,128}$/;
+const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
 const ROLES = ['builder', 'author', 'evaluator'];
 const idList = (v, re, max) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && re.test(x)))].sort().slice(0, max) : []);
 // U32: a ui verification can add 40 sessions, so a record keeps up to 1000.
@@ -97,7 +147,21 @@ const MAX_SESSIONS = 1000;
 const session = (s) => (s && typeof s === 'object' && ROLES.includes(s.role) ? {
   role: s.role, id: typeof s.id === 'string' && SESSION_ID.test(s.id) ? s.id : null,
   in: count(s.in), out: count(s.out), cache_create: count(s.cache_create), cache_read: count(s.cache_read), turns: count(s.turns),
+  // Phase 4 attribution: each field is checked on its own; one that fails is dropped and the session stays.
+  ...(s.role === 'builder' && typeof s.brief === 'string' && BRIEFS.includes(s.brief) ? { brief: s.brief } : {}),
+  ...(s.role === 'builder' && typeof s.continue === 'boolean' ? { continue: s.continue } : {}),
+  ...(typeof s.model === 'string' && MODEL.test(s.model) ? { model: s.model } : {}),
+  ...(s.role === 'evaluator' && typeof s.scenario === 'string' && SCEN_ID.test(s.scenario) ? { scenario: s.scenario } : {}),
 } : null);
+// The CONFIGURED per-role models (verification.model.builder|author|evaluator of the run's policy), each kept only when it passes the
+// MODEL pattern. It is what the run was told to use, not what a session reported (fallback_model, a missing evaluator session or a CLI
+// default would change that), so it is the route a comparison can rely on. {} when nothing valid is configured.
+export function configuredModels(q) {
+  const m = q && typeof q === 'object' ? q.policy?.verification?.model : null;
+  const out = {};
+  if (m && typeof m === 'object' && !Array.isArray(m)) for (const role of ROLES) { const v = Object.hasOwn(m, role) ? m[role] : null; if (typeof v === 'string' && MODEL.test(v)) out[role] = v; }
+  return out;
+}
 export function verificationFields(f, author = null) {
   return {
     verify_runs: count(f.verify_runs), verify_ms: count(f.verify_ms),
@@ -159,7 +223,7 @@ export function buildRecord({ q, f, run, project, skills, now = Date.now(), auth
     ts_start: f.ts_start ?? null, ts_end: new Date(now).toISOString(), wall_ms: Number.isFinite(start) ? Math.max(0, now - start) : null,
     fix_rounds: f.fix_rounds ?? 0, ci_runs: f.ci_runs ?? 0, ci_wait_ms: f.ci_wait_ms ?? 0,
     pr: f.pr?.number ?? null, base_sha: f.base_sha ?? null, merge_sha: f.merged_sha ?? null,
-    readiness_level: q.readiness_level ?? null, skills, project,
+    readiness_level: q.readiness_level ?? null, criteria_count: Number.isInteger(f.criteria_count) && f.criteria_count >= 0 && f.criteria_count <= 1000 ? f.criteria_count : null, skills, project, models: configuredModels(q),
     ...verificationFields(f, author), ...usageFields(f),
   };
 }

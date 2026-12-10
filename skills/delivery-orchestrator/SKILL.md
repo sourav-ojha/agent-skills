@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs git, the GitHub CLI (gh, logged in), Node.js 20+ and the implementer skill. Merges only what the user authorised in the run.
 argument-hint: "[--features-dir D] [--only FEATURE-001,FEATURE-002] [--limit N] [--merge] [--checks NAME] [--no-ci] [--merge-t3] [--dry-run]"
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
   category: engineering
 ---
 

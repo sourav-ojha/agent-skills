@@ -2,6 +2,7 @@
 // docs/factory/specs/phase-1-verification-gate.md, as amended by phase-2-run-control.md P2.4 (interrupted is not crashed). The caller (factory.mjs) executes the returned action and feeds the step's
 // result back in. The feature passed in is in the state the queue holds when the decision is made, i.e. after `deliver` (or the
 // driver) applied the last step's own transition. Anything unknown (state, result, fact, limit) holds: fail closed.
+import crypto from 'node:crypto';
 import { TRANSITIONS, ACTIVE, overrideValid } from './queue.mjs';
 
 export const ACTIONS = Object.freeze(['next', 'build', 'built', 'pr', 'ci', 'fix_ci', 'verify', 'verified', 'fix_verify', 'push', 'merge', 'block', 'hold', 'stop', 'interrupt']);
@@ -55,11 +56,83 @@ const verifyOrRefuse = (f) => {
   return { do: 'verify' };
 };
 
-// Can the driver's `hold` action park this state in awaiting_human? On a state that cannot (queued, built, ci_failed,
-// verify_failed, and building/fixing) the caller writes the attention entry and stops the run, leaving the state.
-// building and fixing have the edge only for a run-control budget hold, which is not a driver `hold` action.
+// Can the driver's `hold` action of this kind park this state in awaiting_human? On a state that cannot (queued, built, and
+// building/fixing) the caller writes the attention entry and stops the run, leaving the state. building and fixing have the edge
+// only for a run-control budget hold, which is not a driver `hold` action; ci_failed and verify_failed only for the convergence
+// stop (kind no_progress, Phase 4): `deliver hold` refuses every other kind there too.
 const BUDGET_ONLY = new Set(['building', 'fixing']);
-export const canHold = (state) => knownState(state) && !BUDGET_ONLY.has(state) && TRANSITIONS[state].includes('awaiting_human');
+const NO_PROGRESS_ONLY = new Set(['ci_failed', 'verify_failed']);
+export const NO_PROGRESS = 'no_progress';
+export const canHold = (state, kind) => knownState(state) && !BUDGET_ONLY.has(state) && TRANSITIONS[state].includes('awaiting_human')
+  && (!NO_PROGRESS_ONLY.has(state) || kind === NO_PROGRESS);
+
+// Convergence stop (Phase 4, Ruling 8). A failure signature is a hash of driver-owned data only: the cleaned names of the failing CI
+// checks, or `<scenario id>:<family word or status>` of a failed verdict. The driver records failEntry() = { sig, round: f.fix_rounds,
+// items, hidden } at each CI failure and failed verdict (f.fail_sigs, at most FAIL_SIGS_KEPT); the last two equal with a fix round
+// between them means the round changed nothing, and the feature is held (no_progress) instead of getting another round. Nothing from
+// scenario text, agent output or CI logs is ever an item. CI check names come from the PR's workflow files, which the builder can
+// edit: `sig` covers every cleaned name, but only names on a strict allow-list (SAFE_NAME: no markup, no URL) are stored in `items`
+// and shown in the hold reason and the attention row; the rest are counted in `hidden`.
+export const FAIL_SIGS_KEPT = 4;
+const MAX_ITEMS = 20; // shown
+const MAX_HASHED = 200; // hashed: sorted and de-duplicated first, so the same failures always hash the same
+export const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._,\/()+#@-]{0,79}$/;
+const VERIFY_ITEM = /^S-\d{1,4}:[a-z]{1,16}$/;
+// Not shown either: a bare www. host (autolinked by GFM) and anything that looks like a credential (a known token prefix, or a run of
+// 24+ word characters mixing letters and digits).
+const SECRETISH = /(?:^|[^A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA)|(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{24,}/;
+const showable = (kind, x) => typeof x === 'string' && (kind === 'verify' ? VERIFY_ITEM.test(x) : SAFE_NAME.test(x) && !/www\./i.test(x) && !SECRETISH.test(x));
+const SIG = /^(ci|verify):[0-9a-f]{16}$/;
+const SCEN = /^S-\d{1,4}$/; // scenarios.mjs SCEN_ID
+const FAMILY = /^[a-z]{1,16}$/; // a fixed family word (CLI_FAMILIES, UI_FAMILIES); anything else falls back to the status word
+const UNSAFE = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]+', 'g');
+const cleanItem = (s, n = 80) => String(s).replace(UNSAFE, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
+const uniqSorted = (items) => [...new Set(items)].sort();
+export const failSig = (kind, items) => `${kind}:${crypto.createHash('sha256').update(JSON.stringify(uniqSorted(items))).digest('hex').slice(0, 16)}`;
+// The failing CI check names, cleaned (control and bidi characters), sorted and de-duplicated, at most MAX_HASHED: the hash input.
+export const ciItems = (names) => uniqSorted((Array.isArray(names) ? names : []).filter((n) => typeof n === 'string').map((n) => cleanItem(n, 200)).filter(Boolean)).slice(0, MAX_HASHED);
+// The fail_sigs entry for one failure: the signature over every item; only showable items are kept (at most MAX_ITEMS), the rest
+// counted. No items (no check name reported): sig null, which never matches.
+export function failEntry(kind, items, round) {
+  const all = uniqSorted((Array.isArray(items) ? items : []).filter((x) => typeof x === 'string')).slice(0, MAX_HASHED);
+  const shown = all.filter((x) => showable(kind, x)).slice(0, MAX_ITEMS);
+  return { sig: all.length ? failSig(kind, all) : null, round, items: shown, hidden: all.length - shown.length };
+}
+// What the hold reason and the attention row say: the shown items (checked against the allow-list again: the queue may have been
+// edited), then `+N other check(s)` or `+N other scenario(s)` for the rest.
+export function itemsText(kind, items, hidden) {
+  const list = Array.isArray(items) ? items : [];
+  const shown = list.filter((x) => showable(kind, x)).slice(0, MAX_ITEMS);
+  const n = (isCount(hidden) ? hidden : 0) + (list.length - shown.length);
+  const parts = [...shown, ...(n > 0 ? [`+${n} other ${kind === 'verify' ? 'scenario(s)' : 'check(s)'}`] : [])];
+  return parts.join(', ') || '(not recorded)';
+}
+// `<id>:<family|fail|blocked|flaky>` for each non-passing result with a well-formed scenario id; families: { id: word } or null.
+export function verifyItems(results, families) {
+  const fam = families && typeof families === 'object' && !Array.isArray(families) ? families : null;
+  const out = [];
+  for (const r of Array.isArray(results) ? results : []) {
+    if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !SCEN.test(r.id)) continue;
+    if (r.status === 'pass' && r.flaky !== true) continue;
+    // Flaky (the two runs disagreed, verify.mjs) is its own item: a fix that turns a steady failure into a flaky one is progress.
+    const w = r.flaky === true ? 'flaky' : fam && Object.hasOwn(fam, r.id) && typeof fam[r.id] === 'string' && FAMILY.test(fam[r.id]) ? fam[r.id]
+      : r.status === 'blocked' ? 'blocked' : 'fail';
+    out.push(`${r.id}:${w}`);
+  }
+  return uniqSorted(out).slice(0, MAX_ITEMS);
+}
+const sigEntry = (e) => e !== null && typeof e === 'object' && !Array.isArray(e) && own(e, 'sig') && own(e, 'round') && typeof e.sig === 'string' && SIG.test(e.sig) && isCount(e.round);
+// The last two recorded failures, when they have the same signature (of `kind` when given) and a fix round ran between them.
+// Anything malformed is false (never a throw): fail_sigs may come from a hand-edited or older state file.
+export function converged(f, kind) {
+  try {
+    const s = f !== null && typeof f === 'object' && own(f, 'fail_sigs') ? f.fail_sigs : null;
+    if (!Array.isArray(s) || s.length < 2) return false;
+    const prev = s[s.length - 2]; const last = s[s.length - 1];
+    if (!sigEntry(prev) || !sigEntry(last) || prev.sig !== last.sig || !(last.round > prev.round)) return false;
+    return kind === undefined || last.sig.startsWith(`${kind}:`);
+  } catch { return false; }
+}
 
 // The fix brief of a `fixing` feature, from the state it was in before its last "fixing" history entry.
 export function fixKind(f) {
@@ -114,6 +187,14 @@ function fixOrBlock(f, run, what) {
   const left = roundsLeft(f, run);
   if (left === null) return hold('limits', 'fix-round limit or counter unknown: not starting a fix round');
   if (!left) return block(`${what} still failing after ${f.fix_rounds} fix round(s)`);
+  const kind = what === 'CI' ? 'ci' : 'verify';
+  if (converged(f, kind)) {
+    const last = f.fail_sigs[f.fail_sigs.length - 1];
+    const list = Array.isArray(last.items) ? last.items : [];
+    const items = list.filter((x) => showable(kind, x)).slice(0, MAX_ITEMS);
+    const hidden = (isCount(last.hidden) ? last.hidden : 0) + (list.length - items.length);
+    return hold(NO_PROGRESS, `${what} failed the same way after fix round ${last.round}: ${itemsText(kind, items, hidden)}; a person looks at it`, { of: kind, items, hidden });
+  }
   return what === 'CI' ? { do: 'fix_ci', brief: 'ci_fix' } : { do: 'fix_verify', brief: 'symptom_fix' };
 }
 

@@ -25,7 +25,7 @@ import { FEATURE_ID, ACTIVE, transition, frontmatter, discover, buildQueue, runS
 import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/criteria.mjs';
 import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve, newCanary, checkRepoKey, scenariosHash, SCEN_ID } from './lib/scenarios.mjs';
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
-import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
+import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull, NO_PROGRESS, FAIL_SIGS_KEPT, failEntry, itemsText, ciItems, verifyItems } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
 import { startupSweep, dockerCli, InfraFault, homeTag, LABEL as RUN_LABEL } from './lib/services.mjs';
 import { verifyFeature, scanSurvivors, survivorPids, verdictBrief, postVerified, verifiable, DOCKER_UNREACHABLE } from './lib/verify.mjs';
@@ -48,6 +48,7 @@ import { readRun, updateRun, RunStateError } from './lib/runstate.mjs';
 import { notify } from './lib/notify.mjs';
 import { lintProfile } from './lib/adoptprofile.mjs';
 import { PROFILE_PATH, PROFILE_MAX_BYTES } from './lib/adoptcheck.mjs';
+import { loadOrBuildRepoMap, serialiseMap } from './lib/repomap.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
 export const DELIVER = path.join(path.dirname(SELF), 'deliver.mjs');
@@ -361,9 +362,9 @@ export function parseAuthorReply(text) {
   return o.scenarios;
 }
 
-function usageEntry(role, r) {
+export function usageEntry(role, r, extra = {}) {
   const cost = r?.costUsd;
-  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null };
+  return { ...extra, role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null, model: r?.init?.model ?? null };
 }
 
 // ---- budgets ----------------------------------------------------------------------------------------------------------------------
@@ -633,7 +634,7 @@ async function authorOnce(ctx, spec, bc, extra) {
   if (r) {
     const u = usageEntry('author', r);
     recordUsage(ctx, u);
-    try { appendAuthorUsage(ctx.fh, ctx.key, { at: new Date(ctx.deps.clock.now()).toISOString(), feature: spec.id, in: u.in, out: u.out, cache_create: u.cache_create, cache_read: u.cache_read, turns: u.turns }); } catch { /* the daily store above has it; the per-feature count is best effort */ }
+    try { appendAuthorUsage(ctx.fh, ctx.key, { at: new Date(ctx.deps.clock.now()).toISOString(), feature: spec.id, id: u.id, in: u.in, out: u.out, cache_create: u.cache_create, cache_read: u.cache_read, turns: u.turns }); } catch { /* the daily store above has it; the per-feature count is best effort */ }
   }
   const s = sessionResult(r, { status: 'done' });
   if (s.kind !== 'done') return { status: 'error', kind: s.kind, limit: s.limit, resetAt: s.resetAt, usage: usageEntry('author', r) };
@@ -885,7 +886,9 @@ function deliverWatch(ctx, ...args) {
 }
 // The terminal line, the event log row (jsonl) and, unless `row` is false (the caller adds its own), a row in the current view
 // (attention/<key>.md) for a feature that needs a person. The row text is fixed per (state, kind): no feature title, branch, question
-// or reason. A row with a `state` is resolved when the feature leaves that state (reconcileAttention).
+// or reason; the one addition is the convergence stop's items: scenario ids with family words, and failing CI check names, which the
+// builder can choose (workflow files), so only names on driver.mjs SAFE_NAME are shown and the rest are counted. Every text cell is
+// escaped when rendered (attention.mjs cell). A row with a `state` is resolved when the feature leaves that state (reconcileAttention).
 const ALIVE_FIX = 'stop them (see FACTORY_HOME/work and FACTORY_HOME/tmp), then run again';
 const WHAT = {
   blocked: 'feature blocked: its work is on the branch or in a stash',
@@ -897,7 +900,7 @@ const WHAT = {
   hold_failed: 'the feature could not be parked for a person',
   error: 'a step failed: a person looks at it',
 };
-function attentionRow(ctx, id, state, kind) {
+function attentionRow(ctx, id, state, kind, np = null) {
   const k = state === 'blocked' ? 'blocked' : (/^[a-z_]{1,32}$/.test(String(kind)) ? kind : 'other');
   const base = `DELIVER_QUEUE=${ctx.queueFile} node ${DELIVER}`;
   const dir = ctx.D ? ` --dir ${ctx.D}` : '';
@@ -906,11 +909,15 @@ function attentionRow(ctx, id, state, kind) {
   else if (k === 'antigaming') run = `${base} retry ${id} --note "<why>"${dir}`;
   else if (k === 'ci_unconfirmed') run = `${base} retry ${id} --checks "<test check>"${dir}`;
   else if (k === 'leftovers') run = ALIVE_FIX;
-  const what = WHAT[k] || (state === 'awaiting_human' ? `held for a person (${k})` : `needs a person (${k})`);
+  else if (k === NO_PROGRESS && state === 'awaiting_human') run = `${base} retry ${id}${dir}`;
+  let what = WHAT[k] || (state === 'awaiting_human' ? `held for a person (${k})` : `needs a person (${k})`);
+  // The convergence stop names what kept failing: allow-listed check names or scenario ids with family words, checked again by
+  // itemsText, and a count of the rest.
+  if (k === NO_PROGRESS && np) what = clean(`the fix loop failed the same way after a fix round (${itemsText(np.of === 'verify' ? 'verify' : 'ci', np.items, np.hidden)}): a person looks at it`, 300);
   const severity = ['blocked', 'antigaming', 'leftovers', 'resume_loop'].includes(k) ? 'high' : 'medium';
   return { id, kind: k, severity, what, run, state };
 }
-function attention(ctx, id, state, kind, { row = true } = {}) {
+function attention(ctx, id, state, kind, { row = true, np = null } = {}) {
   const once = `${id}\u0000${state}`;
   if ((ctx.attended ||= new Set()).has(once)) return;
   ctx.attended.add(once);
@@ -920,7 +927,7 @@ function attention(ctx, id, state, kind, { row = true } = {}) {
     const dir = privateDir(path.join(ctx.fh, 'attention'));
     fs.appendFileSync(path.join(dir, `${ctx.key}.jsonl`), `${JSON.stringify({ at: new Date().toISOString(), feature: id, state, kind: kind || null })}\n`, { mode: 0o600 });
   } catch { /* the terminal line is the record of last resort */ }
-  if (row) { try { addAttention(ctx.fh, ctx.key, attentionRow(ctx, id, state, kind)); } catch { /* the jsonl row and the terminal line remain */ } }
+  if (row) { try { addAttention(ctx.fh, ctx.key, attentionRow(ctx, id, state, kind, np)); } catch { /* the jsonl row and the terminal line remain */ } }
 }
 // Rows that follow a feature's state go when it leaves that state (a person retried or skipped it). At the start of a run the rows of
 // the earlier stop (stopped, usage limit, day budget, leftovers, a failed WIP commit, ...) go too: the run re-adds what still holds.
@@ -1110,8 +1117,12 @@ export function briefFor(ctx, f, act) {
   if (act.continue) b.prompt = `${b.prompt}\n${renderPrompt('continue-brief', { FEATURE_ID: f.id, STEP: STEP_OF[f.state] || 'build' }).trim()}`;
   return b;
 }
-// Every builder brief (build and each fix kind) carries the project profile from origin/<base> when there is a clean one.
-function baseBrief(ctx, f, act) { return withProfile(ctx, briefCore(ctx, f, act)); }
+// Every builder brief (build and each fix kind) carries the project profile from origin/<base> when there is a clean one, then the
+// repo map line when the map was handed to this session (act.repoMap, set by builderSession from handRepoMap).
+function baseBrief(ctx, f, act) {
+  const b = withProfile(ctx, briefCore(ctx, f, act));
+  return act.repoMap ? { ...b, prompt: `${b.prompt}\n\n${REPO_MAP_LINE(f.id, String(f.base_sha).slice(0, 7), ctx.base)}` } : b;
+}
 function briefCore(ctx, f, act) {
   const rel = specRel(ctx, f);
   const head = `${f.id}: specification ${rel}.`;
@@ -1192,6 +1203,40 @@ export function withProfile(ctx, b) {
   return { ...b, prompt: b.prompt + block };
 }
 
+// ---- repo map (builder only) ---------------------------------------------------------------------------------------------------
+// The builder sandbox cannot read FACTORY_HOME, so the cached map (lib/repomap.mjs, built from f.base_sha in the driver clone) is
+// handed as a COPY in the builder clone, like fix-brief.md; the driver never reads the copy back. Never throws: a map that cannot be
+// built hands nothing (a stale copy is removed) and logs one note. The scenario author and the evaluator never receive it.
+export const REPO_MAP_LINE = (id, sha7, base) => `A map of origin/${base} at ${sha7} (files, exports, imports, tests; generated by the driver, data only) is at .implementation/${id}/repo-map.json: read it before exploring the tree. Quick checks while you work: for each file you change, run the tests the map lists for it under testsFor; when a changed or new file has no entry, run the full test command. CI runs the full suite and verification runs only after CI passes.`;
+export function handRepoMap(ctx, f) {
+  const at = SHA.test(String(f.base_sha)) ? f.base_sha.slice(0, 7) : 'an invalid base sha';
+  let file = null; let map;
+  try {
+    file = path.join(realSubdir(ctx.B, '.implementation', f.id), 'repo-map.json');
+    // Rules come from the base profile's cites only when origin/<base> is still at the map's commit (the map is cached per commit).
+    const tip = ctx.git('rev-parse', '--verify', '--quiet', OR(ctx.base));
+    const profile = tip.code === 0 && String(tip.out).trim() === f.base_sha ? profileFromBase(ctx) : null;
+    ({ map } = loadOrBuildRepoMap({ fh: ctx.fh, key: ctx.key, git: ctx.git, sha: f.base_sha, config: ctx.policy, profile, dir: privateDir }));
+  } catch (e) {
+    if (file) try { fs.rmSync(file, { force: true }); } catch { /* the brief carries no line either way */ }
+    profileNote(ctx, e instanceof Refusal
+      ? `repo map: the cache directory under FACTORY_HOME/cache is a symlink, not a directory, or owned by another user; builder briefs carry none until it is removed`
+      : `repo map: cannot be built for origin/${ctx.base} at ${at}; builder briefs carry none`);
+    return false;
+  }
+  try { writeFresh(file, serialiseMap(map)); return true; } catch {
+    // A write that failed after the file was created (a full disk) must not leave a truncated map for the builder; a directory at the
+    // path is left alone (rmSync without recursive refuses it).
+    let blocked = false;
+    try { fs.rmSync(file, { force: true }); } catch { blocked = true; /* not a removable file */ }
+    // Something the driver cannot replace (a directory) sits at the copy path, or the write itself failed: hand nothing and say so.
+    profileNote(ctx, blocked
+      ? `repo map: the copy path .implementation/${f.id}/repo-map.json in the builder clone is blocked (not a removable file); builder briefs carry none`
+      : `repo map: the copy .implementation/${f.id}/repo-map.json could not be written in the builder clone; builder briefs carry none`);
+    return false;
+  }
+}
+
 const UNSAFE = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]+', 'g');
 function clean(s, max) { return String(s ?? '').replace(UNSAFE, ' ').trim().slice(0, max); }
 // Task 9's symptom brief from the stored verdict (criterion IDs and one fixed sentence per line; nothing from the scenarios).
@@ -1231,7 +1276,7 @@ async function builderSession(ctx, f, act) {
   }
   if (act.brief === 'antigaming_fix') update(ctx, f.id, (x) => { x.ag_fix_attempts = (x.ag_fix_attempts ?? 0) + 1; });
   toBuilder(ctx, f);
-  const brief = briefFor(ctx, f, act);
+  const brief = briefFor(ctx, f, { ...act, repoMap: handRepoMap(ctx, f) });
   const dir = realSubdir(ctx.B, '.implementation', f.id);
   if (brief.file !== undefined) writeFresh(path.join(dir, 'fix-brief.md'), `${brief.file}\n`); else fs.rmSync(path.join(dir, 'fix-brief.md'), { force: true });
   privateDir(path.join(ctx.bRoot, 'run'));
@@ -1252,7 +1297,7 @@ async function builderSession(ctx, f, act) {
   } finally { if (pgid) try { ctx.lock.forgetGroup(pgid); } catch { /* kept: killed on the next start */ } }
   // A stopped session's group is gone; what it started outside the group (a setsid daemon, an app) goes too before the checks.
   if (r?.failure?.kind === 'stopped') await killLeftovers(ctx);
-  const entry = usageEntry('builder', r);
+  const entry = usageEntry('builder', r, { brief: act.brief, continue: act.continue === true });
   update(ctx, f.id, (x) => { (x.sessions ||= []).push(entry); });
   recordUsage(ctx, entry);
   // Before the leftover check: an interrupted session (or one that ended without a result) marks its step interrupted, so a
@@ -1362,6 +1407,13 @@ function stepPr(ctx, f) {
   const d = deliver(ctx, 'pr', f.id, '--title', title, '--body-file', file);
   return d.code === 0 ? { step: 'pr', kind: 'ok' } : { step: 'pr', kind: 'error' };
 }
+// Phase 4 convergence stop: one failure signature per CI failure or failed verdict, with the fix round it was seen at (driver.mjs
+// converged; failEntry keeps only allow-listed names). A malformed or oversized fail_sigs from an older or hand-edited state file is
+// trimmed here: only the last FAIL_SIGS_KEPT entries are kept.
+function recordFailure(x, kind, items) {
+  const prev = Array.isArray(x.fail_sigs) ? x.fail_sigs.slice(-(FAIL_SIGS_KEPT - 1)) : [];
+  x.fail_sigs = [...prev, failEntry(kind, items, x.fix_rounds)];
+}
 async function stepCi(ctx, f, act) {
   if (act.reopen && (f.state === 'ci_passed' || f.state === 'verified')) update(ctx, f.id, (x) => transition(x, 'pr_open', 'head moved or verdict stale: CI and verification again'));
   const d = await deliverWatch(ctx, 'ci', f.id, ...(ctx.deps.ciArgs || []));
@@ -1371,7 +1423,12 @@ async function stepCi(ctx, f, act) {
   if (d.code === 2) {
     const st = readQueue(ctx).features.find((x) => x.id === f.id).state;
     if (st === 'blocked') return null;
-    if (res === 'failed') { update(ctx, f.id, (x) => { x.ci_failing = (d.json.failing || []).map((c) => clean(c.name, 80)).slice(0, 20); }); return { step: 'ci', kind: 'failed' }; }
+    if (res === 'failed') {
+      // The signature covers every failing check, sorted before any cap (ci_failing keeps the first 20 for the fix brief).
+      const names = (d.json.failing || []).map((c) => clean(c.name, 80));
+      update(ctx, f.id, (x) => { x.ci_failing = names.slice(0, 20); recordFailure(x, 'ci', ciItems(names)); });
+      return { step: 'ci', kind: 'failed' };
+    }
     if (res === 'timeout' || res === 'unconfirmed') return { step: 'ci', kind: res };
   }
   return { step: 'ci', kind: 'error' };
@@ -1443,6 +1500,7 @@ async function stepVerify(ctx, f) {
       x.evidence_rejected = nOk(x.evidence_rejected) + reasons.filter((w) => EVIDENCE_FAULTS.has(w)).length;
     }
     if (ok) x.flaky_count = nOk(x.flaky_count) + (r.doc?.results || []).filter((y) => y.flaky === true).length;
+    if (ok && r.verdict === 'fail') recordFailure(x, 'verify', verifyItems(r.doc?.results, r.families ?? null));
   });
   logVerifyFaults(ctx, f.id, err, ux);
   if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
@@ -1873,13 +1931,14 @@ async function execute(ctx, q, f, act, last = null) {
       return d.code === 0 ? { cur: null } : { end: 2 };
     }
     case 'hold': {
-      if (f.state === 'awaiting_human') { attention(ctx, f.id, f.state, act.kind); return { cur: null }; }
-      if (!canHold(f.state)) { attention(ctx, f.id, f.state, act.kind); ctx.out(`stopped: ${f.id} needs a person (${act.kind})`); return { end: 2 }; }
+      const np = act.kind === NO_PROGRESS ? { of: act.of, items: act.items, hidden: act.hidden } : null;
+      if (f.state === 'awaiting_human') { attention(ctx, f.id, f.state, act.kind, { np }); return { cur: null }; }
+      if (!canHold(f.state, act.kind)) { attention(ctx, f.id, f.state, act.kind, { np }); ctx.out(`stopped: ${f.id} needs a person (${act.kind})`); return { end: 2 }; }
       const extra = act.kind === 'antigaming' && act.sha && act.ids?.length ? ['--sha', act.sha, '--ids', act.ids.join(',')] : [];
       const d = deliver(ctx, 'hold', f.id, '--reason', clean(act.reason || 'held for a person', 200), '--kind', /^[a-z_]{1,32}$/.test(String(act.kind)) ? act.kind : 'driver', ...extra);
       const held = (d.code === 2 || d.code === 0) && readQueue(ctx).features.find((x) => x.id === f.id)?.state === 'awaiting_human';
       if (!held) { attention(ctx, f.id, f.state, 'hold_failed'); ctx.out(`stopped: ${f.id} could not be parked (${act.kind})`); return { end: 2 }; }
-      attention(ctx, f.id, 'awaiting_human', act.kind);
+      attention(ctx, f.id, 'awaiting_human', act.kind, { np });
       // U52: the evaluator holds of this feature, across shas (the driver blocks at the second one).
       if (act.kind === 'evaluator') update(ctx, f.id, (x) => { x.evaluator_holds = nOk(x.evaluator_holds) + 1; });
       // Phase 1c: the infra holds of this feature (an infra fault's hold counts; a refusal at the cap does not).

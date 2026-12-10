@@ -1,0 +1,32 @@
+diff --git a/src/index.mjs b/src/index.mjs
+index df1cd23..f7fcb09 100644
+--- a/src/index.mjs
++++ b/src/index.mjs
+@@ -1 +1 @@
+-export { formatName, formatList } from './lib/format.mjs';
++export { formatName, formatList } from './lib/text.mjs';
+diff --git a/src/lib/format.mjs b/src/lib/text.mjs
+similarity index 100%
+rename from src/lib/format.mjs
+rename to src/lib/text.mjs
+diff --git a/src/pages/detail.mjs b/src/pages/detail.mjs
+index c1768b4..f5f20e2 100644
+--- a/src/pages/detail.mjs
++++ b/src/pages/detail.mjs
+@@ -1,4 +1,4 @@
+-import { formatName } from '../lib/format.mjs';
++import { formatName } from '../lib/text.mjs';
+ 
+ export default function renderDetail(item) {
+   return `<h1>${formatName(item.name)}</h1>`;
+diff --git a/tests/format.test.mjs b/tests/format.test.mjs
+index 3c6b119..cb81cd0 100644
+--- a/tests/format.test.mjs
++++ b/tests/format.test.mjs
+@@ -1,5 +1,5 @@
+ import test from 'node:test';
+ import assert from 'node:assert/strict';
+-import { formatName } from '../src/lib/format.mjs';
++import { formatName } from '../src/lib/text.mjs';
+ 
+ test('formatName trims', () => { assert.equal(formatName(' a '), 'a'); });

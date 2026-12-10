@@ -158,6 +158,8 @@ Nothing on this page is "measured" except where it says so.
 - **`app.ui`** in `.product/delivery.json` on the base branch: `{ "entry": "/" }` (default `null`). `entry` is a page path (starts with `/`, up to 256 characters, no `//`, `..`, query, fragment or placeholder). A `ui` set needs `app.ui` as well as `app.start`, `app.base_url` and `app.ready`. The browser is only ever sent to the app at `app.base_url` (with `localhost` pinned to `127.0.0.1`, as `api` requests are, so the app must listen on 127.0.0.1).
 - **`## UI contract`** (optional spec section): one backticked page path per bullet, like the HTTP contract; `<name>` stands for exactly one non-empty segment. It is part of the criteria hash. A scenario's `start` may name only a **placeholder-free** entry, exactly (no query, no fragment); a parameterised page such as `/projects/<id>` is listed for the record and reached by steps only, because the author cannot know ids. With no UI contract, `start` is absent or `/` and the evaluator begins at `app.ui.entry`.
 - **Kind rules (U4, U5).** A `ui` scenario needs a UI contract, or a spec with neither an HTTP nor a CLI contract. Allowed sets: all `api`, all `cli`, all `ui`, or `api` plus `ui`. `cli` with anything else is `mixed kinds`; a CLI contract together with an HTTP or UI contract is `mixed contracts`.
+- **Per-scenario turn cap.** Each evaluator session gets `min(verification.max_turns.evaluator, 20 + 4 x (setup + steps) + 2 x expect)` turns for its own scenario, never below 5 (one step and one expectation give 26; the Slice 0 probe's larger scenarios give 34 to 38 against 14 turns on average and 19 at most). The prompt the model sees is unchanged. `verification.max_turns.evaluator` is **only the ceiling**: raising it cannot raise a small scenario's cap, only editing the (hash-approved) scenario to add entries does. A session that hits its cap is a `max_turns` evaluator fault, never a pass: the scenario is retried once with the same cap (2 sessions), and the second fault holds the feature (`hold_kind: evaluator`); a person retry costs 2 more sessions, and the second evaluator hold blocks the feature. So a cap that is too small costs 4 sessions and a block, which is why the base is generous. The api scenarios start no model session, so they have no cap. **Task 10 recalibrates** the base if any evaluator session uses about 70% or more of its cap (turns against `uiTurnCap`) or any `max_turns` fault appears.
+- **Own criteria always run.** Every scenario of the feature's own criteria runs, whichever files the diff touches. Skipping regression-set scenarios whose files the diff does not touch is **deferred** (not built); nothing here skips a scenario.
 - **Config keys:** `verification.session_timeout_s.evaluator` (60 to 7200, default 900), `verification.max_turns.evaluator` (5 to 1000, default 60), `verification.model.evaluator` (default `null`: the account default), `budgets.feature.verify_tokens` (default 2,000,000). Tables: [config.md](config.md).
 
 ### Scenario shape and limits
@@ -211,7 +213,7 @@ An evaluator **timeout is a fault, not a Phase 2 interruption** (a timed-out ses
 
 ### Costs and budget
 
-- **Cost levers, in order:** prefer `api` where an endpoint can show it; `api` runs first and `ui` is skipped on an `api` failure; at most 10 `ui` scenarios; run 2 skipped after a failed run 1; no screenshots in the model's context; 256 KiB cut on tool results; 60 turns per session.
+- **Cost levers, in order:** prefer `api` where an endpoint can show it; `api` runs first and `ui` is skipped on an `api` failure; at most 10 `ui` scenarios; run 2 skipped after a failed run 1; no screenshots in the model's context; 256 KiB cut on tool results; a per-scenario turn cap (below, at most the configured 60 turns per session).
 - **Time budget.** For a set with `ui` scenarios: `min(86400, 7200 + nUi x 4 x (session_timeout_s.evaluator + 180))` seconds (the 4 covers run 1, its retry, run 2 and its retry). Each session's timeout is clipped to the seconds left and needs at least 60 s to start; otherwise the verification throws on its budget.
 - **Token cap.** Evaluator tokens count against `budgets.feature.verify_tokens` (default 2,000,000) and the day cap, never against the builder's feature token or turn caps. Before the first evaluator session the driver parks the feature as a budget hold at `ci_passed` when `nUi x 2 x 25,000` exceeds what is left of the cap. 25,000 is about three times the Slice 0 mean (7,888 tokens per session on a one-page UI, max 10,421). It is an estimate, not a bound: a session is bounded only by its turns and the model's context, so a hold mid-way stays possible.
 - A `ui` verification is a lot of sessions: a feature with 4 passing scenarios is 8 sessions, each fault or retry adds more.
@@ -261,6 +263,16 @@ Started by the driver at `ci_passed`, for the commit CI passed (`ci_sha`), after
 8. The verdict is written after the in-run survivor check that follows the last scenario. A final sweep then runs (port and survivors again); if it finds an escape, the just-written verdict is deleted (or, if that fails, overwritten as `fail` so it is never reused or posted) and the run throws. Otherwise the worktree is renamed into `FACTORY_HOME/trash/` and pruned, then deleted.
 
 A throw means the driver holds the feature (`hold_kind: verification`); no fix round is used.
+
+### Fix-loop outcomes
+
+| Outcome | Driver action |
+|---|---|
+| A failed verdict (or CI failure) with fix rounds left | a fix round (`symptom_fix` or `ci_fix`), counted in `fix_rounds` |
+| Rounds used up (`fix_rounds` = `limits.max_fix_rounds`) | `blocked`, as before |
+| **Convergence**: the same failure signature as the previous failure, with a fix round between them (Phase 4) | held, `hold_kind: no_progress`, no further round. The signature is driver-owned data only: the sorted cleaned CI check names, or the sorted `<scenario id>:<family word or status>` of the non-passing results (`ci:` and `verify:` signatures never match each other). The reason and the attention row name those ids and words, and only allow-listed check names (the rest counted), never scenario text, agent output or logs. It counts toward the circuit breaker like a blocked feature. A retry with no fix round in between never converges. Budget shape (exit criterion 5): with `max_fix_rounds: 3` the feature is held after the build and one fix session, so a loop that repeats itself stops at two builder sessions (for 300k-token sessions, 600k of a 3M `budgets.feature.tokens`, below 60%) rather than spending up to the round cap. `deliver retry` releases it and empties `fail_sigs`; the rounds left are kept |
+
+The family words of the last failures are stored with their signatures in the queue (`fail_sigs`, under `FACTORY_HOME`); they still never reach the verdict file or the builder.
 
 ## Services, migrations and several processes (Phase 1c)
 

@@ -5,7 +5,7 @@ license: MIT
 compatibility: "Needs shell and Node.js 20+ (22.5+ for Antigravity CLI). Read-only: reads the host's session transcripts; writes nothing unless asked."
 argument-hint: "[inventory | report | runs --skill <name> | review <report file>]"
 metadata:
-  version: "0.3.1"
+  version: "0.4.0"
   category: tooling
 ---
 
@@ -24,7 +24,12 @@ You measure skills, you do not run them. Everything is read-only and private: th
 | Cost and friction per skill | `si report [--skill <name>] [--since ...]` |
 | Per-run detail (JSON for deeper digging) | `si runs --skill <name> --json` |
 | Package one project's skill runs to bring for review | `si export [--dir <project>] [--out file]` |
-| Tokens per delivered feature (delivery-orchestrator run records) | `si runs-factory [--dir <project>] [--out file]` |
+| Tokens per delivered feature (delivery-orchestrator run records) | `si runs-factory [--dir <project> \| --repo <owner/name>] [--route R] [--skills SHA] [--json] [--out file]` |
+
+`si runs-factory` also prints tokens per stage of each delivered feature (orient, build, check, test, review, fix, author,
+evaluator) and per role and brief kind (median, p90), joined to the run records by session id, then one line saying whether at least
+90% of the tokens were attributed on at least 10 features. Below that rule, do not claim a saving per stage; the stages are
+heuristics (see [references/metrics.md](references/metrics.md)). `--json` gives the rows and the summary.
 
 Defaults (transcript and skills folders) are in the host adapter. Claude Code is the default host; for Antigravity CLI add `--host antigravity` (see adapters/antigravity/README.md). Add each skills folder you care about (project and
 global) with `--skills-dir` so "never used" is accurate. Use `--since` to avoid ancient history skewing results.

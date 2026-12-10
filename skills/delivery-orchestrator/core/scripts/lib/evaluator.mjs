@@ -362,6 +362,18 @@ export const EVALUATOR_MIN_START_S = 60;
 // U48: the expected tokens (tokensOf) of one evaluator session, for the verification budget preflight (nUi x 2 x this). Slice 0
 // measured 48 real sessions on a one-page task UI (docs/factory/spikes/browser-sandbox.md): mean 7,888, max 10,421 tokensOf (plus a
 // mean 59,600 cache_read, not counted). 25,000 is about 3x the mean, for real pages with bigger snapshots; the benchmark recalibrates it.
+// Per-scenario turn budget (Phase 4): 20 + 4 x (setup + steps) + 2 x expect, never above the configured evaluator max turns and never
+// below 5 (verifyFeature rejects a configured maxTurns under 5 for a ui set; a smaller or unusable value here gives that same floor).
+// A session that hits its cap is a `max_turns` EvaluatorFault (a hold, retried once), never a pass. Defensive: a missing or non-array
+// list counts as empty and no input gives NaN, Infinity or a negative number.
+export const UI_TURN_FLOOR = 5;
+export function uiTurnCap(sc, maxTurns) {
+  const n = (a) => (Array.isArray(a) ? a.length : 0);
+  const want = 20 + 4 * (n(sc?.setup) + n(sc?.steps)) + 2 * n(sc?.expect);
+  // A non-number or NaN maxTurns is unusable (verifyFeature rejects it first): the floor, explicitly.
+  if (typeof maxTurns !== 'number' || Number.isNaN(maxTurns)) return UI_TURN_FLOOR;
+  return Math.max(UI_TURN_FLOOR, Math.min(Math.floor(maxTurns), want));
+}
 export const EVALUATOR_ESTIMATE_TOKENS = 25000;
 const TEARDOWN_GRACE_MS = 10000; // U41 step 2
 const SURVIVOR_WAIT_MS = 3000;
@@ -391,9 +403,9 @@ export function renderEvaluatorPrompt({ origin, startUrl, viewport = 'desktop', 
 }
 
 // The usage record of one evaluator session (the same shape as the builder's and author's).
-export function usageEntry(role, r) {
+export function usageEntry(role, r, extra = {}) {
   const cost = r?.costUsd;
-  return { role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null };
+  return { ...extra, role, id: r?.sessionId ?? null, in: r?.usage?.in ?? 0, out: r?.usage?.out ?? 0, cache_create: r?.usage?.cache_create ?? 0, cache_read: r?.usage?.cache_read ?? 0, turns: r?.turns ?? 0, cost_usd: typeof cost === 'number' && Number.isFinite(cost) ? cost : null, model: r?.init?.model ?? null };
 }
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -512,7 +524,7 @@ export async function runUiScenario(sc, ctx) {
     try { dropKill?.(); } catch { /* not registered */ }
     if (!escaped) { try { unhold?.(); } catch { /* the lock keeps the record: swept at the next start */ } }
   }
-  const session = usageEntry('evaluator', r);
+  const session = usageEntry('evaluator', r, { scenario: sc.id });
   try { s.onSession?.(session); } catch { /* recording is the caller's; it must not skip the judgement */ }
   if (escaped) {
     try { s.keepRunTemp?.(brun); } catch { /* nothing registered */ }
