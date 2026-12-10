@@ -446,3 +446,21 @@ describe('routes', () => {
     assert.equal(ok(routes([rr(12, RA), rr(12, RB)])).dropped_rows, 0);
   });
 });
+
+describe('compare refuses a file that carries several routes', () => {
+  const RA = 'builder=claude-opus-5;author=default;evaluator=default';
+  const RB = 'builder=claude-sonnet-5;author=default;evaluator=default';
+  test('twelve features recorded under two routes at one stamp are not summed as retries: exit 2, one line', () => {
+    const c = [...cand({ route: RA }), ...cand((i) => ({ route: RB, run: `later${i}`, tokens: 500_000, linked_tokens: 500_000 }))];
+    const r = compare(rows(12), c);
+    assert.equal(r.status, 2, r.stdout); assert.equal(r.stderr.trim().split('\n').length, 1); assert.match(r.stderr, /route/);
+    const b = compare([...rows(12, { route: RA }), ...rows(12, (i) => ({ route: RB, run: `x${i}` }))], cand());
+    assert.equal(b.status, 2); assert.match(b.stderr, /baseline.*route/);
+  });
+  test('one route on every row compares; no route on any row compares (older files); a mix of route and no route refuses', () => {
+    assert.equal(compare(rows(12, { route: RA }), cand({ route: RB })).status, 0, 'the two files may differ: that is what routes is for');
+    assert.equal(compare(rows(12), cand()).status, 0);
+    const mixed = compare(rows(12), cand((i) => (i === 0 ? {} : { route: RA })));
+    assert.equal(mixed.status, 2); assert.match(mixed.stderr, /route/);
+  });
+});

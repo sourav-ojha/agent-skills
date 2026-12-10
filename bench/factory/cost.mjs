@@ -180,6 +180,13 @@ function routeOf(what, rows) {
   return [...s][0];
 }
 
+// compare: a file records one run configuration. Rows of several routes (a route comparison made at the same stamp) would be summed as
+// retries of one feature, so they are refused. Rows with no route at all (files from before routes) count as one unknown route.
+function singleRoute(what, rows) {
+  const s = new Set(rows.flatMap((r) => [...r.routes]));
+  if (s.size > 1) throw new Refusal(`${what}: rows carry ${s.size} different route strings (or some have none); cut one route out of the records file with si runs-factory --route`);
+}
+
 const pct = (x) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`);
 const num = (x) => (x === null ? 'n/a' : String(Math.round(x)));
 
@@ -223,6 +230,7 @@ function compare(o) {
   if (b.project !== c.project) throw new Refusal('baseline and candidate carry different project hashes; fixture and OffenFlow are never pooled');
   const sb = stampOf('baseline', b.rows);
   const sc = stampOf('candidate', c.rows);
+  singleRoute('baseline', b.rows); singleRoute('candidate', c.rows);
   if (sb === sc) throw new Refusal(`baseline and candidate carry the same ${STAMP_SKILL} stamp; the candidate must be recorded from a changed skill`);
 
   const named = (rows) => new Map(rows.filter((r) => r.feature !== null).map((r) => [r.feature, r]));

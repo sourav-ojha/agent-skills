@@ -194,7 +194,7 @@ const fail2 = (m) => { console.error(`si: ${m}`); process.exit(2); };
 async function runsFactory() {
   let log, folders, source, missing, fh;
   if (Object.hasOwn(opt, 'route') && !(typeof opt.route === 'string' && ROUTE_ARG.test(opt.route))) fail2('--route must be builder=<model|default>;author=<model|default>;evaluator=<model|default>');
-  if (Object.hasOwn(opt, 'skills') && !(typeof opt.skills === 'string' && /^[0-9a-fA-F]{7,40}$/.test(opt.skills))) fail2('--skills must be 7 to 40 hex digits (a prefix of the delivery-orchestrator stamp sha)');
+  if (Object.hasOwn(opt, 'skills') && !(typeof opt.skills === 'string' && /^[0-9a-fA-F]{7,12}$/.test(opt.skills))) fail2('--skills must be 7 to 12 hex digits (a prefix of the 12-hex delivery-orchestrator stamp sha)');
   const skillsPrefix = Object.hasOwn(opt, 'skills') ? opt.skills.toLowerCase() : null;
   if (opt.repo !== undefined) {
     // Driver-mode records: $FACTORY_HOME/records/<owner>__<repo>.jsonl. The record carries only the project hash, so the transcript

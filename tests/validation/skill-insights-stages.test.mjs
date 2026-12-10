@@ -425,8 +425,9 @@ test('S21 --skills cuts one stamp out of a records file; a candidate file no lon
   assert.equal(JSON.parse(si(f, '--skills', '0123456789AB').out).rows.length, 12, 'case-insensitive, full 12 hex');
   assert.equal(JSON.parse(si(f, '--skills', 'deadbee').out).rows.length, 0);
   const text = run(f, '--skills', 'ba98765'); assert.equal(text.code, 0, text.err);
-  assert.ok(!/FEATURE-001 \| .*base/.test(text.out));
-  for (const bad of ['abc', 'xyz1234', '0123456789abcdef0123456789abcdef012345678', '../x', '', '0123456;x']) {
+  assert.deepEqual(text.out.split('\n').filter((l) => l.startsWith('attribution run ')).map((l) => l.split(' ')[2].replace(':', '')), ['cand'], 'the run lines and tables hold the kept run only');
+  assert.match(text.out, /attribution: .* over 12 features/);
+  for (const bad of ['abc', 'xyz1234', '0123456789abcdef0123456789abcdef012345678', '../x', '', '0123456;x', '0123456789abc', 'deadbeefdeadbeef']) {
     const r = si(f, '--skills', bad); assert.equal(r.code, 2, bad); assert.equal(r.err.trim().split('\n').length, 1, bad); assert.match(r.err, /--skills/);
   }
   assert.equal(si(f, '--skills').code, 2, 'a missing value');
@@ -467,4 +468,57 @@ test('S24 the stage and model table says what it pools; with --route it is that 
   const f = filterFixture();
   const all = run(f); assert.match(all.out, /tokens by stage and model \(all runs in the records file/);
   const one = run(f, '--route', DEF); assert.match(one.out, /tokens by stage and model \(route builder=default;author=default;evaluator=default only;/);
+});
+
+// Two routes at the candidate stamp (an author-only difference, and an evaluator model that extends another's name) beside the baseline.
+function routeFixture() {
+  const root = tmpDir('si-route-');
+  const projects = path.join(root, 'projects'); fs.mkdirSync(projects);
+  const fh = path.join(root, 'fh'); fs.mkdirSync(path.join(fh, 'records'), { recursive: true });
+  const stamp = (sha) => ({ 'delivery-orchestrator': { version: '1.0.0', sha } });
+  const mk = (group, sha, models, tokens) => Array.from({ length: 12 }, (_, i) => R(`FEATURE-${String(i + 1).padStart(3, '0')}`, group, i * 2, i * 2 + 1, [S('builder', `m-${group}-${i}`, tokens, { brief: 'build' })], { project: 'abc123', skills: stamp(sha), models }));
+  fs.writeFileSync(path.join(fh, 'records', 'o__r.jsonl'), jl([
+    ...mk('base', '0123456789ab', {}, 1000),
+    ...mk('r1', 'ba9876543210', { builder: 'claude-sonnet-5' }, 700),
+    ...mk('r2', 'ba9876543210', { builder: 'claude-sonnet-5', author: 'claude-haiku-5', evaluator: 'claude-opus-5-long' }, 550)]));
+  return { root, projects, fh };
+}
+const R1 = 'builder=claude-sonnet-5;author=default;evaluator=default';
+const R2 = 'builder=claude-sonnet-5;author=claude-haiku-5;evaluator=claude-opus-5-long';
+const costOf = (f, name, ...a) => { const r = si(f, ...a); assert.equal(r.code, 0, r.err); const p = path.join(f.root, name); fs.writeFileSync(p, r.out); return p; };
+const cmp = (b, c) => spawnSync(process.execPath, [COST, 'compare', '--baseline', b, '--candidate', c, '--json'], { encoding: 'utf8' });
+
+test('S25 compare refuses a --skills-only cut that holds two routes; --skills with --route compares', () => {
+  const f = routeFixture();
+  const base = costOf(f, 'b.json', '--skills', '0123456');
+  const pooled = costOf(f, 'pooled.json', '--skills', 'ba98765');
+  assert.equal(JSON.parse(fs.readFileSync(pooled, 'utf8')).rows.length, 24);
+  const bad = cmp(base, pooled);
+  assert.equal(bad.status, 2, bad.stdout); assert.equal(bad.stderr.trim().split('\n').length, 1); assert.match(bad.stderr, /route/);
+  const good = cmp(base, costOf(f, 'r1.json', '--skills', 'ba98765', '--route', R1));
+  assert.ok(good.status === 0 || good.status === 3, good.stderr);
+  const j = JSON.parse(good.stdout); assert.equal(j.paired, 12); assert.equal(j.median_cand, 700, 'route r2 runs are not summed in as retries'); assert.equal(j.retried_features_cand, 0);
+});
+
+test('S26 the filters run before attribution: run lines, tables and the attribution line reflect only the kept runs', () => {
+  const f = routeFixture();
+  const lines = (a) => run(f, ...a).out.split('\n');
+  const runs = (a) => lines(a).filter((l) => l.startsWith('attribution run ')).map((l) => l.split(' ')[2].replace(':', '')).sort();
+  assert.deepEqual(runs([]), ['base', 'r1', 'r2']);
+  assert.deepEqual(runs(['--route', R1]), ['r1']);
+  assert.deepEqual(runs(['--skills', '0123456']), ['base']);
+  assert.deepEqual(runs(['--skills', 'ba98765']), ['r1', 'r2']);
+  assert.ok(lines(['--route', R1]).some((l) => /^attribution: .* of 8\.4k tokens over 12 features/.test(l)), lines(['--route', R1]).join('\n'));
+  assert.ok(lines([]).some((l) => /^attribution: .* of 27\.0k tokens over 36 features/.test(l)));
+  assert.equal(JSON.parse(si(f, '--route', R1).out).summary.coverage.features, 12);
+  assert.ok(lines(['--route', R1]).some((l) => /^builder\/build \| 12 \|/.test(l)), 'role table counts the kept sessions');
+});
+
+test('S27 --route matches the whole string: an author-only difference or a prefix of another route selects nothing else', () => {
+  const f = routeFixture();
+  const runsOf = (route) => [...new Set(JSON.parse(si(f, '--route', route).out).rows.map((x) => x.run))];
+  assert.deepEqual(runsOf(R1), ['r1']);
+  assert.deepEqual(runsOf(R2), ['r2']);
+  assert.deepEqual(runsOf('builder=claude-sonnet-5;author=claude-haiku-5;evaluator=claude-opus-5'), [], 'a prefix of a valid route is another route');
+  assert.deepEqual(runsOf('builder=claude-sonnet;author=default;evaluator=default'), []);
 });

@@ -170,9 +170,12 @@ node bench/factory/cost.mjs summary --in docs/factory/spikes/cost-baseline-<date
 ```
 
 The baseline file records the `delivery-orchestrator` stamp in every row, which is what `compare` uses to refuse a candidate recorded
-from the same skill. A records file accumulates every run, so cut the baseline and the candidate from it by stamp:
-`si runs-factory --repo <owner/name> --skills <baseline sha prefix> --json > base.json` and the same with the candidate prefix
-(otherwise the candidate file also holds the baseline rows and `compare` refuses it). The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
+from the same skill. A records file accumulates every run (other stamps, and route comparisons made at one stamp), so cut the baseline
+and the candidate from it by stamp AND route:
+`si runs-factory --repo <owner/name> --skills <baseline sha prefix, 7-12 hex> --route '<the route of the cost runs>' --json > base.json`
+and the same with the candidate prefix. `--skills` alone is not enough: a route comparison at that stamp would add a second run of each
+feature, which would be summed as a retry, so `compare` refuses a file whose rows carry more than one route string (rows with no
+route at all, from older files, count as one). The cost set lists 8 distinct features; the 10th feature (two more dev features, or repeats) is a decision
 still open (`needs_decision` in `cost-set.json`).
 
 ## Comparing model routes (Phase 4)
@@ -195,8 +198,10 @@ Procedure:
 2. Run the dev features (`cost-set.json`) on that route, with `fallback_model` unset in `~/.factory/config.json` for the comparison
    runs (a model switch mid-run would make the run not what the route says). The records of all routes go to one file
    (`$FACTORY_HOME/records/<owner>__<repo>.jsonl`); cut one file per route from it:
-   `si runs-factory --repo <owner/name> --route 'builder=...;author=...;evaluator=...' --json > route-b.json`. `--skills <sha prefix, 7-40 hex>`
-   selects by the `delivery-orchestrator` stamp instead (and the two can be combined). A bad value is exit 2.
+   `si runs-factory --repo <owner/name> --route 'builder=...;author=...;evaluator=...' --json > route-b.json`. Give BOTH filters
+   for each file: `--route R --skills <sha prefix, 7-12 hex of the delivery-orchestrator stamp>`. `--route` alone also selects the cost
+   baseline's rows (same default route, other stamp), and `routes` then refuses the file for holding two stamps. The route must be the
+   whole string (no prefix matching). A bad value is exit 2.
 3. Compare: `node bench/factory/cost.mjs routes --in route-a.json --in route-b.json [--in ...] [--set bench/factory/cost-set.json] [--json]`.
    With `--set`, a route that did not attempt every set feature (`absent` > 0 in the output) gives no pick: the comparison would
    skip exactly the features it did not run. The author spend of a route depends on whether the scenarios were re-authored for
