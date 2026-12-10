@@ -144,7 +144,7 @@ function setup({ config = { protected_branches: [] } } = {}) {
   fs.writeFileSync(state, JSON.stringify({ origin, prs: [], calls: [], required: [{ name: 'ci', bucket: 'pass' }], checkQueue: [] }));
   const fh = path.join(root, 'fhome');
   const env = { ...process.env, ...GENV, PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAKE_GH_STATE: state, SKILL_RUNLOG: 'off', FACTORY_HOME: fh };
-  const run = () => { const r = spawnSync('node', [DELIVER, 'init', '--dry-run', '--dir', work], { encoding: 'utf8', env }); let json; try { json = JSON.parse(r.stdout); } catch { /* */ } return { code: r.status, err: r.stderr, out: r.stdout, json }; };
+  const run = () => { const r = spawnSync('node', [DELIVER, 'init', '--dry-run', '--dir', work], { encoding: 'utf8', env, timeout: 30000, killSignal: 'SIGKILL' }); let json; try { json = JSON.parse(r.stdout); } catch { /* */ } return { code: r.status, err: r.stderr, out: r.stdout, json }; };
   return { root, work, fh, run, file: path.join(fh, 'records', 'o__r.jsonl') };
 }
 const put = (e, lines) => { fs.mkdirSync(path.dirname(e.file), { recursive: true }); fs.writeFileSync(e.file, lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n'); };
@@ -220,7 +220,7 @@ test('init --dry-run: the warning names the builder p90, the total p90, the samp
   const j = clean(e.run());
   assert.deepEqual(j.estimate.over_budget, ['FEATURE-001']);
   const w = j.warnings.find((x) => /^estimate:/.test(x));
-  assert.match(w, /builder p90 50000/); assert.match(w, /total p90 50010/); assert.match(w, /4 verified features of this size/); assert.match(w, /maximum of 4/);
+  assert.match(w, /evaluator and author tokens included in the total only/); assert.match(w, /builder p90 50000/); assert.match(w, /total p90 50010/); assert.match(w, /4 verified features of this size/); assert.match(w, /maximum of 4/);
   const e2 = setup({ config: { protected_branches: [], budgets: { feature: { tokens: 10000 } } } });
   put(e2, [1, 2].map((k) => rec(k, split(50000, 10))).concat(rec(3, { criteria_count: 9, ...split(50000, 10) })));
   assert.match(clean(e2.run()).warnings.find((x) => /^estimate:/.test(x)), /3 verified features, any size/);
