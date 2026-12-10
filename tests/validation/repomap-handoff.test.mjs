@@ -159,6 +159,22 @@ test('m3: a directory planted at the copy path: nothing handed, the note says th
   assert.equal(cacheFiles({ fhome: ctx.fh }).length, 1, 'the map itself was built and cached');
 });
 
+test('fix wave T4: a write that fails after the copy file was created leaves no partial copy for the builder', (t) => {
+  const { ctx, f, out, copy } = unitCtx(t);
+  const real = fs.writeFileSync;
+  // The copy is created, half of it written, then the disk fills up.
+  t.mock.method(fs, 'writeFileSync', function (file, data, opts) {
+    if (String(file) === copy) { real.call(fs, file, String(data).slice(0, 20), opts); const e = new Error('ENOSPC: no space left on device'); e.code = 'ENOSPC'; throw e; }
+    return real.call(fs, file, data, opts);
+  });
+  assert.equal(F.handRepoMap(ctx, f), false);
+  assert.equal(fs.existsSync(copy), false, 'the truncated copy is removed');
+  const notes = out.filter((l) => /repo map/.test(l));
+  assert.equal(notes.length, 1, out.join('|'));
+  assert.match(notes[0], /could not be written/); assert.doesNotMatch(notes[0], /ENOSPC|blocked/);
+  assert.ok(!F.briefFor(ctx, f, { brief: 'build', repoMap: false }).prompt.includes('repo-map.json'));
+});
+
 test('m3: a symlinked cache directory under FACTORY_HOME is named in the note', (t) => {
   const { ctx, f, out, copy } = unitCtx(t);
   const elsewhere = path.join(path.dirname(ctx.fh), 'elsewhere'); fs.mkdirSync(elsewhere);

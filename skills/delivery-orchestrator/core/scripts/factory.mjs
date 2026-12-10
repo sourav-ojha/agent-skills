@@ -1225,8 +1225,14 @@ export function handRepoMap(ctx, f) {
     return false;
   }
   try { writeFresh(file, serialiseMap(map)); return true; } catch {
-    // Something the driver cannot replace (a directory) sits at the copy path: hand nothing and say so.
-    profileNote(ctx, `repo map: the copy path .implementation/${f.id}/repo-map.json in the builder clone is blocked (not a removable file); builder briefs carry none`);
+    // A write that failed after the file was created (a full disk) must not leave a truncated map for the builder; a directory at the
+    // path is left alone (rmSync without recursive refuses it).
+    let blocked = false;
+    try { fs.rmSync(file, { force: true }); } catch { blocked = true; /* not a removable file */ }
+    // Something the driver cannot replace (a directory) sits at the copy path, or the write itself failed: hand nothing and say so.
+    profileNote(ctx, blocked
+      ? `repo map: the copy path .implementation/${f.id}/repo-map.json in the builder clone is blocked (not a removable file); builder briefs carry none`
+      : `repo map: the copy .implementation/${f.id}/repo-map.json could not be written in the builder clone; builder briefs carry none`);
     return false;
   }
 }
