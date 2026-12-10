@@ -43,6 +43,23 @@ test('estimate: 12 merged records give the per-bucket median and p90 (nearest ra
   assert.equal(r.note, null);
 });
 
+const split = (b, ev) => ({ sessions: [{ role: 'builder', in: b, out: 0, cache_create: 0 }, { role: 'evaluator', in: ev, out: 0, cache_create: 0 }] });
+test('estimate: over_budget uses the builder p90 (the scope budgets.feature.tokens enforces); total stays informative', () => {
+  const small = [1, 2, 3, 4].map((k) => rec(k, split(1000, 9000)));
+  const a = E.estimate(small, [Q('FEATURE-001', 2)], 5000);
+  assert.deepEqual([a.features[0].builder_median, a.features[0].builder_p90, a.features[0].median, a.features[0].p90, a.features[0].fallback], [1000, 1000, 10000, 10000, false]);
+  assert.deepEqual(a.over_budget, [], 'large evaluator tokens must not warn');
+  const big = [1, 2, 3, 4].map((k) => rec(k, split(9000, 10)));
+  assert.deepEqual(E.estimate(big, [Q('FEATURE-001', 2)], 5000).over_budget, ['FEATURE-001'], 'large builder tokens must warn');
+  assert.match(E.BASIS, /builder/);
+});
+test('estimate: builder figures are cumulative across attempts and a feature with an invalid builder count is dropped', () => {
+  const recs = [1, 2, 3].map((k) => rec(k, split(100, 5)));
+  recs.push(rec(10, { feature: 'FEATURE-990', run: 'a', verdict: 'fail', ...split(400, 0) }), rec(11, { feature: 'FEATURE-990', run: 'b', ...split(100, 0) }), rec(12, split(1e15, 0)));
+  const r = E.estimate(recs, [Q('FEATURE-001', 2)], 5000);
+  assert.equal(r.merged_records, 4); assert.equal(r.features[0].builder_p90, 500);
+});
+
 test('estimate: a bucket with 2 records falls back to all records', () => {
   const recs = twelve().filter((x) => x.criteria_count !== 9 || x.run === 'r9' || x.run === 'r10');
   const r = E.estimate(recs, [Q('FEATURE-003', 9), Q('FEATURE-001', 2)], 3e6);
@@ -80,6 +97,12 @@ test('estimate: only the newest 500 passes are used', () => {
   assert.equal(r.merged_records, 500); assert.equal(r.features[0].p90, 10);
 });
 
+test('readDriverRecords: a partial last line (no newline, cut mid-record) is skipped', () => {
+  const d = tmpDir('est-'); const f = path.join(d, 'records', 'o__r.jsonl'); fs.mkdirSync(path.dirname(f));
+  fs.writeFileSync(f, `${JSON.stringify(rec(1))}\n${JSON.stringify(rec(2)).slice(0, 40)}`);
+  assert.equal(E.readDriverRecords(f).records.length, 1);
+});
+
 test('readDriverRecords: skips bad lines, __proto__ keys and non-objects; refuses a symlinked file or parent, a FIFO, a big file', () => {
   const d = tmpDir('est-');
   const f = path.join(d, 'records', 'o__r.jsonl'); fs.mkdirSync(path.dirname(f));
@@ -93,7 +116,9 @@ test('readDriverRecords: skips bad lines, __proto__ keys and non-objects; refuse
   fs.symlinkSync(path.join(d, 'records'), path.join(d, 'rl'));
   assert.ok(E.readDriverRecords(path.join(d, 'rl', 'o__r.jsonl')).problem);
   const fifo = path.join(d, 'records', 'fifo.jsonl'); spawnSync('mkfifo', [fifo]);
-  assert.ok(E.readDriverRecords(fifo).problem);
+  // in a child with a timeout: if the non-regular-file guard is ever removed this fails cleanly instead of hanging the suite
+  const child = spawnSync('node', ['--input-type=module', '-e', `import(${JSON.stringify(path.join(SK, 'core', 'scripts', 'lib', 'estimate.mjs'))}).then((m) => { const r = m.readDriverRecords(${JSON.stringify(fifo)}); process.exit(r.problem && !r.records.length ? 0 : 3); })`], { timeout: 10000 });
+  assert.equal(child.status, 0, 'a FIFO is refused without blocking');
   const big = path.join(d, 'records', 'big.jsonl'); fs.closeSync(fs.openSync(big, 'w')); fs.truncateSync(big, 20 * 1024 * 1024);
   assert.ok(E.readDriverRecords(big).problem);
 });
@@ -179,6 +204,29 @@ test('init --dry-run: output holds nothing from record text', () => {
   put(e, [...twelve(), rec(90, { feature: 'FEATURE-001\u001b[31mEVIL', reason: 'SECRET-TEXT', verdict: 'pass', ...withTokens(5) }), { kind: 'factory-run', run: 'q', feature: 'SECRET-FEATURE', verdict: 'pass', criteria_count: 2, note: 'SECRET-TEXT', ...withTokens(5) }]);
   const r = e.run(); clean(r);
   assert.doesNotMatch(r.out + r.err, /SECRET|EVIL/);
+});
+
+test('init --dry-run writes nothing under FACTORY_HOME (no file, no folder)', () => {
+  const e = setup(); assert.ok(!fs.existsSync(e.fh));
+  clean(e.run()); assert.ok(!fs.existsSync(e.fh));
+  put(e, twelve());
+  const snap = () => fs.readdirSync(e.fh, { recursive: true }).map((n) => `${n}:${fs.statSync(path.join(e.fh, n)).mtimeMs}`).sort().join('|');
+  const before = snap(); clean(e.run()); assert.equal(snap(), before);
+});
+
+test('init --dry-run: the warning names the builder p90, the total p90, the sample size and the fallback; small samples say maximum', () => {
+  const e = setup({ config: { protected_branches: [], budgets: { feature: { tokens: 10000 } } } });
+  put(e, [1, 2, 3, 4].map((k) => rec(k, split(50000, 10))));
+  const j = clean(e.run());
+  assert.deepEqual(j.estimate.over_budget, ['FEATURE-001']);
+  const w = j.warnings.find((x) => /^estimate:/.test(x));
+  assert.match(w, /builder p90 50000/); assert.match(w, /total p90 50010/); assert.match(w, /4 verified features of this size/); assert.match(w, /maximum of 4/);
+  const e2 = setup({ config: { protected_branches: [], budgets: { feature: { tokens: 10000 } } } });
+  put(e2, [1, 2].map((k) => rec(k, split(50000, 10))).concat(rec(3, { criteria_count: 9, ...split(50000, 10) })));
+  assert.match(clean(e2.run()).warnings.find((x) => /^estimate:/.test(x)), /3 verified features, any size/);
+  const e3 = setup({ config: { protected_branches: [], budgets: { feature: { tokens: 10000 } } } });
+  put(e3, [1, 2, 3, 4].map((k) => rec(k, split(100, 90000))));
+  assert.ok(!clean(e3.run()).warnings.some((x) => /^estimate:/.test(x)), 'evaluator tokens alone never warn');
 });
 
 test('init --dry-run: HELP and run-control.md describe the estimate', () => {
