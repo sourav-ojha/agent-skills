@@ -27,8 +27,11 @@ const TEST_TIMEOUT_MS = 60000;
 // gitEnv() drops every GIT_* variable of the caller (GIT_DIR, GIT_INDEX_FILE, ...), so the harness can only touch its own temp repos.
 const GIT_ENV = { ...gitEnv(), GIT_AUTHOR_NAME: 'bench', GIT_AUTHOR_EMAIL: 'bench@example.invalid', GIT_COMMITTER_NAME: 'bench', GIT_COMMITTER_EMAIL: 'bench@example.invalid' };
 
+// Every call also turns hooks and commit signing off on the command line, so no hooks dir or signing setting from any config (global,
+// system, template or the repo's own) can run code or prompt while the harness commits in its temp repos.
+export const gitArgv = (args) => ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args];
 function git(cwd, args, input) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', input, env: GIT_ENV, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+  const r = spawnSync('git', gitArgv(args), { cwd, encoding: 'utf8', input, env: GIT_ENV, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
   return { code: r.status, out: r.stdout ?? '', err: r.stderr ?? '' };
 }
 const must = (r, what) => { if (r.code !== 0) throw new Error(`${what}: ${r.err.trim().slice(0, 300)}`); return r.out; };
@@ -72,7 +75,7 @@ export function runAffected({ appDir, casesDir, only = null } = {}) {
     fs.cpSync(dir, base, { recursive: true });
     must(git(root, ['init', '-q', '-b', 'main', base]), 'git init');
     must(git(base, ['add', '-A']), 'git add');
-    must(git(base, ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base']), 'git commit');
+    must(git(base, ['commit', '-q', '-m', 'base']), 'git commit');
     const sha = must(git(base, ['rev-parse', 'HEAD']), 'git rev-parse').trim();
     const map = buildRepoMap({ git: (...a) => gitSafeOpts(base, a, { verified: true }), sha, config: {}, profile: null });
     const b = { base, map, failing: new Set(runTests(base, testFilesOf(base))) };

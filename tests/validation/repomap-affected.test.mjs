@@ -336,6 +336,29 @@ test('harness ignores GIT_DIR/GIT_INDEX_FILE of the caller: another repository i
   assert.equal(sh(victim.dir, ['status', '--porcelain']) + sh(victim.dir, ['count-objects', '-v']), before);
 });
 
+// Fix wave m6: the harness's git calls never run hooks or sign commits, whatever the caller's config says.
+test('harness git argv disables hooks and commit signing on every call', () => {
+  assert.deepEqual(H.gitArgv(['commit', '-q', '-m', 'x']).slice(0, 4), ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false']);
+  assert.deepEqual(H.gitArgv(['status']).slice(4), ['status']);
+});
+test('harness: a hooks dir from the caller\'s global config (HOME, XDG, GIT_CONFIG_GLOBAL) never runs: no canary', (t) => {
+  const root = fs.realpathSync(tmpDir('affected-hooks-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const hooks = path.join(root, 'hooks'); fs.mkdirSync(hooks);
+  const canary = path.join(root, 'canary');
+  for (const h of ['pre-commit', 'post-commit', 'commit-msg', 'post-checkout', 'reference-transaction', 'pre-applypatch', 'post-index-change']) {
+    fs.writeFileSync(path.join(hooks, h), `#!/bin/sh\necho ${h} >> '${canary}'\n`, { mode: 0o755 });
+  }
+  const cfg = `[core]\n\thooksPath = ${hooks}\n[init]\n\ttemplateDir = ${root}/tpl\n`;
+  fs.mkdirSync(path.join(root, 'tpl', 'hooks'), { recursive: true }); fs.copyFileSync(path.join(hooks, 'post-commit'), path.join(root, 'tpl', 'hooks', 'post-commit')); fs.chmodSync(path.join(root, 'tpl', 'hooks', 'post-commit'), 0o755);
+  const home = path.join(root, 'home'); fs.mkdirSync(path.join(home, '.config', 'git'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gitconfig'), cfg); fs.writeFileSync(path.join(home, '.config', 'git', 'config'), cfg);
+  const r = spawnSync(process.execPath, [AFFECTED_CLI, '--only', 'a01-format-via-barrel', '--json'], { encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), GIT_CONFIG_GLOBAL: path.join(home, '.gitconfig'), GIT_TEMPLATE_DIR: path.join(root, 'tpl') } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(fs.existsSync(canary), false, fs.existsSync(canary) ? fs.readFileSync(canary, 'utf8') : '');
+});
+
 test('harness: the CLI runs through a symlinked path; an unknown --only id exits 2; a patch outside the cases dir is an error', (t) => {
   const root = fs.realpathSync(tmpDir('affected-cli-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
