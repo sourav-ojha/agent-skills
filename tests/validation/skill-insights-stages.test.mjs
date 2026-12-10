@@ -605,3 +605,12 @@ test('I1 CLI: a re-authoring in the candidate period is not charged to the basel
   const text = spawnSync('node', [SI, 'runs-factory', '--projects-dir', f.projects, '--repo', 'o/r'], { encoding: 'utf8', env }).stdout;
   assert.match(text, /2 author session\(s\) \(350 recorded tokens\) fall outside every record window/);
 });
+
+test('T3 rows carry the record ts_end as a validated ISO string (null otherwise), so cost.mjs can order attempts', () => {
+  const rows = attributeFeatures([R('FEATURE-1', 'r1', 0, 10, []), R('FEATURE-2', 'r1', 0, 10, [], { ts_end: 'not a time' }), R('FEATURE-3', 'r1', 0, 10, [], { ts_end: { x: 1 } })], new Map(), []);
+  assert.equal(rows[0].ts_end, T(10));
+  assert.equal(rows[1].ts_end, null); assert.equal(rows[2].ts_end, null);
+  const f = fixture();
+  const { rows: cli } = JSON.parse(run(f, '--json').out);
+  assert.deepEqual(cli.map((r) => r.ts_end).sort(), [T(30), T(50)]);
+});

@@ -88,6 +88,8 @@ function stamps(v) {
 // validated model per role over its sessions (tie: lexicographically smallest), as before; that guess can differ between features
 // of one run, and `cost.mjs routes` refuses such a file. Metadata only: validated model names, never paths or text.
 const ROUTE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}(?:\[[0-9a-z]{1,8}\])?$/;
+// The record's end time for cost.mjs's attempt order: an ISO time string of at most 40 characters, normalised; anything else is null.
+const isoOrNull = (v) => (typeof v === 'string' && v.length <= 40 && /^\d{4}-\d{2}-\d{2}T/.test(v) && Number.isFinite(Date.parse(v)) ? new Date(Date.parse(v)).toISOString() : null);
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function route(r) {
   const cfg = isPlain(r?.models) ? r.models : null;
@@ -157,7 +159,7 @@ export function attributeFeatures(records, byId, windowTurns) {
   });
   const folders = recs.map(() => new Set());
   const rows = recs.map((r, i) => {
-    const row = { run: r.run ?? null, feature: r.feature ?? null, project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, route: route(r), route_configured: isPlain(r?.models), verdict: r.verdict ?? null, outcome: r.outcome ?? null,
+    const row = { run: r.run ?? null, feature: r.feature ?? null, ts_end: isoOrNull(r.ts_end), project: typeof r.project === 'string' && PROJECT.test(r.project) ? r.project : null, skills: stamps(r.skills), criteria_count: Number.isInteger(r.criteria_count) ? r.criteria_count : null, route: route(r), route_configured: isPlain(r?.models), verdict: r.verdict ?? null, outcome: r.outcome ?? null,
       tokens: 0, cache_read: 0, stages: zeroStages(), stage_models: {}, fix_split: zeroStages(), by_role_group: {}, linked_tokens: 0, unlinked_tokens: 0, missing_tokens: 0, missing_ids: 0, short_ids: 0, shared_ids: 0, coverage: null };
     const seen = new Set();
     for (const s of sessionsOf(r)) {

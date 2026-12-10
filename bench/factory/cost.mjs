@@ -80,6 +80,8 @@ function readJson(file, what) {
 }
 
 const cleanFeature = (v) => (typeof v === 'string' && FEATURE.test(v) ? v : null);
+// ts_end of an si row (the record's end time): an ISO time of at most 40 characters, else null.
+const tsOf = (v) => (typeof v === 'string' && v.length <= 40 && /^\d{4}-\d{2}-\d{2}T/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null);
 const nonNeg = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
 
 // Validates and copies only the fields used, so nothing from the input object graph is carried along.
@@ -93,6 +95,7 @@ function loadRows(file, what, setFile) {
   const rows = []; let excluded = 0;
   raw.forEach((r, i) => {
     if (!isObj(r)) throw new Refusal(`${what}: row ${i} is not an object`);
+    const ts = tsOf(r.ts_end);
     const tokens = nonNeg(r.tokens);
     if (tokens === null) throw new Refusal(`${what}: row ${i} has no finite non-negative tokens`);
     if (typeof r.project !== 'string' || !PROJECT.test(r.project)) throw new Refusal(`${what}: row ${i} has no project hash (re-run si runs-factory); fixture and OffenFlow are never pooled`);
@@ -104,7 +107,7 @@ function loadRows(file, what, setFile) {
     if (keep && !(feature && keep.has(feature))) { excluded++; return; }
     const cc = Number.isInteger(r.criteria_count) && r.criteria_count > 0 ? r.criteria_count : null;
     rows.push({
-      feature, project: r.project, stamp, route: typeof r.route === 'string' && ROUTE.test(r.route) ? r.route : null, cfg: r.route_configured === true, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
+      feature, project: r.project, stamp, ts, idx: i, route: typeof r.route === 'string' && ROUTE.test(r.route) ? r.route : null, cfg: r.route_configured === true, tokens, criteria: cc, run: typeof r.run === 'string' && r.run.length <= 200 ? r.run : null,
       verdict: r.verdict === 'pass' || r.verdict === 'fail' ? r.verdict : null,
       linked: nonNeg(r.linked_tokens) ?? 0, unlinked: nonNeg(r.unlinked_tokens) ?? 0, missing: nonNeg(r.missing_tokens) ?? 0,
       counted: r.coverage !== null && r.coverage !== undefined && Number.isFinite(r.coverage),
@@ -118,9 +121,10 @@ function loadRows(file, what, setFile) {
   if (projects.size > 1) throw new Refusal(`${what}: rows carry ${projects.size} project hashes; fixture and OffenFlow are never pooled (report them separately)`);
   // Cumulative cost across attempts. si runs-factory emits one row per (run, feature): a retry in a later run is a separate row of the
   // same feature, and all of them are kept here. Their tokens are SUMMED (an earlier attempt's spend is part of what it took to merge
-  // the feature) and the feature counts as pass only when its LAST attempt passes (attempt order = file order, which is the order si
-  // lists the records in; run ids are opaque, not ordered). A (run, feature) pair seen twice in one file is a copy, not an attempt:
-  // the later one replaces the earlier and the replacement is counted. Rows without a usable feature id stay as they are.
+  // the feature) and the feature counts as pass only when its LAST attempt passes. Attempt order is the row's ts_end (the record's end
+  // time, which si copies into every row), then file order; a row without a valid ts_end sorts before the dated ones. So a reordered or
+  // concatenated file cannot flip a verdict (run ids are opaque, not ordered). A (run, feature) pair seen twice in one file is a copy,
+  // not an attempt: the later one replaces the earlier and the replacement is counted. Rows without a usable feature id stay as they are.
   const attempts = new Map(); const unnamed = [];
   let duplicates = 0;
   for (const r of rows) {
@@ -132,6 +136,7 @@ function loadRows(file, what, setFile) {
   }
   const merged = [];
   for (const list of attempts.values()) {
+    list.sort((a, b) => (a.ts ?? -Infinity) - (b.ts ?? -Infinity) || a.idx - b.idx);
     const last = list[list.length - 1];
     const sum = (k) => list.reduce((t, x) => t + x[k], 0);
     const m = { ...last, attempts: list.length, stamps: new Set(list.map((x) => x.stamp)), routes: new Set(list.map((x) => x.route)), cfgRoutes: new Set(list.filter((x) => x.cfg).map((x) => x.route)), legacy: list.some((x) => !x.cfg), tokens: sum('tokens'), linked: sum('linked'), unlinked: sum('unlinked'), missing: sum('missing'), counted: list.every((x) => x.counted) };

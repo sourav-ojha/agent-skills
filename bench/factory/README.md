@@ -154,8 +154,9 @@ bench project hash from an OffenFlow one, so never pass an OffenFlow file next t
 `compare` evaluates the metric over the paired set only: features that are verdict `pass` on both sides, one row per feature. The metric is the
 cumulative cost across attempts: `si runs-factory` emits one row per (run, feature), so a retry in a later run is a second row of the
 same feature, and `cost.mjs` sums the tokens of all of them (an earlier attempt's spend is part of what it cost to merge the
-feature). A feature counts as pass when its last attempt (file order, which is the order `si` lists records; run ids are opaque and
-not ordered, so file order is the only ordering) passes. Attempts and retried features are printed. The same (run, feature) twice in
+feature). A feature counts as pass when its last attempt passes; attempts are ordered by the row's `ts_end` (the record's end time,
+which `si` copies into every row), then file order, and a row without a valid `ts_end` sorts first, so a reordered or concatenated file
+cannot flip a verdict (run ids are opaque and not ordered). Attempts and retried features are printed. The same (run, feature) twice in
 one file is a copy, not an attempt: the later replaces the earlier and the replacement is counted. Total tokens over all rows are
 printed next to the paired median. Medians, the reduction and the per-criterion numbers use that
 same list on both sides, so dropping or failing expensive features cannot show a saving. Features on one side only are reported

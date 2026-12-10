@@ -601,3 +601,29 @@ describe('--set refuses held-out ids', () => {
     assert.equal(r.status, 0, r.stderr);
   });
 });
+
+// Fix wave T3 minor: the last attempt of a feature is decided by the si row's ts_end (then file order; rows without one sort first),
+// so a reordered or hand-concatenated file cannot flip a verdict.
+describe('attempt order comes from ts_end, not file order', () => {
+  const at = (h) => `2026-12-11T${String(h).padStart(2, '0')}:00:00.000Z`;
+  const base = () => rows(12, (i) => ({ ts_end: at(1) }));
+  const attempts = (first, second) => cand((i) => (i === 0 ? first : {})).concat([row(0, { ...second, skills: STAMP_B, tokens: 300_000, linked_tokens: 300_000 })]);
+  test('a failed earlier attempt listed after the passing later one does not flip the feature to fail', () => {
+    const failEarly = { run: 'early', verdict: 'fail', ts_end: at(9) }; const passLate = { run: 'late', verdict: 'pass', ts_end: at(10) };
+    for (const c of [attempts(passLate, failEarly), attempts(failEarly, passLate)]) {
+      const j = JSON.parse(compare(base(), c).stdout);
+      assert.equal(j.pass_rate_cand, 1, 'the later attempt (by ts_end) passed');
+      assert.equal(j.retried_features_cand, 1);
+    }
+    const s1 = JSON.parse(run('summary', '--in', put('o1.json', attempts(passLate, failEarly)), '--json').stdout);
+    const s2 = JSON.parse(run('summary', '--in', put('o2.json', attempts(failEarly, passLate)), '--json').stdout);
+    assert.deepEqual(s1.features.find((f) => f.feature === fid(0)), s2.features.find((f) => f.feature === fid(0)));
+    assert.equal(s1.features.find((f) => f.feature === fid(0)).verdict, 'pass');
+  });
+  test('a row without a valid ts_end sorts before the rows that have one; equal times keep file order', () => {
+    const j = JSON.parse(compare(base(), attempts({ run: 'a', verdict: 'pass', ts_end: at(10) }, { run: 'b', verdict: 'fail', ts_end: 'yesterday' })).stdout);
+    assert.equal(j.pass_rate_cand, 1, 'the undated fail sorts first');
+    const k = JSON.parse(compare(base(), attempts({ run: 'a', verdict: 'pass', ts_end: at(10) }, { run: 'b', verdict: 'fail', ts_end: at(10) })).stdout);
+    assert.ok(k.pass_rate_cand < 1, 'equal times: file order, the fail is last');
+  });
+});
