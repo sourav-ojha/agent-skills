@@ -808,6 +808,7 @@ export function startChecks(ctx) {
   const rd = readJson(path.join(ctx.fh, 'readiness', `${ctx.key}.json`));
   const level = rd && Number.isInteger(rd.level) ? rd.level : null;
   need(!(level >= 4) || rd.base !== ctx.base, `the stored readiness result is ${level === null ? 'missing' : `level ${level}`}${rd && rd.base !== ctx.base ? ' for another base' : ''}, level 4 is required`, 'run "deliver readiness" in a checkout of the base branch and fix what it lists');
+  need(p.review.required === true, 'review.required is true, and the factory driver has no reviewer to record a verdict', `set "review": { "required": false } in ${CONFIG_PATH} (the review gate is for the interactive deliver loop; factory runs rely on verification), or remove the review key`);
   need(p.local_checks.length > 0, 'local_checks are configured, and deliver built runs them outside the untrusted-code sandbox', 'run those checks in CI (checks.required) for factory runs, and set local_checks to []');
   const prot = requiredStatusChecks({ gh: (...a) => { const r = ctx.gh(a); return { code: r.code, out: r.out.trim(), err: r.err.trim() }; }, repo: ctx.id.repo, base: ctx.base });
   need(p.checks.required.some((n) => n.toLowerCase() === VERIFIED), `checks.required names ${VERIFIED}, which is posted only after CI passed`, `remove "${VERIFIED}" from checks.required (branch protection requires it at merge)`);

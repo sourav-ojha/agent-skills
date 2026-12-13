@@ -14,6 +14,7 @@ export function fileProblems(policy) {
   const need = (bad, id, why, fix) => { if (bad) out.push({ id, why, fix }); };
   need(p.verification.required !== true, 'verification', 'verification.required is not true', 'set "verification": { "required": true } in .product/delivery.json and merge it to the base branch');
   need(!p.readiness || p.readiness.min_level < 4, 'readiness_level', 'the base config does not require readiness level 4', 'set "readiness": { "min_level": 4 } in .product/delivery.json on the base branch (deliver init then re-checks the stored result)');
+  need(p.review.required === true, 'review_required', 'review.required is true, and the factory driver has no reviewer to record a verdict', 'set "review": { "required": false } in .product/delivery.json (the review gate is for the interactive deliver loop; factory runs rely on verification), or remove the review key')
   need(p.local_checks.length > 0, 'local_checks', 'local_checks are configured, and deliver built runs them outside the untrusted-code sandbox', 'run those checks in CI (checks.required) for factory runs, and set local_checks to []');
   need(p.checks.required.some((n) => n.toLowerCase() === VERIFIED), 'required_verified', `checks.required names ${VERIFIED}, which is posted only after CI passed`, `remove "${VERIFIED}" from checks.required (branch protection requires it at merge)`);
   const a = p.app || {};

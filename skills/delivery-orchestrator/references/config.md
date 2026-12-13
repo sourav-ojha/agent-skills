@@ -122,6 +122,13 @@ Every key is optional. An unknown key or a wrong type is an error, so a typo can
 | `verification.model.author` | Model name for the scenario author session, or empty for the default. Letters, digits and . _ : - only, up to 80 characters. | text, up to 80 characters | `null` |
 | `verification.model.evaluator` | Model name for the browser evaluator session, or empty for the default. Letters, digits and . _ : - only, up to 80 characters. | text, up to 80 characters | `null` |
 
+**review**
+
+| Key | Meaning | Allowed | Default |
+|---|---|---|---|
+| `review.required` (sensitive) | Whether a feature needs an independent review verdict before it merges. With it on, `deliver merge` refuses until `deliver reviewed` recorded a pass bound to the exact commit that passed CI; a fail sends the feature back to fix. The verdict is recorded by the lead from a fresh-context reviewer, so this is tamper-evident, not tamper-proof. Turning it off removes the gate. factory run: must be false (the factory driver has no reviewer yet). | true or false | `false` |
+| `review.max_rounds` | Review fix rounds allowed per feature. After this many failed reviews, or when two reviews report the same findings, the feature is held for a person. | an integer, 0 to 5 | `2` |
+
 **readiness**
 
 | Key | Meaning | Allowed | Default |

@@ -4,8 +4,13 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added (delivery-orchestrator: independent review gate, `review.required`)
+- New config keys `review.required` (sensitive, default `false`, loosening needs a typed yes) and `review.max_rounds` (0-5, default 2), and the command `deliver reviewed ID --verdict pass|fail --head SHA [--findings .delivery/F]`. With the gate on, `deliver merge` refuses (not a hold) until a pass is recorded for exactly the commit that passed CI; a push after the verdict needs CI and a new review. A fail takes the findings (a JSON array of `{ severity, confidence, file, line, title, evidence }`, inside `.delivery/`), sends the feature to `fixing` (new edge `ci_passed -> fixing`), and prints them back; the same findings twice, or more than `max_rounds` failed reviews, hold the feature (`hold_kind: review`); `deliver retry` releases it and resets the rounds.
+- SKILL.md step 3b and `references/review.md`: the reviewer is a fresh-context, read-only sub-agent that sees the spec and the diff, never the implementer's summary.
+- Limits: tamper-evident only (the queue file is writable by the loop), so it does not replace branch protection. `factory run` refuses `review.required: true` (it has no reviewer yet). Source: audit item AD-009.
+
 ### Fixed (delivery-orchestrator: stale branch and clearer "run in progress" messages)
-- `deliver next`: a local feature branch left by an earlier run (its PR closed, or never opened) no longer stops the run. With no open PR from it, the branch is renamed to `<branch>-old-<sha7>` (the commits are kept, nothing is deleted) and the feature starts clean from the base. With an open PR from it, `next` still stops and says so.
+- `deliver next`: a local feature branch left by an earlier run (its PR closed, or never opened) no longer stops the run. With no open PR from it, the branch is renamed to `<branch>-old-<sha7>` (the commits are kept, nothing is deleted) and the feature starts clean from the base. When `origin` still holds a branch of that name (a closed PR leaves it), the new branch takes the next free name (`-2` to `-9`) so the push is not rejected. Either change is reported in the feature's `note` (`next`, `status --json`). With an open PR from the branch, `next` still stops and says so.
 - `deliver init` and `factory run` name the features that keep a run open (`FEATURE-007:awaiting_human, ...`) and the way out (`reset --yes`), instead of a bare "a run is in progress". Known limit: a queue still stays open while any feature is held, blocked or queued, so specs that became ready since are not added until it is reset or finished.
 
 ### Changed (delivery-orchestrator: one held PR no longer ends a dependency chain)

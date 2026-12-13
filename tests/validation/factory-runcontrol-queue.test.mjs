@@ -20,7 +20,7 @@ const EXPECTED = {
   ci_failed: ['fixing', 'blocked', 'awaiting_human'], // Phase 4: the convergence stop (deliver hold --kind no_progress only)
   verify_failed: ['fixing', 'blocked', 'awaiting_human'],
   fixing: ['pr_open', 'blocked', 'awaiting_human'],
-  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'],
+  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'fixing', 'awaiting_human', 'blocked'], // fixing: review findings (deliver reviewed --verdict fail)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
   awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing', 'ci_passed'], // ci_passed: the verification budget hold (Phase 1b, U48)
   blocked: ['skipped'],
@@ -28,7 +28,7 @@ const EXPECTED = {
   skipped: [],
 };
 
-test('transitions: exactly the new edges for budget holds (Phase 2 four, Phase 1b awaiting_human -> ci_passed) and the Phase 4 convergence stop, nothing else changed', () => {
+test('transitions: exactly the new edges for budget holds (Phase 2 four, Phase 1b awaiting_human -> ci_passed) and the Phase 4 convergence stop, plus ci_passed -> fixing for the review gate, nothing else changed', () => {
   assert.deepEqual(Q.TRANSITIONS, EXPECTED);
 });
 

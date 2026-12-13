@@ -426,11 +426,32 @@ test('a branch left by an earlier run (its PR closed or never opened) is renamed
   const again = e.d('next');
   assert.equal(again.code, 0, again.err + again.out);
   assert.equal(again.json.feature.branch, branch);
+  assert.match(again.json.feature.note, /kept earlier commits of .* as .*-old-[0-9a-f]{7}/, 'the rename is reported, not silent');
   assert.equal(sh(e.work, 'rev-parse', '--abbrev-ref', 'HEAD'), branch);
   assert.equal(sh(e.work, 'rev-parse', 'HEAD'), sh(e.work, 'rev-parse', 'main'), 'the new branch starts at the base tip');
   const kept = sh(e.work, 'branch', '--list', `${branch}-old-*`).replace(/^[* ]+/, '');
   assert.match(kept, new RegExp(`^${branch}-old-[0-9a-f]{7,}$`));
   assert.equal(sh(e.work, 'rev-parse', kept), oldTip, 'the earlier commits are kept under the new name');
+});
+
+test('a closed PR leaves its remote branch: the new run uses a fresh branch name, so the push is not rejected, and says so', () => {
+  const e = setup({ 'FEATURE-001': {} });
+  e.d('init');
+  const r = ship(e, 'FEATURE-001');
+  assert.equal(r.json.result, 'passed', r.err);
+  const branch = e.d('status', '--json').json.features[0].branch;
+  e.setGh((s) => { s.prs[0].state = 'CLOSED'; }); // closed without merging; origin still has the branch
+  sh(e.work, 'checkout', '-q', 'main');
+  assert.equal(e.d('reset', '--yes').code, 0);
+  assert.equal(e.d('init').code, 0);
+  const n = e.d('next');
+  assert.equal(n.code, 0, n.err + n.out);
+  assert.equal(n.json.feature.branch, `${branch}-2`);
+  assert.match(n.json.feature.note, new RegExp(`${branch}-old-[0-9a-f]{7}`));
+  build(e, 'FEATURE-001');
+  assert.equal(e.d('built', 'FEATURE-001', '--tier', 'T2').code, 0);
+  const pr = e.d('pr', 'FEATURE-001', '--title', 'feat: again', '--body-file', body(e));
+  assert.equal(pr.code, 0, pr.err + pr.out); // the push is not a rejected non-fast-forward
 });
 
 test('a branch with an open PR from an earlier run is someone\'s work: next refuses and changes nothing', () => {
@@ -458,6 +479,99 @@ test('init while a run is in progress names the features that are not finished',
   assert.match(r.err, /FEATURE-001:queued/);
   assert.match(r.err, /FEATURE-002:queued/);
   assert.match(r.err, /reset --yes/);
+});
+
+// ---- review gate (review.required) -----------------------------------------------------------------------------------
+const findingsFile = (e, list, name = 'findings.json') => { fs.mkdirSync(path.join(e.work, '.delivery'), { recursive: true }); fs.writeFileSync(path.join(e.work, '.delivery', name), JSON.stringify(list)); return `.delivery/${name}`; };
+const REVIEW_CFG = (r = {}) => ({ protected_branches: [], review: { required: true, ...r } });
+const FIND = (title = 'missing null check', file = 'src/a.js') => ({ severity: 'high', confidence: 'high', file, line: 3, title, evidence: 'x is read before it is checked' });
+const headOf = (e) => sh(e.work, 'rev-parse', 'HEAD');
+
+test('review gate: merge needs a pass bound to the exact head; a fail goes back to fix; a pass merges', () => {
+  const e = setup({ 'FEATURE-001': {} }, { config: REVIEW_CFG() });
+  assert.equal(e.d('init', '--merge', '--note', 'merge them').code, 0);
+  assert.equal(ship(e, 'FEATURE-001').json.result, 'passed');
+  const none = e.d('merge', 'FEATURE-001');
+  assert.notEqual(none.code, 0);
+  assert.match(none.err, /review is required/);
+  assert.equal(e.d('status', '--json').json.features[0].state, 'ci_passed', 'a missing review is not a hold');
+  const head = headOf(e);
+  assert.match(e.d('reviewed', 'FEATURE-001', '--verdict', 'pass', '--head', '0'.repeat(40)).err, /not the PR head/);
+  assert.match(e.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', head).err, /--findings/, 'a fail needs findings');
+  assert.match(e.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', head, '--findings', findingsFile(e, [])).err, /at least one finding/);
+  const bad = e.d('reviewed', 'FEATURE-001', '--verdict', 'maybe', '--head', head);
+  assert.match(bad.err, /--verdict/);
+  const f1 = e.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', head, '--findings', findingsFile(e, [FIND()]));
+  assert.equal(f1.code, 0, f1.err + f1.out);
+  assert.equal(f1.json.state, 'fixing');
+  assert.equal(f1.json.round, 1);
+  assert.equal(f1.json.of, 2);
+  fs.writeFileSync(path.join(e.work, 'src/fix.txt'), 'fix\n'); sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', 'fix: review finding');
+  assert.equal(e.d('push', 'FEATURE-001').code, 0);
+  assert.equal(e.d('ci', 'FEATURE-001', ...FAST).json.result, 'passed');
+  assert.match(e.d('merge', 'FEATURE-001').err, /review is required/, 'the earlier verdict does not cover the new head');
+  assert.equal(e.d('reviewed', 'FEATURE-001', '--verdict', 'pass', '--head', headOf(e)).code, 0);
+  const m = e.d('merge', 'FEATURE-001');
+  assert.equal(m.code, 0, m.err + m.out);
+  assert.equal(m.json.state, 'merged');
+});
+
+test('review gate: a pass for an older head does not cover a push made after it', () => {
+  const e = setup({ 'FEATURE-001': {} }, { config: REVIEW_CFG() });
+  e.d('init', '--merge', '--note', 'merge them');
+  ship(e, 'FEATURE-001');
+  const old = headOf(e);
+  assert.equal(e.d('reviewed', 'FEATURE-001', '--verdict', 'pass', '--head', old).code, 0);
+  // someone pushes another commit to the PR branch after the verdict
+  fs.writeFileSync(path.join(e.work, 'src/late.txt'), 'late\n'); sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', 'late'); sh(e.work, 'push', '-q', 'origin', 'HEAD');
+  const m = e.d('merge', 'FEATURE-001');
+  assert.equal(m.json.result, 'stale', m.out + m.err); // the merge is bound to the commit CI passed, as before
+  assert.equal(e.d('status', '--json').json.features[0].state, 'pr_open');
+  // CI on the new head, then the old verdict no longer covers it
+  assert.equal(e.d('ci', 'FEATURE-001', ...FAST).json.result, 'passed');
+  assert.match(e.d('merge', 'FEATURE-001').err, /review is required/);
+});
+
+test('review gate: the same findings twice, or too many rounds, hold the feature for a person', () => {
+  const e = setup({ 'FEATURE-001': {} }, { config: REVIEW_CFG({ max_rounds: 3 }) });
+  e.d('init', '--merge', '--note', 'merge them');
+  ship(e, 'FEATURE-001');
+  const round = (list, n) => {
+    const r = e.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', headOf(e), '--findings', findingsFile(e, list));
+    if (r.json?.state === 'fixing') { fs.writeFileSync(path.join(e.work, `src/fix${n}.txt`), `${n}\n`); sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', `fix ${n}`); e.d('push', 'FEATURE-001'); e.d('ci', 'FEATURE-001', ...FAST); }
+    return r;
+  };
+  assert.equal(round([FIND('a')], 1).json.state, 'fixing');
+  const same = round([FIND('a')], 2); // identical fingerprint: no progress
+  assert.equal(same.code, 2);
+  assert.equal(same.json.state, 'awaiting_human');
+  assert.match(same.json.reason, /same findings/);
+  assert.equal(same.json.hold_kind, 'review');
+
+  const e2 = setup({ 'FEATURE-001': {} }, { config: REVIEW_CFG({ max_rounds: 1 }) });
+  e2.d('init', '--merge', '--note', 'merge them');
+  ship(e2, 'FEATURE-001');
+  const r1 = e2.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', headOf(e2), '--findings', findingsFile(e2, [FIND('a')]));
+  assert.equal(r1.json.state, 'fixing');
+  fs.writeFileSync(path.join(e2.work, 'src/fix.txt'), 'x\n'); sh(e2.work, 'add', '-A'); sh(e2.work, 'commit', '-q', '-m', 'fix'); e2.d('push', 'FEATURE-001'); e2.d('ci', 'FEATURE-001', ...FAST);
+  const r2 = e2.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', headOf(e2), '--findings', findingsFile(e2, [FIND('b')]));
+  assert.equal(r2.code, 2);
+  assert.equal(r2.json.state, 'awaiting_human');
+  assert.match(r2.json.reason, /still open after 1 review round/);
+});
+
+test('review gate: off by default; a verdict is refused when the config does not ask for one; findings files stay inside .delivery', () => {
+  const e = setup({ 'FEATURE-001': {} });
+  e.d('init', '--merge', '--note', 'merge them');
+  ship(e, 'FEATURE-001');
+  assert.match(e.d('reviewed', 'FEATURE-001', '--verdict', 'pass', '--head', headOf(e)).err, /review\.required/);
+  assert.equal(e.d('merge', 'FEATURE-001').json.state, 'merged', 'no review needed when the config does not ask');
+
+  const r = setup({ 'FEATURE-001': {} }, { config: REVIEW_CFG() });
+  r.d('init', '--merge', '--note', 'merge them');
+  ship(r, 'FEATURE-001');
+  fs.writeFileSync(path.join(r.root, 'outside.json'), '[]');
+  assert.match(r.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', headOf(r), '--findings', path.join(r.root, 'outside.json')).err, /inside \.delivery/);
 });
 
 // ---- failures, safety ----------------------------------------------------------------------------------------------

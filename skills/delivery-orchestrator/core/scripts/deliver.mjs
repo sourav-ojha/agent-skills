@@ -41,7 +41,7 @@ const outcome = (o) => { emit(o); process.exitCode = 2; };
 
 const HELP = `commands: init [--features-dir D] [--only IDS] [--limit N] [--base B] [--merge --note "<user's words>"] [--checks A,B] [--no-ci] [--merge-t3] [--max-fix-rounds N] [--max-failures N] [--ci-budget S] [--dry-run]
     --dry-run also prints an advisory token estimate (median and p90 per queued feature from this machine's verified runs, by spec size; a warning for a feature whose builder p90 exceeds budgets.feature.tokens)
-  next | built ID [--tier T] | pr ID --title T --body-file .delivery/F | ci ID [--timeout S] [--interval S] [--grace S] | fix ID | push ID | merge ID [--settle S]
+  next | built ID [--tier T] | pr ID --title T --body-file .delivery/F | ci ID [--timeout S] [--interval S] [--grace S] | fix ID | push ID | reviewed ID --verdict pass|fail --head SHA [--findings .delivery/F] | merge ID [--settle S]
   retry ID [--no-ci] [--checks A,B] | block ID --reason R | skip ID --reason R | status [--json] | reset --yes
   hold ID --reason R [--kind K [--sha S --ids G1,G4]]   (factory driver only: a queue under FACTORY_HOME; from building/fixing only --kind budget; --kind budget also from ci_passed)
   unhold ID --to building|fixing|ci_passed   (factory driver only: resumes a budget hold)
@@ -394,7 +394,7 @@ C.init = async () => {
     policy: { ...config, autonomy: config.autonomy.explicit ? { level: config.autonomy.level } : undefined }, features,
     run_id: `${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${crypto.randomBytes(3).toString('hex')}`, // one id per init: records of separate runs never share a (run, feature) key
   };
-  const summary = { base, repo: q.repo, account: config.github.account || '(gh default)', merge: q.merge, protected_base: protectedBase, no_ci: q.no_ci, checks: q.checks, ignored_checks: config.checks.ignored, local_checks: config.local_checks.map((c) => c.name), hold_paths: config.hold_paths, git_auth: /^https:/i.test(url) ? 'https (uses the configured account)' : 'ssh/other (git uses your own key; the account setting applies to gh only)' };
+  const summary = { base, repo: q.repo, account: config.github.account || '(gh default)', merge: q.merge, protected_base: protectedBase, no_ci: q.no_ci, checks: q.checks, ignored_checks: config.checks.ignored, local_checks: config.local_checks.map((c) => c.name), hold_paths: config.hold_paths, review: config.review.required ? { required: true, max_rounds: config.review.max_rounds } : { required: false }, git_auth: /^https:/i.test(url) ? 'https (uses the configured account)' : 'ssh/other (git uses your own key; the account setting applies to gh only)' };
   const warnings = [];
   if (mergeIgnored) warnings.push(`--merge ignored: ${CONFIG_PATH} sets autonomy.level "L0" (PRs only); set autonomy.level "L1" in the config and merge it to ${base} to allow merging`);
   if (protectedBase) warnings.push(`"${base}" matches protected_branches: PRs will be opened and checked but this skill will never merge into it`);
@@ -591,21 +591,38 @@ C.next = () => {
   must(gitNet('fetch', 'origin'), 'git fetch');
   must(git('checkout', q.base), `git checkout ${q.base}`);
   if (git('merge', '--ff-only', OR(q.base)).code !== 0) die(`local ${q.base} has diverged from origin/${q.base}; fix it by hand, then run next again`);
-  const branch = `${q.policy.branch_prefix}${f.id.toLowerCase()}-${slugify(f.title)}`;
-  if (git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0) {
+  let branch = `${q.policy.branch_prefix}${f.id.toLowerCase()}-${slugify(f.title)}`;
+  const refOk = (r) => git('rev-parse', '--verify', '--quiet', r).code === 0;
+  const remoteHas = (b) => refOk(`refs/remotes/origin/${b}`);
+  const here = git('rev-parse', 'HEAD').out;
+  let reuse = false;
+  if (refOk(`refs/heads/${branch}`)) {
     // A crash between creating the branch and saving state leaves a branch at the base tip: reuse it. Anything else is earlier work.
     // With an open PR from it, that work is live: stop. Otherwise (the PR was closed, or none was ever opened) the commits are kept
     // under a new name (never deleted) and the feature starts clean from the base.
     const tip = git('rev-parse', `refs/heads/${branch}`).out;
-    if (tip !== git('rev-parse', 'HEAD').out) {
+    if (tip === here && !remoteHas(branch)) reuse = true;
+    else {
       const open = ghJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url,isCrossRepository'], 'gh pr list').filter((p) => !p.isCrossRepository);
       if (open.length) die(`branch ${branch} already exists locally with other commits and has an open PR (#${open[0].number}); merge or close it, or skip ${f.id}, then run next again`);
       const kept = `${branch}-old-${tip.slice(0, 7)}`;
       must(git('branch', '-m', branch, kept), `git branch -m ${branch} ${kept}`);
       f.note = `kept earlier commits of ${branch} as ${kept}`;
-      must(git('checkout', '-b', branch), 'git checkout -b');
-    } else must(git('checkout', branch), 'git checkout');
-  } else must(git('checkout', '-b', branch), 'git checkout -b');
+    }
+  }
+  if (!reuse && remoteHas(branch)) {
+    // The remote still holds the earlier branch (a closed PR leaves it): a fresh branch of the same name would be rejected as a
+    // non-fast-forward push. Use the next free name; a branch of that name left at the base tip by a crash is reused.
+    let pick = null;
+    for (let n = 2; n <= 9 && !pick; n++) {
+      const cand = `${branch}-${n}`;
+      if (refOk(`refs/heads/${cand}`)) { if (git('rev-parse', `refs/heads/${cand}`).out === here && !remoteHas(cand)) { pick = cand; reuse = true; } } else if (!remoteHas(cand)) pick = cand;
+    }
+    if (!pick) die(`branch ${branch} and its -2 to -9 variants already exist on origin; delete the stale remote branches, then run next again`);
+    f.note = `${f.note ? `${f.note}; ` : ''}origin already had ${branch}, so this run uses ${pick}`;
+    branch = pick;
+  }
+  if (reuse) must(git('checkout', branch), 'git checkout'); else must(git('checkout', '-b', branch), 'git checkout -b');
   f.branch = branch;
   f.base_sha = git('rev-parse', 'HEAD').out;
   f.ts_start ||= new Date().toISOString();
@@ -936,6 +953,72 @@ function ciFilesAt(pq, rev) {
   return [...new Set([...touchesCi(files), ...policy])];
 }
 
+// ---- review gate --------------------------------------------------------------------------------------------------------
+const SEVERITIES = ['critical', 'high', 'medium', 'low'];
+const CONFIDENCES = ['high', 'medium', 'low'];
+// The findings file is reviewer output: inside .delivery/, a regular file, small, an array of up to 50 objects. Everything in it is
+// data: strings are flattened and capped, an unknown severity or confidence becomes "medium".
+function readFindings(file) {
+  const abs = file ? path.resolve(root, file) : '';
+  const real = abs && fs.existsSync(abs) ? fs.realpathSync(abs) : '';
+  const state = fs.existsSync(dirState) ? fs.realpathSync(dirState) : '';
+  if (!real || !state || !real.startsWith(state + path.sep) || !fs.statSync(real).isFile() || fs.statSync(real).size > 60000) die('--findings must be a file inside .delivery/ (up to 60 KB)');
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(real, 'utf8')); } catch { die('--findings is not valid JSON (expected an array of { severity, confidence, file, line, title, evidence })'); }
+  if (!Array.isArray(raw) || raw.length > 50) die('--findings must be an array of at most 50 findings');
+  return raw.filter((x) => x && typeof x === 'object' && !Array.isArray(x) && flat(x.title, 160)).map((x) => ({
+    severity: SEVERITIES.includes(x.severity) ? x.severity : 'medium',
+    confidence: CONFIDENCES.includes(x.confidence) ? x.confidence : 'medium',
+    file: flat(x.file, 120),
+    line: Number.isInteger(x.line) && x.line > 0 ? x.line : null,
+    title: flat(x.title, 160),
+    evidence: flat(x.evidence, 300),
+  }));
+}
+const findingsSig = (list) => crypto.createHash('sha256').update(list.map((x) => `${x.file}|${x.title.toLowerCase()}`).sort().join('\n')).digest('hex').slice(0, 16);
+
+// Records the verdict of an independent review of the PR head that passed CI. pass: merge may go ahead. fail: the findings go back to
+// the implementer (fixing), at most review.max_rounds times; the same findings twice, or too many rounds, hold the feature.
+C.reviewed = () => {
+  const q = load(); const f = item(q);
+  need(f, 'ci_passed');
+  if (!['pass', 'fail'].includes(opt.verdict)) die('--verdict must be pass or fail');
+  if (!SHA.test(String(opt.head))) die('--head must be the full 40-character commit sha that was reviewed');
+  const bc = baseConfigNow(q.base);
+  if (!bc) die(`${CONFIG_PATH} on origin/${q.base} cannot be read; not recording a verdict`);
+  if (!bc.review.required) die(`review.required is not set in ${CONFIG_PATH} on origin/${q.base}: no verdict is recorded`);
+  const v = ghJson(['pr', 'view', String(f.pr.number), '--json', 'state,headRefOid'], 'gh pr view');
+  if (v.state !== 'OPEN') die(`PR #${f.pr.number} is ${v.state}`);
+  if (v.headRefOid !== opt.head) die(`${flat(opt.head, 40).slice(0, 8)} is not the PR head (${flat(v.headRefOid, 40).slice(0, 8)}): review the current head`);
+  if (f.ci_sha !== opt.head) die(`CI passed on ${String(f.ci_sha).slice(0, 8)}, not ${opt.head.slice(0, 8)}: run CI on the head first`);
+  const ts = new Date().toISOString();
+  if (opt.verdict === 'pass') {
+    f.review = { verdict: 'pass', head: opt.head, round: f.review_rounds || 0, ts };
+    save(q);
+    return emit({ id: f.id, state: f.state, review: 'pass', head: opt.head });
+  }
+  if (!opt.findings || opt.findings === true) die('--findings FILE is required with --verdict fail (what to fix, as JSON, inside .delivery/)');
+  const list = readFindings(opt.findings);
+  if (!list.length) die('a fail needs at least one finding (an array of { severity, confidence, file, line, title, evidence })');
+  const sig = findingsSig(list);
+  const max = bc.review.max_rounds;
+  const rounds = (f.review_rounds || 0) + 1;
+  const same = (f.review_sigs || []).at(-1) === sig;
+  f.review_rounds = rounds;
+  f.review_sigs = [...(f.review_sigs || []), sig].slice(-4);
+  f.review = { verdict: 'fail', head: opt.head, round: rounds, findings: list.length, sig, ts };
+  const holdFor = (why) => { f.hold_kind = 'review'; transition(f, 'awaiting_human', flat(why, 200)); save(q); return outcome({ id: f.id, state: f.state, reason: f.reason, hold_kind: 'review', round: rounds, of: max, findings: list }); };
+  if (same) return holdFor(`review reported the same findings again after fix round ${rounds - 1}: a person looks at them`);
+  if (rounds > max) return holdFor(`review findings still open after ${max} review round(s): a person looks at them`);
+  if (!clean()) die('the working tree is not clean');
+  if (branchNow() !== f.branch) must(git('checkout', f.branch), 'git checkout');
+  must(gitNet('fetch', 'origin', f.branch), 'git fetch');
+  if (git('merge', '--ff-only', OR(f.branch)).code !== 0) die(`local ${f.branch} and origin/${f.branch} have diverged; resolve it by hand`);
+  transition(f, 'fixing', `review round ${rounds}: ${list.length} finding(s)`);
+  save(q);
+  emit({ id: f.id, state: f.state, round: rounds, of: max, findings: list });
+};
+
 C.merge = () => {
   const q = load(); const f = item(q);
   need(f, 'ci_passed', 'verified');
@@ -968,6 +1051,9 @@ C.merge = () => {
   if (required && !queueInHome()) return hold(`verification is required but the queue file is not under FACTORY_HOME (it may be builder-writable): run merges through the factory driver`, 'verification');
   if (q.protected_base || isProtectedBranch(q.base, bc.protected_branches)) return hold(`"${q.base}" is a protected branch in this project's config (protected_branches): this skill never merges into it. The PR is ready for a person`);
   if (!q.merge) return hold('merging was not authorised for this run (config merge.mode is "pr-only" and --merge was not given): the PR is ready for you');
+  // Review gate: a pass recorded for exactly the commit that passed CI. The verdict is written by `deliver reviewed` (the lead, from a
+  // fresh-context reviewer), so this is tamper-evident, not tamper-proof. Not a hold: the next step is the review, not a person.
+  if (bc.review.required && !(f.review?.verdict === 'pass' && f.review.head === f.ci_sha)) die(`review is required by ${CONFIG_PATH} on origin/${q.base}: ${f.id} has no passing review for ${String(f.ci_sha).slice(0, 8)}; run the independent review, then "deliver reviewed ${f.id} --verdict pass --head ${f.ci_sha}"`);
   if (og('cat-file', '-e', `${f.ci_sha}^{commit}`).code !== 0) must(fetchRef(q, oUrl, f.branch, driver), 'git fetch');
   let ci = null; // recomputed on the verified commit with gitSafe, renames included; a git failure holds (after the gate, below)
   try { ci = [...new Set([...(f.ci_files || []), ...ciFilesAt(pq, f.ci_sha)])]; } catch { /* ci stays null */ }
@@ -1047,9 +1133,11 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
   q.stop = null;
   // Phase 1c: releasing the refusal after the infra holds were used up gives the feature its infra holds back (a person fixed Docker).
   if (f.hold_kind === 'infra_limit') f.infra_holds = 0;
+  const wasReview = f.hold_kind === 'review';
   f.hold_kind = null; delete f.budget_hold;
   // Phase 4: a person looked at the feature; the convergence stop starts counting again from the next failure.
   f.fail_sigs = [];
+  if (wasReview) { f.review_rounds = 0; f.review_sigs = []; f.review = null; } // a person looked at the findings: the review rounds start again
   transition(f, 'pr_open', 'retry');
   save(q);
   emit({ id: f.id, state: f.state, no_ci: q.no_ci, checks: q.checks, next: 'ci' });
@@ -1141,7 +1229,7 @@ C.reset = () => {
 };
 
 // ---- helpers ---------------------------------------------------------------------------------------------------------
-const pub = (f) => ({ id: f.id, title: f.title, spec: path.relative(root, f.file), state: f.state, branch: f.branch, tier: f.tier, pr: f.pr?.url, fix_rounds: f.fix_rounds, reason: f.reason, merged_sha: f.merged_sha, ci: f.ci });
+const pub = (f) => ({ id: f.id, title: f.title, spec: path.relative(root, f.file), state: f.state, branch: f.branch, note: f.note, tier: f.tier, pr: f.pr?.url, fix_rounds: f.fix_rounds, reason: f.reason, merged_sha: f.merged_sha, ci: f.ci });
 const counts = (q) => Object.fromEntries(Object.entries(summarize(q)).map(([k, v]) => [k, v.map((f) => f.id)]));
 
 if (!C[cmd]) die(`unknown command "${cmd}". ${HELP}`);

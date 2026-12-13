@@ -21,9 +21,10 @@ queued ──next──► building ──built──► built ──pr──►
 | verify_failed | the verification gate failed | `fix ID` (shares `max_fix_rounds` with `ci_failed`) or `block ID`; held (`no_progress`) like `ci_failed` |
 | awaiting_human | held: not authorised, T3, CI/ownership files touched, branch protection, no CI evidence | a person acts; a PR they merge is noticed by the next `next`; for CI evidence, `retry ID --checks ...` or `--no-ci` |
 | blocked | could not be delivered; work stashed, base checked out | `skip ID` or fix by hand |
-
-`next` on a feature whose branch name already exists locally with other commits: with an open PR from it, `next` stops (merge, close or skip it); with none, the old branch is renamed `<branch>-old-<sha7>` (kept, never deleted) and the feature starts clean from the base.
 | merged / skipped | terminal | |
+
+
+Stale branches in `next`: when the feature's branch name already exists locally with other commits, `next` stops if an open PR comes from it (merge, close or skip it). With no open PR the old branch is renamed `<branch>-old-<sha7>` (kept, never deleted) and the feature starts clean from the base. If `origin` still holds a branch of that name (a closed PR leaves it), the new branch gets the next free name (`<branch>-2`, up to `-9`) so the push is not rejected; either change is reported in the feature's `note` (`next` and `status --json`).
 
 Verification transitions: `ci_passed` → `verified` or `verify_failed`; `verify_failed` → `fixing` or `blocked`; `verified` → `merged`, `pr_open` (stale head), `awaiting_human` or `blocked`.
 
