@@ -1755,7 +1755,10 @@ export async function cmdRun(ctx) {
     if (d.code !== 0) refuse('deliver init refused (readiness gate, config or repository checks)', `run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs init --dir ${ctx.D} --dry-run" to see why`);
     if (!fs.existsSync(ctx.queueFile)) { ctx.out('no feature is ready'); return 0; }
   } else {
-    if (only.length || opt.limit) ctx.out('note: a run is in progress; --only and --limit apply to a new run only');
+    // A queue stays "in progress" while any feature is not merged or skipped (a held or blocked one included), so new ready specs are
+    // not picked up and --only/--limit are ignored. Say so, and name what keeps the run open and how to start a new one.
+    const openIds = q.features.filter((x) => !['merged', 'skipped'].includes(x.state));
+    if (only.length || opt.limit) ctx.out(`note: a run is in progress (${openIds.slice(0, 6).map((x) => `${x.id}:${x.state}`).join(', ')}${openIds.length > 6 ? `, +${openIds.length - 6} more` : ''}); --only and --limit apply to a new run only, and specs that became ready since are not added. Finish, skip or release those features, or run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs reset --yes" (merged PRs stay merged) to start a new run`);
     // Every refusal comes before the raise changes anything: the raised feature is checked as the active feature it will become.
     const raise = opt['raise-budget'] !== undefined ? planRaise(ctx, opt['raise-budget']) : null;
     for (const f of q.features.filter((x) => !TERMINAL.includes(x.state))) {

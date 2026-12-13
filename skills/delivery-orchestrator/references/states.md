@@ -10,7 +10,7 @@ queued ──next──► building ──built──► built ──pr──►
 
 | State | Meaning | Next command |
 |---|---|---|
-| queued | waiting its turn, or waiting on a dependency held for a person (`status --json` lists these under `waiting`) | `next` |
+| queued | waiting its turn, or waiting on a dependency held for a person, directly or through another waiting feature (`status --json` lists these under `waiting`; `skip` the held feature to skip them instead) | `next` |
 | building | branch created, implementer working | `built ID` |
 | built | commits and `delivery: complete` verified | `pr ID` |
 | pr_open | PR open, CI not yet passed | `ci ID` |
@@ -21,6 +21,8 @@ queued ──next──► building ──built──► built ──pr──►
 | verify_failed | the verification gate failed | `fix ID` (shares `max_fix_rounds` with `ci_failed`) or `block ID`; held (`no_progress`) like `ci_failed` |
 | awaiting_human | held: not authorised, T3, CI/ownership files touched, branch protection, no CI evidence | a person acts; a PR they merge is noticed by the next `next`; for CI evidence, `retry ID --checks ...` or `--no-ci` |
 | blocked | could not be delivered; work stashed, base checked out | `skip ID` or fix by hand |
+
+`next` on a feature whose branch name already exists locally with other commits: with an open PR from it, `next` stops (merge, close or skip it); with none, the old branch is renamed `<branch>-old-<sha7>` (kept, never deleted) and the feature starts clean from the base.
 | merged / skipped | terminal | |
 
 Verification transitions: `ci_passed` → `verified` or `verify_failed`; `verify_failed` → `fixing` or `blocked`; `verified` → `merged`, `pr_open` (stale head), `awaiting_human` or `blocked`.

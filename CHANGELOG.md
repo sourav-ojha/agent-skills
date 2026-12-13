@@ -4,6 +4,10 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Fixed (delivery-orchestrator: stale branch and clearer "run in progress" messages)
+- `deliver next`: a local feature branch left by an earlier run (its PR closed, or never opened) no longer stops the run. With no open PR from it, the branch is renamed to `<branch>-old-<sha7>` (the commits are kept, nothing is deleted) and the feature starts clean from the base. With an open PR from it, `next` still stops and says so.
+- `deliver init` and `factory run` name the features that keep a run open (`FEATURE-007:awaiting_human, ...`) and the way out (`reset --yes`), instead of a bare "a run is in progress". Known limit: a queue still stays open while any feature is held, blocked or queued, so specs that became ready since are not added until it is reset or finished.
+
 ### Changed (delivery-orchestrator: one held PR no longer ends a dependency chain)
 - `pickNext` skips the dependents of a `blocked` or `skipped` feature as before, but the dependents of a feature held for a person (`awaiting_human`: not authorised, T3, hold paths, anti-gaming, budget) now stay `queued` instead of being skipped for good. `deliver next` prints `done` with a `waiting` list (`[{ id, on }]`) and the reason `waiting for a person`, and `status --json` gains `waiting`. When the person merges the held PR, the next `deliver next` notices it (as before) and the dependents proceed in the same run, with no new `init`. This reverses the earlier rule that dependents of a budget-held feature are skipped; `deliver unhold` and `factory run --raise-budget` can now resume the chain. Source: the audit in `docs/audit/2026-12-13-autonomous-delivery-audit.md` (item AD-002).
 

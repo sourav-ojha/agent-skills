@@ -335,7 +335,10 @@ function baseConfigNow(base, at = OR(base)) {
 }
 
 C.init = async () => {
-  if (fs.existsSync(file)) { const q = load(); if (q.features.some((f) => !['merged', 'skipped'].includes(f.state))) die('a run is in progress; use status, or reset --yes to discard its state'); }
+  if (fs.existsSync(file)) { const q = load(); {
+    const open = q.features.filter((f) => !['merged', 'skipped'].includes(f.state));
+    if (open.length) die(`a run is in progress (${open.slice(0, 6).map((f) => `${f.id}:${f.state}`).join(', ')}${open.length > 6 ? `, +${open.length - 6} more` : ''}); use status or next, or reset --yes to discard its state (merged PRs stay merged)`);
+  } }
   const top = git('rev-parse', '--show-toplevel');
   if (top.code !== 0) die('not a git repository');
   if (fs.realpathSync(top.out) !== fs.realpathSync(root)) die(`run from the repository root (${top.out}); --dir points at a subfolder`);
@@ -581,7 +584,7 @@ C.next = () => {
   if (f && resume) { extra.feature = f.id; return emit({ resume: true, feature: pub(f), base: q.base }); }
   if (stop || !f) {
     const w = waiting(q);
-    const reason = stop || (w.length ? `waiting for a person: ${w.length} feature(s) wait on a held feature; merge or release it, then run next again` : 'queue finished');
+    const reason = stop || (w.length ? `waiting for a person: ${w.length} feature(s) wait on a held feature; merge or release it (or skip it, which skips them), then run next again` : 'queue finished');
     return emit({ done: true, reason, ...(w.length ? { waiting: w } : {}), summary: counts(q) });
   }
   if (!clean()) die('the working tree is not clean; resolve it before starting the next feature');
@@ -590,9 +593,18 @@ C.next = () => {
   if (git('merge', '--ff-only', OR(q.base)).code !== 0) die(`local ${q.base} has diverged from origin/${q.base}; fix it by hand, then run next again`);
   const branch = `${q.policy.branch_prefix}${f.id.toLowerCase()}-${slugify(f.title)}`;
   if (git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0) {
-    // A crash between creating the branch and saving state leaves a branch at the base tip: reuse it. Anything else is someone's work.
-    if (git('rev-parse', `refs/heads/${branch}`).out !== git('rev-parse', 'HEAD').out) die(`branch ${branch} already exists locally with other commits; delete or rename it, then run next again`);
-    must(git('checkout', branch), 'git checkout');
+    // A crash between creating the branch and saving state leaves a branch at the base tip: reuse it. Anything else is earlier work.
+    // With an open PR from it, that work is live: stop. Otherwise (the PR was closed, or none was ever opened) the commits are kept
+    // under a new name (never deleted) and the feature starts clean from the base.
+    const tip = git('rev-parse', `refs/heads/${branch}`).out;
+    if (tip !== git('rev-parse', 'HEAD').out) {
+      const open = ghJson(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url,isCrossRepository'], 'gh pr list').filter((p) => !p.isCrossRepository);
+      if (open.length) die(`branch ${branch} already exists locally with other commits and has an open PR (#${open[0].number}); merge or close it, or skip ${f.id}, then run next again`);
+      const kept = `${branch}-old-${tip.slice(0, 7)}`;
+      must(git('branch', '-m', branch, kept), `git branch -m ${branch} ${kept}`);
+      f.note = `kept earlier commits of ${branch} as ${kept}`;
+      must(git('checkout', '-b', branch), 'git checkout -b');
+    } else must(git('checkout', branch), 'git checkout');
   } else must(git('checkout', '-b', branch), 'git checkout -b');
   f.branch = branch;
   f.base_sha = git('rev-parse', 'HEAD').out;

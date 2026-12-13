@@ -128,13 +128,23 @@ export function pickNext(q) {
   return { item: null };
 }
 
-// Queued features that cannot start yet because a dependency has not merged: [{ id, on: [dependency ids] }].
+// Queued features that wait on a person: a dependency is held (awaiting_human) or is itself waiting this way. [{ id, on: [dependency ids] }].
+// A dependency that is merely queued or being worked on is ordinary ordering, not a wait, and is not listed.
 export function waiting(q) {
+  const byId = new Map(q.features.map((f) => [f.id, f]));
+  const memo = new Map();
+  const isWaiting = (f) => {
+    if (memo.has(f.id)) return memo.get(f.id);
+    memo.set(f.id, false); // a cycle cannot loop
+    const w = f.state === 'queued' && f.deps.some((d) => { const x = byId.get(d); return x && x.state !== 'merged' && (x.state === 'awaiting_human' || isWaiting(x)); });
+    memo.set(f.id, w);
+    return w;
+  };
   const out = [];
   for (const f of q.features) {
-    if (f.state !== 'queued') continue;
-    const on = f.deps.filter((d) => { const x = q.features.find((y) => y.id === d); return x && x.state !== 'merged'; });
-    if (on.length) out.push({ id: f.id, on });
+    if (!isWaiting(f)) continue;
+    const on = f.deps.filter((d) => { const x = byId.get(d); return x && x.state !== 'merged' && (x.state === 'awaiting_human' || isWaiting(x)); });
+    out.push({ id: f.id, on });
   }
   return out;
 }

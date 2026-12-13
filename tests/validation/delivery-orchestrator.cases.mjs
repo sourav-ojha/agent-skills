@@ -377,6 +377,16 @@ test('a held feature leaves its dependents waiting, and a PR merged by hand unbl
   assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['merged', 'building', 'queued']);
 });
 
+test('skipping the held feature skips its waiting dependents on the next run', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  e.d('init');
+  ship(e, 'FEATURE-001');
+  assert.equal(e.d('merge', 'FEATURE-001').code, 2);
+  assert.equal(e.d('skip', 'FEATURE-001', '--reason', 'PR closed').json.state, 'skipped');
+  assert.equal(e.d('next').json.done, true);
+  assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['skipped', 'skipped']);
+});
+
 test('a blocked or skipped dependency still skips its dependents; only a hold for a person makes them wait', () => {
   const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' }, 'FEATURE-003': { deps: 'FEATURE-002' } });
   e.d('init');
@@ -392,9 +402,62 @@ test('queue: waiting() lists queued features whose dependency is not merged', ()
   const mk = (id, state, deps = []) => ({ id, state, deps, history: [] });
   const qq = { features: [mk('FEATURE-001', 'awaiting_human'), mk('FEATURE-002', 'queued', ['FEATURE-001']), mk('FEATURE-003', 'queued', ['FEATURE-001', 'FEATURE-002']), mk('FEATURE-004', 'queued')] };
   assert.deepEqual(q.waiting(qq), [{ id: 'FEATURE-002', on: ['FEATURE-001'] }, { id: 'FEATURE-003', on: ['FEATURE-001', 'FEATURE-002'] }]);
+  const mid = { features: [mk('FEATURE-001', 'building'), mk('FEATURE-002', 'queued', ['FEATURE-001'])] };
+  assert.deepEqual(q.waiting(mid), [], 'ordinary ordering behind a feature being worked on is not a wait');
+  const mixed = { features: [mk('FEATURE-001', 'awaiting_human'), mk('FEATURE-002', 'blocked'), mk('FEATURE-003', 'queued', ['FEATURE-001', 'FEATURE-002'])] };
+  assert.equal(q.pickNext(mixed).item, null);
+  assert.equal(mixed.features[2].state, 'skipped', 'a dead dependency wins over a held one');
   const p = q.pickNext(qq);
   assert.equal(p.item.id, 'FEATURE-004', 'an independent feature still runs while the others wait');
   assert.equal(qq.features[1].state, 'queued');
+});
+
+// ---- stale branches and a run in progress ------------------------------------------------------------------------------
+test('a branch left by an earlier run (its PR closed or never opened) is renamed, never deleted, and the feature starts clean', () => {
+  const e = setup({ 'FEATURE-001': {} });
+  e.d('init');
+  const first = e.d('next');
+  const branch = first.json.feature.branch;
+  build(e, 'FEATURE-001');
+  const oldTip = sh(e.work, 'rev-parse', branch);
+  sh(e.work, 'checkout', '-q', 'main');
+  assert.equal(e.d('reset', '--yes').code, 0);
+  assert.equal(e.d('init').code, 0);
+  const again = e.d('next');
+  assert.equal(again.code, 0, again.err + again.out);
+  assert.equal(again.json.feature.branch, branch);
+  assert.equal(sh(e.work, 'rev-parse', '--abbrev-ref', 'HEAD'), branch);
+  assert.equal(sh(e.work, 'rev-parse', 'HEAD'), sh(e.work, 'rev-parse', 'main'), 'the new branch starts at the base tip');
+  const kept = sh(e.work, 'branch', '--list', `${branch}-old-*`).replace(/^[* ]+/, '');
+  assert.match(kept, new RegExp(`^${branch}-old-[0-9a-f]{7,}$`));
+  assert.equal(sh(e.work, 'rev-parse', kept), oldTip, 'the earlier commits are kept under the new name');
+});
+
+test('a branch with an open PR from an earlier run is someone\'s work: next refuses and changes nothing', () => {
+  const e = setup({ 'FEATURE-001': {} });
+  e.d('init');
+  const r = ship(e, 'FEATURE-001');
+  assert.equal(r.json.result, 'passed', r.err);
+  const branch = e.d('status', '--json').json.features[0].branch;
+  sh(e.work, 'checkout', '-q', 'main');
+  assert.equal(e.d('reset', '--yes').code, 0);
+  assert.equal(e.d('init').code, 0);
+  const n = e.d('next');
+  assert.notEqual(n.code, 0);
+  assert.match(n.err, /open PR/);
+  assert.match(n.err, new RegExp(branch));
+  assert.equal(sh(e.work, 'branch', '--list', `${branch}-old-*`), '', 'nothing was renamed');
+});
+
+test('init while a run is in progress names the features that are not finished', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  e.d('init');
+  const r = e.d('init');
+  assert.notEqual(r.code, 0);
+  assert.match(r.err, /run is in progress/);
+  assert.match(r.err, /FEATURE-001:queued/);
+  assert.match(r.err, /FEATURE-002:queued/);
+  assert.match(r.err, /reset --yes/);
 });
 
 // ---- failures, safety ----------------------------------------------------------------------------------------------
@@ -436,7 +499,9 @@ test('safety: control characters and shell syntax in titles and reasons are data
   const dup = setup();
   dup.d('init');
   sh(dup.work, 'checkout', '-q', '-b', 'feat/feature-001-feature-feature-001'); fs.writeFileSync(path.join(dup.work, 'x.txt'), 'x'); sh(dup.work, 'add', '-A'); sh(dup.work, 'commit', '-q', '-m', 'someone else'); sh(dup.work, 'checkout', '-q', 'main');
-  assert.match(dup.d('next').err, /already exists locally with other commits/);
+  const kept = dup.d('next'); // no open PR from it: the commits are kept under a new name, the feature starts clean
+  assert.equal(kept.code, 0, kept.err);
+  assert.match(sh(dup.work, 'branch', '--list', 'feat/feature-001-feature-feature-001-old-*'), /-old-[0-9a-f]{7}/);
   const same = setup();
   same.d('init');
   sh(same.work, 'branch', 'feat/feature-001-feature-feature-001'); // crash after creating the branch, before saving state: reuse it
