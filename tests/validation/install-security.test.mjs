@@ -98,7 +98,7 @@ const cmdErrors = (fm) => errorsOf(validate(commandRoot(fm))).filter((m) => /all
 const doc = (tools) => `---\ndescription: x\n${tools}\n---\nbody\n`;
 
 test('validator: a slash command may pre-approve only the exact read-only commands', () => {
-  for (const ok of ['allowed-tools: Read, Grep', 'allowed-tools: Bash(gh pr view:*), Bash(git  merge-base:*), Read', 'allowed-tools:\n  - Read\n  - Bash(gh pr diff:*)', 'allowed-tools: [Read, Bash(git status:*)]']) assert.deepEqual(cmdErrors(doc(ok)), [], ok);
+  for (const ok of ['allowed-tools: Read, Grep', 'allowed-tools: [Read,\n  Bash(gh pr view:*)]', 'allowed-tools: Bash(gh pr view:*), Bash(git  merge-base:*), Read', 'allowed-tools:\n  - Read\n  - Bash(gh pr diff:*)', 'allowed-tools: [Read, Bash(git status:*)]']) assert.deepEqual(cmdErrors(doc(ok)), [], ok);
 });
 
 test('validator: bare Bash, wildcards, broad prefixes and write-capable commands are errors in every YAML form', () => {
@@ -108,7 +108,7 @@ test('validator: bare Bash, wildcards, broad prefixes and write-capable commands
     'allowed-tools: Bash(git push:*)', 'allowed-tools: Bash(git branch:*)', 'allowed-tools: Bash(git -C . push:*)', 'allowed-tools: Bash(gh api:*)', 'allowed-tools: Bash(gh pr merge:*)',
     'allowed-tools: Bash(git diff:*)', 'allowed-tools: Bash(git show:*)', 'allowed-tools: Bash(git log:*)', 'allowed-tools: Bash(git symbolic-ref:*)',
     'allowed-tools: Bash(gh pr view)', 'allowed-tools: Bash(gh pr view:x)',
-    'allowed-tools:\n  - Read\n  - Bash', 'allowed-tools: Read\nallowed-tools: Bash', '"allowed-tools": Bash', "'allowed-tools': Bash", 'allowed_tools: Bash', 'allowed-tools: &t Bash', 'allowed-tools: *t', 'allowed-tools: !!str Bash', 'allowed-tools: [Read,\n  Bash]', 'allowed-tools: >-\n  Bash', 'allowed-tools: Write, Read', 'allowed-tools: Edit',
+    'allowed-tools:\n  - Read\n  - Bash', 'allowed-tools: Read\nallowed-tools: Bash', '"allowed-tools": Bash', "'allowed-tools': Bash", 'allowed_tools: Bash', 'allowed-tools: &t Bash', 'allowed-tools: "Bash"', "allowed-tools: 'Bash'", 'allowed-tools: Read # Bash', 'allowed-tools: Read\n"x": 1\n', '"allowed\\x2dtools": Bash', 'allowed-tools: [Read,\n"Bash"]', 'allowed-tools: [Read,\nBash]', 'allowed-tools: Bаsh', 'Allowed-Tools: Bash', 'allowed-tools: Read\nBash', 'allowed-tools: {a: Bash}', 'allowed-tools: |\n  Bash', 'allowed-tools: *t', 'allowed-tools: !!str Bash', 'allowed-tools: [Read,\n  Bash]', 'allowed-tools: >-\n  Bash', 'allowed-tools: Write, Read', 'allowed-tools: Edit',
   ];
   for (const b of bad) assert.ok(cmdErrors(doc(b)).length > 0, b);
   assert.ok(cmdErrors(doc('allowed-tools: Bash').replace(/\n/g, '\r\n')).length > 0, 'CRLF file');

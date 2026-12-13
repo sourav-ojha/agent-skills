@@ -252,19 +252,26 @@ if (root === path.join(REPO, 'skills')) {
 const READ_ONLY_BASH = new Set(['gh pr view', 'gh pr diff', 'gh pr checks', 'gh issue view', 'gh auth status', 'git merge-base', 'git rev-parse', 'git status']);
 const NEVER_PREAPPROVED = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 export function commandToolErrors(text) {
-  // Fail closed: if the frontmatter or the allowed-tools key cannot be read exactly as expected, that is an error, never "nothing to check".
+  // Fail closed. Commands must write their frontmatter in a plain subset that this check reads exactly the way YAML does: lowercase unquoted
+  // top-level keys, indented continuations, and plain unquoted allowed-tools values. Anything else (quoted keys, escapes, odd line starts,
+  // non-ASCII in the tools list, a duplicate or differently-cased key) is an error, because a regex cannot see what a YAML parser would.
   const t = String(text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   if (!t.startsWith('---')) return [];
   const fm = (t.match(/^---\n([\s\S]*?)\n---(?:\n|$)/) || [])[1];
   if (fm === undefined) return ['frontmatter is not closed or not readable; allowed-tools cannot be checked'];
+  const lines = fm.split('\n');
+  const KEY = /^[a-z][a-z0-9_-]*[ \t]*:/;
+  const bad = lines.find((l) => l !== '' && !KEY.test(l) && !/^[ \t]/.test(l) && !/^-[ \t]/.test(l));
+  if (bad !== undefined) return [`frontmatter line is not a plain "key: value", an indented continuation or a "- " item (${JSON.stringify(bad.slice(0, 40))}); allowed-tools cannot be checked reliably`];
   const keyed = fm.match(/allowed[-_ ]?tools/gi) || [];
   if (!keyed.length) return [];
-  // the value of allowed-tools in any YAML form: inline, flow list, block list or folded scalar (up to the next top-level key)
-  const found = [...fm.matchAll(/^allowed-tools[ \t]*:([\s\S]*?)(?=^[A-Za-z_"'][^\n]*?[ \t]*:|(?![\s\S]))/gm)];
-  if (found.length !== 1 || keyed.length !== 1) return ['allowed-tools must appear exactly once, as a plain unquoted key at the start of a line'];
-  const value = found[0][1];
-  const outsideParens = value.replace(/\([^)]*\)/g, '');
-  if (/[&!{}*]/.test(outsideParens)) return ['allowed-tools uses YAML anchors, aliases, tags or maps; list the tools plainly so they can be checked'];
+  const at = lines.map((l, i) => (/^allowed-tools[ \t]*:/.test(l) ? i : -1)).filter((i) => i !== -1);
+  if (at.length !== 1 || keyed.length !== 1) return ['allowed-tools must appear exactly once, as a plain lowercase key at the start of a line'];
+  let end = at[0] + 1;
+  while (end < lines.length && !KEY.test(lines[end])) end++;
+  const value = [lines[at[0]].replace(/^allowed-tools[ \t]*:/, ''), ...lines.slice(at[0] + 1, end)].join('\n');
+  if (/[^\x20-\x7e\n]/.test(value) || /["'\\#&!{}|]/.test(value.replace(/\([^)]*\)/g, '')) || /\*/.test(value.replace(/:\*\)/g, ')')) || /["'\\]/.test(value)) return ['allowed-tools must be plain ASCII with no quotes, escapes, comments, anchors, aliases, tags or maps; list the tools plainly so they can be checked'];
+  if ((value.match(/\[/g) || []).length !== (value.match(/\]/g) || []).length) return ['allowed-tools has an unbalanced flow list'];
   const errs = [];
   for (const t of value.match(/[A-Za-z_][\w.-]*(?:\([^)]*\))?/g) || []) {
     const mm = /^([\w.-]+)(?:\(([^)]*)\))?$/.exec(t);
