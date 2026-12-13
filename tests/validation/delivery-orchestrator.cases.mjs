@@ -357,13 +357,44 @@ test('merge guards: head changed after CI is stale; behind updates the branch; c
   assert.equal(blocked.gh().prs[0].state, 'OPEN');
 });
 
-test('a PR merged by hand unblocks its dependents on the next run', () => {
-  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+test('a held feature leaves its dependents waiting, and a PR merged by hand unblocks them in the same run', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' }, 'FEATURE-003': { deps: 'FEATURE-002' } });
   e.d('init');
   ship(e, 'FEATURE-001');
   assert.equal(e.d('merge', 'FEATURE-001').code, 2); // not authorised: awaiting a person
-  e.d('next'); // FEATURE-002 is skipped while 001 is not merged
-  assert.equal(e.d('status', '--json').json.features[1].state, 'skipped');
+  const wait = e.d('next'); // nothing can start: the dependents wait, they are not skipped
+  assert.equal(wait.code, 0);
+  assert.equal(wait.json.done, true);
+  assert.match(wait.json.reason, /waiting for a person/);
+  assert.deepEqual(wait.json.waiting, [{ id: 'FEATURE-002', on: ['FEATURE-001'] }, { id: 'FEATURE-003', on: ['FEATURE-002'] }]);
+  const st = e.d('status', '--json').json;
+  assert.deepEqual(st.features.map((f) => f.state), ['awaiting_human', 'queued', 'queued']);
+  assert.deepEqual(st.waiting.map((w) => w.id), ['FEATURE-002', 'FEATURE-003']);
+  // the person merges the PR on GitHub
+  e.setGh((s) => { const p = s.prs[0]; p.state = 'MERGED'; p.mergeSha = 'a'.repeat(40); });
+  const go = e.d('next');
+  assert.equal(go.json.feature.id, 'FEATURE-002', go.out + go.err);
+  assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['merged', 'building', 'queued']);
+});
+
+test('a blocked or skipped dependency still skips its dependents; only a hold for a person makes them wait', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' }, 'FEATURE-003': { deps: 'FEATURE-002' } });
+  e.d('init');
+  e.d('next');
+  assert.equal(e.d('block', 'FEATURE-001', '--reason', 'cannot build').json.state, 'blocked');
+  const n = e.d('next');
+  assert.equal(n.json.done, true);
+  assert.equal(n.json.waiting, undefined, 'nothing waits on a person');
+  assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['blocked', 'skipped', 'skipped']);
+});
+
+test('queue: waiting() lists queued features whose dependency is not merged', () => {
+  const mk = (id, state, deps = []) => ({ id, state, deps, history: [] });
+  const qq = { features: [mk('FEATURE-001', 'awaiting_human'), mk('FEATURE-002', 'queued', ['FEATURE-001']), mk('FEATURE-003', 'queued', ['FEATURE-001', 'FEATURE-002']), mk('FEATURE-004', 'queued')] };
+  assert.deepEqual(q.waiting(qq), [{ id: 'FEATURE-002', on: ['FEATURE-001'] }, { id: 'FEATURE-003', on: ['FEATURE-001', 'FEATURE-002'] }]);
+  const p = q.pickNext(qq);
+  assert.equal(p.item.id, 'FEATURE-004', 'an independent feature still runs while the others wait');
+  assert.equal(qq.features[1].state, 'queued');
 });
 
 // ---- failures, safety ----------------------------------------------------------------------------------------------

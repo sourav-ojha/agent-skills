@@ -144,11 +144,12 @@ test('unhold refuses: non-budget hold, wrong state, bad --to, queue outside FACT
   assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).features[0].state, 'awaiting_human');
 });
 
-test('pickNext skips the dependents of a budget-held feature', (t) => {
+test('pickNext leaves the dependents of a budget-held feature waiting (the hold is resumable), not skipped', (t) => {
   const r = repo(); t.after(() => fs.rmSync(r.root, { recursive: true, force: true }));
   r.setState('awaiting_human', { hold_kind: 'budget', budget_hold: { from: 'building' } });
   const q = r.read();
   const p = Q.pickNext(q);
   assert.equal(p.item, null);
-  assert.equal(q.features[1].state, 'skipped');
+  assert.equal(q.features[1].state, 'queued');
+  assert.deepEqual(Q.waiting(q).map((w) => w.id), [q.features[1].id]);
 });

@@ -8,7 +8,7 @@ import readline from 'node:readline/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { logEvent, runId } from './lib/runlog.mjs';
-import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, discover, buildQueue, pickNext, runStop, slugify, touchesCi, summarize, overrideValid } from './lib/queue.mjs';
+import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, discover, buildQueue, pickNext, waiting, runStop, slugify, touchesCi, summarize, overrideValid } from './lib/queue.mjs';
 import { parseConfig, CONFIG_PATH, isProtectedBranch, matchesAny, remoteHost, isHttps } from './lib/config.mjs';
 import { prepareImages, dockerCli, InfraFault } from './lib/services.mjs';
 import { fileURLToPath } from 'node:url';
@@ -579,7 +579,11 @@ C.next = () => {
   for (const x of q.features) if (before.get(x.id) !== x.state) note(x); // dependency skips are made inside queue.mjs
   save(q);
   if (f && resume) { extra.feature = f.id; return emit({ resume: true, feature: pub(f), base: q.base }); }
-  if (stop || !f) return emit({ done: true, reason: stop || 'queue finished', summary: counts(q) });
+  if (stop || !f) {
+    const w = waiting(q);
+    const reason = stop || (w.length ? `waiting for a person: ${w.length} feature(s) wait on a held feature; merge or release it, then run next again` : 'queue finished');
+    return emit({ done: true, reason, ...(w.length ? { waiting: w } : {}), summary: counts(q) });
+  }
   if (!clean()) die('the working tree is not clean; resolve it before starting the next feature');
   must(gitNet('fetch', 'origin'), 'git fetch');
   must(git('checkout', q.base), `git checkout ${q.base}`);
@@ -1110,7 +1114,7 @@ C.status = () => {
   const q = load();
   refresh(q); save(q);
   const stop = runStop(q);
-  const out = { repo: q.repo, base: q.base, protected_base: q.protected_base, merge: q.merge, no_ci: q.no_ci, checks: q.checks, stop: stop || null, summary: counts(q), features: q.features.map(pub) };
+  const out = { repo: q.repo, base: q.base, protected_base: q.protected_base, merge: q.merge, no_ci: q.no_ci, checks: q.checks, stop: stop || null, summary: counts(q), waiting: waiting(q), features: q.features.map(pub) };
   if (opt.json) return emit(out);
   for (const f of q.features) console.log(`${f.id}  ${f.state.padEnd(15)} ${f.pr ? f.pr.url : ''}${f.reason ? `  (${f.reason})` : ''}`);
   if (stop) console.log(`STOPPED: ${stop}`);

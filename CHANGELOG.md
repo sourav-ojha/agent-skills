@@ -4,6 +4,9 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Changed (delivery-orchestrator: one held PR no longer ends a dependency chain)
+- `pickNext` skips the dependents of a `blocked` or `skipped` feature as before, but the dependents of a feature held for a person (`awaiting_human`: not authorised, T3, hold paths, anti-gaming, budget) now stay `queued` instead of being skipped for good. `deliver next` prints `done` with a `waiting` list (`[{ id, on }]`) and the reason `waiting for a person`, and `status --json` gains `waiting`. When the person merges the held PR, the next `deliver next` notices it (as before) and the dependents proceed in the same run, with no new `init`. This reverses the earlier rule that dependents of a budget-held feature are skipped; `deliver unhold` and `factory run --raise-budget` can now resume the chain. Source: the audit in `docs/audit/2026-12-13-autonomous-delivery-audit.md` (item AD-002).
+
 ### Added (delivery-orchestrator 0.2.0, skill-insights 0.4.0: Phase 4 efficiency tooling; built and tested model-free, no cost run done)
 - Builder repo map: before every builder session (build and each fix kind) the driver writes a copy of a per-commit map of `origin/<base>` (files, exports, imports, tests, `testsFor`) to `.implementation/<ID>/repo-map.json` in the builder clone and adds one fixed line to the brief. The map is cached under `FACTORY_HOME/cache/` (private, probed write route); a map that cannot be built hands nothing and logs one note. The scenario author and the evaluator never see it.
 - Affected-test selection from the map (`testsFor`), advisory: the brief asks for quick checks on the tests the map lists and the full command when a file has no entry; CI and verification are unchanged.
