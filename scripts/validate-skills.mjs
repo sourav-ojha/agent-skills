@@ -252,13 +252,21 @@ if (root === path.join(REPO, 'skills')) {
 const READ_ONLY_BASH = new Set(['gh pr view', 'gh pr diff', 'gh pr checks', 'gh issue view', 'gh auth status', 'git merge-base', 'git rev-parse', 'git status']);
 const NEVER_PREAPPROVED = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 export function commandToolErrors(text) {
-  const fm = (String(text).replace(/\r\n?/g, '\n').match(/^---\n([\s\S]*?)\n---/) || [])[1];
-  if (fm === undefined) return [];
+  // Fail closed: if the frontmatter or the allowed-tools key cannot be read exactly as expected, that is an error, never "nothing to check".
+  const t = String(text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (!t.startsWith('---')) return [];
+  const fm = (t.match(/^---\n([\s\S]*?)\n---(?:\n|$)/) || [])[1];
+  if (fm === undefined) return ['frontmatter is not closed or not readable; allowed-tools cannot be checked'];
+  const keyed = fm.match(/allowed[-_ ]?tools/gi) || [];
+  if (!keyed.length) return [];
   // the value of allowed-tools in any YAML form: inline, flow list, block list or folded scalar (up to the next top-level key)
-  const m = /^allowed-tools[ \t]*:([\s\S]*?)(?=^[A-Za-z_][\w-]*[ \t]*:|(?![\s\S]))/m.exec(fm);
-  if (!m) return [];
+  const found = [...fm.matchAll(/^allowed-tools[ \t]*:([\s\S]*?)(?=^[A-Za-z_"'][^\n]*?[ \t]*:|(?![\s\S]))/gm)];
+  if (found.length !== 1 || keyed.length !== 1) return ['allowed-tools must appear exactly once, as a plain unquoted key at the start of a line'];
+  const value = found[0][1];
+  const outsideParens = value.replace(/\([^)]*\)/g, '');
+  if (/[&!{}*]/.test(outsideParens)) return ['allowed-tools uses YAML anchors, aliases, tags or maps; list the tools plainly so they can be checked'];
   const errs = [];
-  for (const t of m[1].match(/[A-Za-z_][\w.-]*(?:\([^)]*\))?/g) || []) {
+  for (const t of value.match(/[A-Za-z_][\w.-]*(?:\([^)]*\))?/g) || []) {
     const mm = /^([\w.-]+)(?:\(([^)]*)\))?$/.exec(t);
     if (mm[1] === 'Bash') {
       const pat = (mm[2] ?? '').trim();

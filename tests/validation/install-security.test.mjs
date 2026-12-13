@@ -108,10 +108,16 @@ test('validator: bare Bash, wildcards, broad prefixes and write-capable commands
     'allowed-tools: Bash(git push:*)', 'allowed-tools: Bash(git branch:*)', 'allowed-tools: Bash(git -C . push:*)', 'allowed-tools: Bash(gh api:*)', 'allowed-tools: Bash(gh pr merge:*)',
     'allowed-tools: Bash(git diff:*)', 'allowed-tools: Bash(git show:*)', 'allowed-tools: Bash(git log:*)', 'allowed-tools: Bash(git symbolic-ref:*)',
     'allowed-tools: Bash(gh pr view)', 'allowed-tools: Bash(gh pr view:x)',
-    'allowed-tools:\n  - Read\n  - Bash', 'allowed-tools: [Read,\n  Bash]', 'allowed-tools: >-\n  Bash', 'allowed-tools: Write, Read', 'allowed-tools: Edit',
+    'allowed-tools:\n  - Read\n  - Bash', 'allowed-tools: Read\nallowed-tools: Bash', '"allowed-tools": Bash', "'allowed-tools': Bash", 'allowed_tools: Bash', 'allowed-tools: &t Bash', 'allowed-tools: *t', 'allowed-tools: !!str Bash', 'allowed-tools: [Read,\n  Bash]', 'allowed-tools: >-\n  Bash', 'allowed-tools: Write, Read', 'allowed-tools: Edit',
   ];
   for (const b of bad) assert.ok(cmdErrors(doc(b)).length > 0, b);
   assert.ok(cmdErrors(doc('allowed-tools: Bash').replace(/\n/g, '\r\n')).length > 0, 'CRLF file');
+});
+
+test('validator: a command whose frontmatter cannot be read is an error, not a pass', () => {
+  assert.ok(cmdErrors('---\ndescription: x\nallowed-tools: Bash\nbody with no closing marker\n').length > 0, 'unclosed frontmatter');
+  assert.ok(cmdErrors('\uFEFF' + doc('allowed-tools: Bash')).length > 0, 'BOM before the frontmatter');
+  assert.deepEqual(cmdErrors('no frontmatter at all\n'), []);
 });
 
 test('the repository slash commands pass the validator (read-only pre-approvals only)', () => {
@@ -141,6 +147,6 @@ test('package-skill refuses a name that leaves skills/', () => {
 
 // ---- vendoring: an upstream URL must not be able to smuggle an ssh option -------------------------------------------------
 test('checkRepoUrl accepts ordinary upstreams and refuses hosts that ssh would read as options', () => {
-  for (const ok of ['https://github.com/o/r.git', 'ssh://git@github.com/o/r.git', 'git@github.com:o/r.git', 'file:///tmp/r']) assert.ok(checkRepoUrl(ok), ok);
-  for (const bad of ['git@-oProxyCommand=touch /tmp/x:r', 'ssh://-oProxyCommand=x/r', 'ssh://git@-oProxyCommand=x/r', 'ssh://-oProxyCommand=x@host/r', 'https://user@-x/r', 'https://-x/r', 'ext::sh -c id', '-u', 'http://github.com/o/r', '/etc/passwd']) assert.ok(!checkRepoUrl(bad), bad);
+  for (const ok of ['https://github.com/o/r.git', 'ssh://git@github.com/o/r.git', 'git@github.com:o/r.git', 'file:///tmp/r', 'https://github.com:443/o/r', 'ssh://git@[::1]:22/o/r', 'ssh://user@host.example.com/o/r']) assert.ok(checkRepoUrl(ok), ok);
+  for (const bad of ['git@-oProxyCommand=touch /tmp/x:r', 'ssh://-oProxyCommand=x/r', 'ssh://git@-oProxyCommand=x/r', 'ssh://-oProxyCommand=x@host/r', 'ssh://a@b@-oX/r', 'ssh://a@-oX@host/r', 'ssh://host%2d/r', 'ssh://-oX:22/r', 'ssh://[::1/r', 'https://host name/r', 'https://h\\evil/r', 'git@host name:r', 'git@-oX:r', 'git@a@b:r', 'file://', 'ssh://', 'https://user@-x/r', 'https://-x/r', 'ext::sh -c id', '-u', 'http://github.com/o/r', '/etc/passwd']) assert.ok(!checkRepoUrl(bad), bad);
 });
