@@ -590,6 +590,84 @@ test('review gate: off by default; a verdict is refused when the config does not
   assert.match(r.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', headOf(r), '--findings', path.join(r.root, 'outside.json')).err, /inside \.delivery/);
 });
 
+// ---- reviving a blocked feature and the dependents it took down -----------------------------------------------------------
+test('queue: dependents skipped because a dependency died come back when it does not; a skip by hand never does', () => {
+  const mk = (id, state, deps = []) => ({ id, state, deps, history: [] });
+  const qq = { features: [mk('FEATURE-001', 'blocked'), mk('FEATURE-002', 'queued', ['FEATURE-001']), mk('FEATURE-003', 'queued', ['FEATURE-002']), mk('FEATURE-004', 'skipped')] };
+  assert.equal(q.pickNext(qq).item, null);
+  assert.deepEqual(qq.features.map((f) => f.state), ['blocked', 'skipped', 'skipped', 'skipped']);
+  assert.equal(qq.features[1].skip_dep, 'FEATURE-001');
+  assert.equal(qq.features[2].skip_dep, 'FEATURE-002');
+  qq.features[0].state = 'merged'; // a person merged the blocked feature's PR
+  const p = q.pickNext(qq);
+  assert.equal(p.item.id, 'FEATURE-002');
+  assert.deepEqual(qq.features.map((f) => f.state), ['merged', 'queued', 'queued', 'skipped'], 'the whole chain is revived; the skip by hand stays');
+  assert.equal(qq.features[1].skip_dep, undefined);
+  // still dead: nothing revives
+  const dead = { features: [mk('FEATURE-001', 'skipped'), mk('FEATURE-002', 'skipped', ['FEATURE-001'])] };
+  dead.features[1].skip_dep = 'FEATURE-001';
+  assert.equal(q.pickNext(dead).item, null);
+  assert.equal(dead.features[1].state, 'skipped');
+});
+
+// A feature blocked after its CI fix rounds ran out, with the dependent skipped behind it.
+function blockedByCi(e) {
+  e.d('init', '--merge', '--note', 'ok', '--max-fix-rounds', '1');
+  e.setGh((s) => { s.checkQueue = [[{ name: 'unit', bucket: 'fail', link: 'http://ci/9' }]]; });
+  ship(e, 'FEATURE-001');
+  e.d('fix', 'FEATURE-001');
+  fs.writeFileSync(path.join(e.work, 'src/fix.txt'), 'fix\n'); sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', 'fix: ci');
+  e.d('push', 'FEATURE-001');
+  assert.equal(e.d('ci', 'FEATURE-001', ...FAST).json.state, 'blocked');
+  assert.equal(e.d('next').json.done, true); // FEATURE-002 is skipped behind it
+  assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['blocked', 'skipped']);
+}
+
+test('a blocked feature whose PR a person merged by hand is merged, and its skipped dependents are revived in the same run', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  blockedByCi(e);
+  e.setGh((s) => { const p = s.prs[0]; p.state = 'MERGED'; p.mergeSha = 'b'.repeat(40); });
+  const n = e.d('next');
+  assert.equal(n.json.feature?.id, 'FEATURE-002', n.out + n.err);
+  assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['merged', 'building']);
+});
+
+test('retry revives a blocked feature that has a PR after a hand fix, with a note, and brings its dependents back', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  blockedByCi(e);
+  assert.match(e.d('retry', 'FEATURE-001').err, /--note/);
+  const r = e.d('retry', 'FEATURE-001', '--note', 'fixed the flaky fixture by hand');
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(r.json.state, 'pr_open');
+  e.setGh((s) => { s.checkQueue = [[{ name: 'ci', bucket: 'pass' }]]; });
+  const c = e.d('ci', 'FEATURE-001', ...FAST);
+  assert.equal(c.json.result, 'passed', c.out + c.err);
+  assert.equal(e.d('merge', 'FEATURE-001').json.state, 'merged');
+  const n = e.d('next');
+  assert.equal(n.json.feature?.id, 'FEATURE-002', n.out + n.err);
+});
+
+test('retry of a blocked feature is refused without a PR, and after two revivals', () => {
+  const none = setup({ 'FEATURE-001': {} });
+  none.d('init');
+  none.d('next');
+  assert.equal(none.d('block', 'FEATURE-001', '--reason', 'cannot build').json.state, 'blocked');
+  assert.match(none.d('retry', 'FEATURE-001', '--note', 'x').err, /no PR/);
+
+  const e = setup({ 'FEATURE-001': {} });
+  e.d('init');
+  ship(e, 'FEATURE-001');
+  const qf = path.join(e.work, '.delivery', 'queue.json');
+  const edit = (fn) => { const j = JSON.parse(fs.readFileSync(qf, 'utf8')); fn(j.features[0]); fs.writeFileSync(qf, JSON.stringify(j, null, 2)); };
+  edit((f) => { f.state = 'blocked'; f.revivals = 2; });
+  assert.match(e.d('retry', 'FEATURE-001', '--note', 'again').err, /revived twice/);
+  edit((f) => { f.revivals = 1; f.ci_waited_s = 1700; });
+  assert.equal(e.d('retry', 'FEATURE-001', '--note', 'again').code, 0);
+  const after = JSON.parse(fs.readFileSync(qf, 'utf8')).features[0];
+  assert.equal(after.ci_waited_s, 0, 'a revived feature gets a fresh CI waiting budget');
+  assert.equal(after.revivals, 2);
+});
+
 // ---- failures, safety ----------------------------------------------------------------------------------------------
 test('circuit breaker: two blocked features in a row stop the run', () => {
   const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': {}, 'FEATURE-003': {} });

@@ -220,10 +220,10 @@ const clean = () => git('status', '--porcelain', '--', '.', ':(exclude).implemen
 const branchNow = () => git('rev-parse', '--abbrev-ref', 'HEAD').out;
 const parseList = (v) => (v ? String(v).split(',').map((s) => flat(s, 80)).filter(Boolean) : []);
 
-// A PR that a person merged by hand unblocks its dependents.
+// A PR that a person merged by hand (held or blocked) is merged, and unblocks its dependents.
 function refresh(q) {
   for (const f of q.features) {
-    if (f.state !== 'awaiting_human' || !f.pr) continue;
+    if (!['awaiting_human', 'blocked'].includes(f.state) || !f.pr) continue;
     const r = gh('pr', 'view', String(f.pr.number), '--json', 'state,mergeCommit');
     if (r.code !== 0) continue;
     try { const v = JSON.parse(r.out); if (v.state === 'MERGED') { f.merged_sha = v.mergeCommit?.oid || null; transition(f, 'merged', 'merged by a person'); } } catch { /* ignore */ }
@@ -1108,12 +1108,19 @@ function merged(q, f, sha, warn = []) {
 
 C.retry = () => { // a feature held for a CI reason goes back to waiting for CI, with the run's CI policy changed on purpose
   const q = load(); const f = item(q);
-  need(f, 'awaiting_human');
+  need(f, 'awaiting_human', 'blocked');
+  const wasBlocked = f.state === 'blocked';
   // A budget hold is released by raising the cap (the driver continues the step it was parked in), never by a CI retry.
-  if (f.hold_kind === 'budget') die(`${f.id} is held for its budget: run "factory run --raise-budget ${f.id}" to raise its cap and continue it`);
+  if (!wasBlocked && f.hold_kind === 'budget') die(`${f.id} is held for its budget: run "factory run --raise-budget ${f.id}" to raise its cap and continue it`);
   if (!f.pr) die(`${f.id} has no PR`);
-  const anti = f.hold_kind === 'antigaming';
+  const anti = !wasBlocked && f.hold_kind === 'antigaming';
   const note = flat(opt.note, 500);
+  if (wasBlocked) {
+    // Reviving a blocked feature is for a PR a person fixed by hand: the note says what was fixed, and two revivals at most, so an
+    // agent cannot retry a failing feature forever. A blocked feature without a PR (the build never produced one) is skipped or reset.
+    if (!note || note.startsWith('--')) die(`${f.id} is blocked: retry needs --note "<what was fixed by hand>"; it is recorded on the feature`);
+    if ((f.revivals || 0) >= 2) die(`${f.id} was revived twice already; skip it (deliver skip) or reset the run`);
+  }
   if (anti) {
     // A human decision: needs a real terminal (no env var or flag can stand in for one; the builder controls its own environment).
     if (!(process.stdin.isTTY && process.stdout.isTTY)) die(`${f.id} is held by an anti-gaming rule: only a person at an interactive terminal can override it`);
@@ -1138,6 +1145,7 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
   f.hold_kind = null; delete f.budget_hold;
   // Phase 4: a person looked at the feature; the convergence stop starts counting again from the next failure.
   f.fail_sigs = [];
+  if (wasBlocked) { f.revivals = (f.revivals || 0) + 1; f.revive_note = note; f.ci_waited_s = 0; } // a person fixed it: CI gets a fresh waiting budget
   if (wasReview) { f.review_rounds = 0; f.review_sigs = []; f.review = null; } // a person looked at the findings: the review rounds start again
   transition(f, 'pr_open', 'retry');
   save(q);
