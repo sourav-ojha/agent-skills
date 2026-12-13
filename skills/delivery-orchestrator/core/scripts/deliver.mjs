@@ -8,7 +8,7 @@ import readline from 'node:readline/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { logEvent, runId } from './lib/runlog.mjs';
-import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, discover, buildQueue, pickNext, waiting, runStop, slugify, touchesCi, summarize, overrideValid } from './lib/queue.mjs';
+import { FEATURE_ID, TRANSITIONS, transition as transitionState, frontmatter, discover, buildQueue, pickNext, revive, waiting, runStop, slugify, touchesCi, summarize, overrideValid } from './lib/queue.mjs';
 import { parseConfig, CONFIG_PATH, isProtectedBranch, matchesAny, remoteHost, isHttps } from './lib/config.mjs';
 import { prepareImages, dockerCli, InfraFault } from './lib/services.mjs';
 import { fileURLToPath } from 'node:url';
@@ -133,7 +133,8 @@ const pending = [];
 // refresh/skip/merge of it does not stretch the window over other features' runs (which would make the token join ambiguous).
 const note = (f, from, at) => {
   if (!curQ || !RECORDED.has(f.state)) return;
-  const waited = from === 'awaiting_human' && Number.isFinite(Date.parse(f.ts_wait)) ? Date.parse(f.ts_wait) : null;
+  const stamp = from === 'awaiting_human' ? f.ts_wait : from === 'blocked' ? f.ts_block : null; // a blocked feature is not working either
+  const waited = Number.isFinite(Date.parse(stamp)) ? Date.parse(stamp) : null;
   pending.push({ f: JSON.parse(JSON.stringify(f)), at: waited ?? at ?? Date.now() });
 };
 const transition = (f, to, reason) => {
@@ -141,6 +142,7 @@ const transition = (f, to, reason) => {
   transitionState(f, to, reason);
   const now = new Date();
   if (to === 'awaiting_human') f.ts_wait = now.toISOString();
+  if (to === 'blocked') f.ts_block = now.toISOString();
   note(f, from, now.getTime()); // one clock reading, so the record's end equals ts_wait exactly
   return f;
 };
@@ -228,6 +230,7 @@ function refresh(q) {
     if (r.code !== 0) continue;
     try { const v = JSON.parse(r.out); if (v.state === 'MERGED') { f.merged_sha = v.mergeCommit?.oid || null; transition(f, 'merged', 'merged by a person'); } } catch { /* ignore */ }
   }
+  revive(q); // a feature a person just merged takes the dependents it held back with it, so the saved queue is never half-way
 }
 
 function block(q, f, reason) {
@@ -1145,7 +1148,7 @@ C.retry = () => { // a feature held for a CI reason goes back to waiting for CI,
   f.hold_kind = null; delete f.budget_hold;
   // Phase 4: a person looked at the feature; the convergence stop starts counting again from the next failure.
   f.fail_sigs = [];
-  if (wasBlocked) { f.revivals = (f.revivals || 0) + 1; f.revive_note = note; f.ci_waited_s = 0; } // a person fixed it: CI gets a fresh waiting budget
+  if (wasBlocked) { f.revivals = (f.revivals || 0) + 1; f.revive_note = note; f.ci_waited_s = 0; f.timeouts = 0; f.evaluator_holds = 0; f.resumes = 0; f.interrupted_resumes = 0; delete f.interrupted; } // a person fixed it: CI gets a fresh waiting budget
   if (wasReview) { f.review_rounds = 0; f.review_sigs = []; f.review = null; } // a person looked at the findings: the review rounds start again
   transition(f, 'pr_open', 'retry');
   save(q);

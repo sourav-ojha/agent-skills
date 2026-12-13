@@ -647,6 +647,37 @@ test('retry revives a blocked feature that has a PR after a hand fix, with a not
   assert.equal(n.json.feature?.id, 'FEATURE-002', n.out + n.err);
 });
 
+test('status after a hand merge already revives the dependents, so the saved queue is never half-way; a revived feature keeps its fix rounds', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  blockedByCi(e);
+  const qf = path.join(e.work, '.delivery', 'queue.json');
+  assert.ok(Number.isFinite(Date.parse(JSON.parse(fs.readFileSync(qf, 'utf8')).features[0].ts_block)), 'the block time is stamped');
+  e.setGh((s) => { const p = s.prs[0]; p.state = 'MERGED'; p.mergeSha = 'c'.repeat(40); });
+  assert.deepEqual(e.d('status', '--json').json.features.map((f) => f.state), ['merged', 'queued']);
+
+  const r = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  blockedByCi(r);
+  const rf = path.join(r.work, '.delivery', 'queue.json');
+  const j = JSON.parse(fs.readFileSync(rf, 'utf8')); Object.assign(j.features[0], { timeouts: 3, evaluator_holds: 1, resumes: 2, interrupted: { kind: 'timeout', step: 'fix' } }); fs.writeFileSync(rf, JSON.stringify(j));
+  assert.equal(r.d('retry', 'FEATURE-001', '--note', 'fixed by hand').code, 0);
+  const f = JSON.parse(fs.readFileSync(rf, 'utf8')).features[0];
+  assert.deepEqual([f.timeouts, f.evaluator_holds, f.resumes, f.interrupted], [0, 0, 0, undefined], 'stale driver counters do not re-block it at once');
+  assert.equal(f.fix_rounds, 1, 'fix rounds are not reset');
+  r.setGh((s) => { s.checkQueue = [[{ name: 'unit', bucket: 'fail', link: 'http://ci/9' }]]; });
+  const again = r.d('ci', 'FEATURE-001', ...FAST);
+  assert.equal(again.json.state, 'blocked', 'the same failure blocks it again at once');
+});
+
+test('retry of a blocked feature whose PR was closed is refused and spends no revival', () => {
+  const e = setup({ 'FEATURE-001': {}, 'FEATURE-002': { deps: 'FEATURE-001' } });
+  blockedByCi(e);
+  e.setGh((s) => { s.prs[0].state = 'CLOSED'; });
+  assert.match(e.d('retry', 'FEATURE-001', '--note', 'x').err, /CLOSED/);
+  const j = JSON.parse(fs.readFileSync(path.join(e.work, '.delivery', 'queue.json'), 'utf8')).features[0];
+  assert.ok(!j.revivals);
+  assert.equal(j.state, 'blocked');
+});
+
 test('retry of a blocked feature is refused without a PR, and after two revivals', () => {
   const none = setup({ 'FEATURE-001': {} });
   none.d('init');

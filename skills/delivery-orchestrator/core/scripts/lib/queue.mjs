@@ -142,7 +142,7 @@ export function revive(q) {
       if (!d || ['blocked', 'skipped'].includes(d.state)) continue;
       const via = f.skip_dep;
       delete f.skip_dep;
-      transition(f, 'queued', `dependency ${via} is ${d.state} again`);
+      transition(f, 'queued', `dependency ${via} is ${d.state}, no longer blocked`);
       out.push(f.id);
       changed = true;
     }
