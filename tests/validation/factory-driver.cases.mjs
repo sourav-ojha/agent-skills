@@ -1531,7 +1531,9 @@ test('settings refusal: a theme key still refuses the author session and the out
 
 test('factory run: a failing deliver next prints the first output line as a redacted cause line', (t) => {
   const w = ready(t);
-  // A stale local feature branch with other commits in the driver clone (what a closed PR leaves behind).
+  // A local feature branch with other commits in the driver clone and an open PR from it (someone's live work: next stops).
+  // With no open PR the branch is renamed and the run goes on (see the delivery-orchestrator tests).
+  w.setGh((s) => { s.prs.push({ number: 7, url: 'https://github.com/o/r/pull/7', head: 'feat/feature-001-items-one', base: 'main', state: 'OPEN', draft: false, mergeState: 'CLEAN' }); });
   w.sh(w.clone, 'checkout', '-q', '-b', 'feat/feature-001-items-one');
   w.sh(w.clone, '-c', 'user.email=t@x', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'stale work');
   w.sh(w.clone, 'checkout', '-q', 'main');
@@ -1540,7 +1542,7 @@ test('factory run: a failing deliver next prints the first output line as a reda
   const lines = r.out.split('\n');
   const i = lines.indexOf('stopped: deliver next failed');
   assert.ok(i >= 0, r.out);
-  assert.match(lines[i + 1], /^cause: .*branch feat\/feature-001-items-one already exists locally with other commits; delete or rename it/, 'the branch name stays readable');
+  assert.match(lines[i + 1], /^cause: .*branch feat\/feature-001-items-one already exists locally with other commits and has an open PR/, 'the branch name stays readable');
   assert.ok(!lines[i + 1].includes(w.root), 'paths are redacted');
 });
 

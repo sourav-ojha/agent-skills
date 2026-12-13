@@ -116,6 +116,7 @@ export function loosens(e, before, after, raw) {
     }
     case 'checks.ignored': { const n = added(b, a); return n.length ? `ignores more CI checks (${n.join(', ')}), which can then never hold a feature` : null; }
     case 'local_checks': return added(b, a).length ? 'adds or changes a local check, which runs as you outside the sandbox' : null;
+    case 'review.required': return b === true && a !== true ? 'turns off the review gate' : null;
     case 'verification.required': return b === true && a !== true ? 'turns off the verification gate' : null;
     case 'verification.scenario_approval': return b === 'human' && a === 'auto' ? 'lets verification scenarios be accepted without a person' : null;
     case 'budgets.feature.tokens': case 'budgets.feature.turns': case 'budgets.day_tokens': {

@@ -22,6 +22,7 @@ const SAMPLES = [
   ['empty', {}, ['app_base_url', 'app_ready', 'app_start', 'readiness_level', 'verification']],
   ['complete', GOOD, []],
   ['readiness below 4', merged({ readiness: { min_level: 3 } }), ['readiness_level']],
+  ['review required', merged({ review: { required: true } }), ['review_required']],
   ['local_checks', merged({ local_checks: [{ name: 'lint', command: ['npm', 'run', 'lint'] }] }), ['local_checks']],
   ['required verified', merged({ checks: { required: ['Factory/Verified'] } }), ['required_verified']],
   ['ready on another port', merged({ app: { ...GOOD.app, ready: { url: 'http://127.0.0.1:4000/', timeout_s: 60 } } }), ['app_ready']],
@@ -55,7 +56,7 @@ test('outsideFile lists the three items with their commands', () => {
 
 // The agreement test: the driver's own refusal carries the same words for the checks the file decides.
 test('the shared why strings equal what startChecks refuses with', () => {
-  const ids = ['verification', 'readiness_level', 'local_checks', 'required_verified'];
+  const ids = ['verification', 'readiness_level', 'review_required', 'local_checks', 'required_verified'];
   for (const [name, doc] of SAMPLES) {
     const policy = policyOf(doc);
     const ctx = { policy, base: 'main', fh: path.join(tmpDir('fc-'), 'none'), key: 'k', id: { repo: 'o/r' }, out: () => {}, gh: () => ({ code: 1, out: '', err: 'stub' }) };

@@ -13,7 +13,7 @@ export const TRANSITIONS = {
   ci_failed: ['fixing', 'blocked', 'awaiting_human'], // awaiting_human: the convergence stop only (deliver hold --kind no_progress)
   verify_failed: ['fixing', 'blocked', 'awaiting_human'], // awaiting_human: the convergence stop only
   fixing: ['pr_open', 'blocked', 'awaiting_human'], // awaiting_human: a budget hold only
-  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'], // awaiting_human: also a verification budget hold (U48)
+  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'fixing', 'awaiting_human', 'blocked'], // awaiting_human: also a verification budget hold (U48)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
   awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing', 'ci_passed'], // building/fixing/ci_passed: deliver unhold after a budget hold
   blocked: ['skipped'],
@@ -110,20 +110,43 @@ export function buildQueue(specs, { only, limit } = {}) {
   return pick.map((s) => ({ id: s.id, file: s.file, title: s.title, deps: s.deps.filter((d) => keep.has(d) || !inQueue.has(d)), state: 'queued', fix_rounds: 0, history: [] }));
 }
 
-// Next feature to work on. A feature whose dependency did not merge is skipped with the reason, never built on a missing base.
+// Next feature to work on, never built on a missing base. A feature whose dependency is blocked or skipped is skipped with the
+// reason: nothing will merge it unless a person revives it by hand. A feature whose dependency is held for a person
+// (awaiting_human: not authorised, T3, a hold path, a budget cap) keeps waiting as queued, because the person may merge or release
+// that PR and the feature should then proceed in the same run; `waiting` lists them.
 export function pickNext(q) {
   const active = q.features.find((f) => ACTIVE.includes(f.state));
   if (active) return { item: active, resume: true };
   for (const f of q.features) {
     if (f.state !== 'queued') continue;
-    const bad = f.deps.map((d) => q.features.find((x) => x.id === d)).find((d) => d && d.state !== 'merged');
-    if (bad) {
-      if (['blocked', 'skipped', 'awaiting_human'].includes(bad.state)) { transition(f, 'skipped', `dependency ${bad.id} is ${bad.state}, not merged`); continue; }
-      continue; // dependency still queued: it comes first in order
-    }
+    const unmerged = f.deps.map((d) => q.features.find((x) => x.id === d)).filter((d) => d && d.state !== 'merged');
+    const dead = unmerged.find((d) => ['blocked', 'skipped'].includes(d.state));
+    if (dead) { transition(f, 'skipped', `dependency ${dead.id} is ${dead.state}, not merged`); continue; }
+    if (unmerged.length) continue; // still queued (it comes first in order) or held for a person: wait
     return { item: f, resume: false };
   }
   return { item: null };
+}
+
+// Queued features that wait on a person: a dependency is held (awaiting_human) or is itself waiting this way. [{ id, on: [dependency ids] }].
+// A dependency that is merely queued or being worked on is ordinary ordering, not a wait, and is not listed.
+export function waiting(q) {
+  const byId = new Map(q.features.map((f) => [f.id, f]));
+  const memo = new Map();
+  const isWaiting = (f) => {
+    if (memo.has(f.id)) return memo.get(f.id);
+    memo.set(f.id, false); // a cycle cannot loop
+    const w = f.state === 'queued' && f.deps.some((d) => { const x = byId.get(d); return x && x.state !== 'merged' && (x.state === 'awaiting_human' || isWaiting(x)); });
+    memo.set(f.id, w);
+    return w;
+  };
+  const out = [];
+  for (const f of q.features) {
+    if (!isWaiting(f)) continue;
+    const on = f.deps.filter((d) => { const x = byId.get(d); return x && x.state !== 'merged' && (x.state === 'awaiting_human' || isWaiting(x)); });
+    out.push({ id: f.id, on });
+  }
+  return out;
 }
 
 export function runStop(q) {

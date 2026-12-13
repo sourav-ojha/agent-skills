@@ -50,6 +50,7 @@ export function defaults() {
     app: { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null, cli: null, ui: null, services: null, migrate: null, processes: null },
     tests: { setup: null, all: null, timeout_s: 900 },
     readiness: null, // null = not opted in
+    review: { required: false, max_rounds: 2 },
     verification: { required: false, scenario_approval: 'auto', session_timeout_s: { builder: 1800, author: 900, evaluator: 900 }, max_turns: { builder: 200, author: 40, evaluator: 60 }, model: { builder: null, author: null, evaluator: null }, test_globs: [] },
   };
 }
@@ -204,7 +205,7 @@ export function parseConfig(raw) {
   const errs = [];
   if (raw === undefined) return { config: cfg, errors: errs };
   if (!isObj(raw)) return { config: cfg, errors: ['config must be a JSON object'] };
-  keys(raw, ['version', 'github', 'base', 'branch_prefix', 'features_dir', 'protected_branches', 'merge', 'autonomy', 'budgets', 'checks', 'local_checks', 'hold_paths', 'limits', 'implementer_notes', 'app', 'tests', 'readiness', 'verification'], 'config', errs);
+  keys(raw, ['version', 'github', 'base', 'branch_prefix', 'features_dir', 'protected_branches', 'merge', 'autonomy', 'budgets', 'checks', 'local_checks', 'hold_paths', 'limits', 'implementer_notes', 'app', 'tests', 'readiness', 'verification', 'review'], 'config', errs);
   if (raw.version !== undefined && raw.version !== 1) errs.push('version: only 1 is supported');
   if (raw.github !== undefined) {
     if (!isObj(raw.github)) errs.push('github: expected an object');
@@ -375,6 +376,15 @@ export function parseConfig(raw) {
       const bounds = { min_level: [1, 4], max_age_days: [1, 90] };
       for (const [k, [lo, hi]] of Object.entries(bounds)) if (raw.readiness[k] !== undefined) { if (Number.isInteger(raw.readiness[k]) && raw.readiness[k] >= lo && raw.readiness[k] <= hi) rd[k] = raw.readiness[k]; else errs.push(`readiness.${k}: an integer ${lo}-${hi}`); }
       cfg.readiness = rd;
+    }
+  }
+  if (raw.review !== undefined) {
+    const v = raw.review;
+    if (!isObj(v)) errs.push('review: expected an object');
+    else {
+      keys(v, ['required', 'max_rounds'], 'review', errs);
+      if (v.required !== undefined) { if (typeof v.required === 'boolean') cfg.review.required = v.required; else errs.push('review.required: true or false'); }
+      if (v.max_rounds !== undefined) { if (Number.isInteger(v.max_rounds) && v.max_rounds >= 0 && v.max_rounds <= 5) cfg.review.max_rounds = v.max_rounds; else errs.push('review.max_rounds: an integer, 0 to 5'); }
     }
   }
   if (raw.verification !== undefined) {

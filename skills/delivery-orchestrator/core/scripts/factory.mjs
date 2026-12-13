@@ -808,6 +808,7 @@ export function startChecks(ctx) {
   const rd = readJson(path.join(ctx.fh, 'readiness', `${ctx.key}.json`));
   const level = rd && Number.isInteger(rd.level) ? rd.level : null;
   need(!(level >= 4) || rd.base !== ctx.base, `the stored readiness result is ${level === null ? 'missing' : `level ${level}`}${rd && rd.base !== ctx.base ? ' for another base' : ''}, level 4 is required`, 'run "deliver readiness" in a checkout of the base branch and fix what it lists');
+  need(p.review.required === true, 'review.required is true, and the factory driver has no reviewer to record a verdict', `set "review": { "required": false } in ${CONFIG_PATH} (the review gate is for the interactive deliver loop; factory runs rely on verification), or remove the review key`);
   need(p.local_checks.length > 0, 'local_checks are configured, and deliver built runs them outside the untrusted-code sandbox', 'run those checks in CI (checks.required) for factory runs, and set local_checks to []');
   const prot = requiredStatusChecks({ gh: (...a) => { const r = ctx.gh(a); return { code: r.code, out: r.out.trim(), err: r.err.trim() }; }, repo: ctx.id.repo, base: ctx.base });
   need(p.checks.required.some((n) => n.toLowerCase() === VERIFIED), `checks.required names ${VERIFIED}, which is posted only after CI passed`, `remove "${VERIFIED}" from checks.required (branch protection requires it at merge)`);
@@ -1755,7 +1756,10 @@ export async function cmdRun(ctx) {
     if (d.code !== 0) refuse('deliver init refused (readiness gate, config or repository checks)', `run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs init --dir ${ctx.D} --dry-run" to see why`);
     if (!fs.existsSync(ctx.queueFile)) { ctx.out('no feature is ready'); return 0; }
   } else {
-    if (only.length || opt.limit) ctx.out('note: a run is in progress; --only and --limit apply to a new run only');
+    // A queue stays "in progress" while any feature is not merged or skipped (a held or blocked one included), so new ready specs are
+    // not picked up and --only/--limit are ignored. Say so, and name what keeps the run open and how to start a new one.
+    const openIds = q.features.filter((x) => !['merged', 'skipped'].includes(x.state));
+    if (only.length || opt.limit) ctx.out(`note: a run is in progress (${openIds.slice(0, 6).map((x) => `${x.id}:${x.state}`).join(', ')}${openIds.length > 6 ? `, +${openIds.length - 6} more` : ''}); --only and --limit apply to a new run only, and specs that became ready since are not added. Finish, skip or release those features, or run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs reset --yes" (merged PRs stay merged) to start a new run`);
     // Every refusal comes before the raise changes anything: the raised feature is checked as the active feature it will become.
     const raise = opt['raise-budget'] !== undefined ? planRaise(ctx, opt['raise-budget']) : null;
     for (const f of q.features.filter((x) => !TERMINAL.includes(x.state))) {

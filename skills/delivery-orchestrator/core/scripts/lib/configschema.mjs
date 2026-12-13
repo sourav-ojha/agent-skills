@@ -5,7 +5,7 @@
 import { CLASSIFIER_STATUS } from './limits.mjs';
 
 // Walk order of the wizard.
-export const GROUPS = ['repo', 'merge', 'ci', 'app', 'tests', 'budgets', 'verification', 'readiness', 'notes', 'local'];
+export const GROUPS = ['repo', 'merge', 'ci', 'app', 'tests', 'budgets', 'verification', 'review', 'readiness', 'notes', 'local'];
 
 const P = 'project';
 const L = 'local';
@@ -78,6 +78,10 @@ export const SCHEMA = [
   e('verification.model.builder', 'verification', 'text', { default: null, nullable: true, example: 'claude-sonnet-4-5', maxLen: 80, what: 'Model name for the builder session, or empty for the default.', why: 'Letters, digits and . _ : - only, up to 80 characters.', readBy: ['factory run'] }),
   e('verification.model.author', 'verification', 'text', { default: null, nullable: true, example: 'claude-sonnet-4-5', maxLen: 80, what: 'Model name for the scenario author session, or empty for the default.', why: 'Letters, digits and . _ : - only, up to 80 characters.', readBy: ['factory run'] }),
   e('verification.model.evaluator', 'verification', 'text', { default: null, nullable: true, example: 'claude-sonnet-4-5', maxLen: 80, what: 'Model name for the browser evaluator session, or empty for the default.', why: 'Letters, digits and . _ : - only, up to 80 characters.', readBy: ['factory run'] }),
+
+  // review
+  e('review.required', 'review', 'bool', { default: false, sensitive: true, what: 'Whether a feature needs an independent review verdict before it merges.', why: 'With it on, `deliver merge` refuses until `deliver reviewed` recorded a pass bound to the exact commit that passed CI; a fail sends the feature back to fix. The verdict is recorded by the lead process, which can also skip the review on purpose, so this guards against skipping it by mistake; it is not access control. Turning it off removes the gate.', readBy: ['deliver merge', 'deliver reviewed'], factory: 'must be false (the factory driver has no reviewer yet)' }),
+  int('review.max_rounds', 'review', 0, 5, 2, { what: 'Review fix rounds allowed per feature.', why: 'After this many failed reviews, or when two reviews report the same findings, the feature is held for a person.', readBy: ['deliver reviewed'] }),
 
   // readiness
   e('readiness', 'readiness', 'object-null', { default: null, nullable: true, example: {}, what: 'Opt-in switch for readiness checks; absent means the project has not opted in.', why: 'Present, even as an empty object, turns readiness checks on with the defaults below.', readBy: ['deliver readiness', 'factory run'] }),

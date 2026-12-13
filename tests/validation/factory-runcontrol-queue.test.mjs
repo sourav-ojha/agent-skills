@@ -20,7 +20,7 @@ const EXPECTED = {
   ci_failed: ['fixing', 'blocked', 'awaiting_human'], // Phase 4: the convergence stop (deliver hold --kind no_progress only)
   verify_failed: ['fixing', 'blocked', 'awaiting_human'],
   fixing: ['pr_open', 'blocked', 'awaiting_human'],
-  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'awaiting_human', 'blocked'],
+  ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'fixing', 'awaiting_human', 'blocked'], // fixing: review findings (deliver reviewed --verdict fail)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
   awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing', 'ci_passed'], // ci_passed: the verification budget hold (Phase 1b, U48)
   blocked: ['skipped'],
@@ -28,7 +28,7 @@ const EXPECTED = {
   skipped: [],
 };
 
-test('transitions: exactly the new edges for budget holds (Phase 2 four, Phase 1b awaiting_human -> ci_passed) and the Phase 4 convergence stop, nothing else changed', () => {
+test('transitions: exactly the new edges for budget holds (Phase 2 four, Phase 1b awaiting_human -> ci_passed) and the Phase 4 convergence stop, plus ci_passed -> fixing for the review gate, nothing else changed', () => {
   assert.deepEqual(Q.TRANSITIONS, EXPECTED);
 });
 
@@ -144,11 +144,12 @@ test('unhold refuses: non-budget hold, wrong state, bad --to, queue outside FACT
   assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).features[0].state, 'awaiting_human');
 });
 
-test('pickNext skips the dependents of a budget-held feature', (t) => {
+test('pickNext leaves the dependents of a budget-held feature waiting (the hold is resumable), not skipped', (t) => {
   const r = repo(); t.after(() => fs.rmSync(r.root, { recursive: true, force: true }));
   r.setState('awaiting_human', { hold_kind: 'budget', budget_hold: { from: 'building' } });
   const q = r.read();
   const p = Q.pickNext(q);
   assert.equal(p.item, null);
-  assert.equal(q.features[1].state, 'skipped');
+  assert.equal(q.features[1].state, 'queued');
+  assert.deepEqual(Q.waiting(q).map((w) => w.id), [q.features[1].id]);
 });

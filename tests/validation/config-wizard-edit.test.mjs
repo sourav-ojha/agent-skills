@@ -284,7 +284,7 @@ test('a sensitive key without an explicit rule fails closed; every sensitive key
     'autonomy.level': ['L0', 'L1'], 'merge.mode': ['pr-only', 'squash'], 'merge.allow_tier3': [false, true], 'checks.allow_without_ci': [false, true],
     protected_branches: [['main'], []], hold_paths: [['a/'], []], 'checks.required': [['a'], []], 'checks.ignored': [[], ['a']],
     local_checks: [[], [{ name: 'a', command: ['x'], timeout_s: 9 }]], 'verification.test_globs': [['t/'], []],
-    'verification.required': [true, false], 'verification.scenario_approval': ['human', 'auto'],
+    'verification.required': [true, false], 'review.required': [true, false], 'verification.scenario_approval': ['human', 'auto'],
     'budgets.feature.tokens': [1000000, 2000000], 'budgets.feature.turns': [100, 200], 'budgets.day_tokens': [20000000, 30000000],
     'app.cli': [{ command: ['a'] }, { command: ['b'] }], 'app.setup': [['a'], ['b']], 'app.start': [['a'], ['b']], 'app.stop': [['a'], ['b']], 'app.seed': [['a'], ['b']], 'app.services': [null, { redis: { image: 'r@sha256:0', version: '7' } }], 'app.migrate': [null, { argv: ['a'] }], 'app.processes': [null, [{ name: 'a' }]], 'tests.setup': [['a'], ['b']], 'tests.all': [['a'], ['b']],
   };
