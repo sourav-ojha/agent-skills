@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url';
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const name = process.argv[2];
 if (!name) { console.error('usage: package-skill.mjs <skill-name>'); process.exit(1); }
+// The name becomes a path and an archive member: only a plain skill name may reach either (no "..", separators or option-like names).
+if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name) || name.length > 64) { console.error(`invalid skill name: ${JSON.stringify(name)}`); process.exit(1); }
 const dir = path.join(REPO, 'skills', name);
-if (!fs.existsSync(path.join(dir, 'SKILL.md'))) { console.error(`no such skill: ${name}`); process.exit(1); }
+if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() || !fs.existsSync(path.join(dir, 'SKILL.md'))) { console.error(`no such skill: ${name}`); process.exit(1); }
 
 const v = spawnSync('node', [path.join(REPO, 'scripts/validate-skills.mjs')], { stdio: 'inherit' });
 if (v.status !== 0) { console.error('validation failed; not packaging'); process.exit(1); }

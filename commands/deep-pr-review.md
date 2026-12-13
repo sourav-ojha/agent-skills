@@ -1,7 +1,7 @@
 ---
 description: Deep multi-agent PR review — intent model, parallel specialists, verified findings table, merge verdict
 argument-hint: "[PR number | URL | blank for current branch] [--repo owner/name]"
-allowed-tools: Bash, Read, Grep, Glob, Skill, Agent, ToolSearch, TaskCreate, TaskUpdate
+allowed-tools: Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr checks:*), Bash(gh issue view:*), Bash(gh auth status:*), Bash(git merge-base:*), Bash(git rev-parse:*), Bash(git status:*), Read, Grep, Glob, Skill, Agent, ToolSearch, TaskCreate, TaskUpdate
 ---
 
 Invoke the `pr-review-orchestrator` skill and follow it exactly.

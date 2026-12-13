@@ -112,6 +112,14 @@ node .claude/skills/growth-strategy/core/scripts/install-agents.mjs --agent all 
 
 Its helper is `core/scripts/gs.mjs` and its state is `.growth/` in your project (commit it; `.growth/performance/` is git-ignored for raw analytics exports). Host notes: [Claude Code](../skills/growth-strategy/adapters/claude-code/README.md), [Codex](../skills/growth-strategy/adapters/codex/README.md). Per-skill guides: [guides](guides/README.md).
 
+## Security notes
+
+- **Skills are instructions plus scripts that run with your permissions.** Read a skill before installing it, and install from a tag or commit you trust, not a moving branch. The `core/scripts/*.mjs` helpers are plain Node with no dependencies; nothing downloads or runs code at install time.
+- **`install-agents.mjs` writes only the agent files it generates**, to `.claude/agents` or `.codex/agents` (project) or your home folder (user). In project scope it refuses to run if `.claude`, `.claude/agents`, `.codex`, `.codex/agents` or an agent file is a symbolic link (there is no override: install into the real folder), because a cloned repository could use one to point the write or `--remove` at a file elsewhere. In user scope a linked `~/.claude` is allowed (many dotfiles setups use one); a linked agent file is still refused. It also writes with `O_NOFOLLOW`, so a link created between the check and the write is refused.
+- **Review a cloned project's `.claude/` before trusting it**, especially its `settings.json` and any `commands/`: they can pre-approve tools. This repository's own `/pr-review` and `/deep-pr-review` pre-approve only an exact list of read-only `gh` and `git` commands (not `git diff`, `log` or `show`, whose `--output` flag writes files); `npm run validate` fails if a command pre-approves anything off that list.
+- **Symlinks are refused** inside skills by the validator, the lock and `skills.mjs bootstrap`; `--copy` on the `skills` CLI gives you real files.
+- **Not verified here:** what the third-party `skills` CLI does beyond copying the folder. Its source is at https://github.com/vercel-labs/skills.
+
 ## Verified paths
 
 | Fact | Source |

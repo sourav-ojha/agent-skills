@@ -9,7 +9,8 @@ export const ORIGINS = ['authored', 'imported', 'vendored', 'external'];
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 export const safeRel = (p) => typeof p === 'string' && p.length > 0 && !path.isAbsolute(p) && !p.includes('\\') && !p.split('/').some((s) => s === '..' || s === '');
-export const checkRepoUrl = (u) => /^(https:\/\/|ssh:\/\/|git@[\w.-]+:|file:\/\/\/)/.test(String(u));
+// A host may not start with "-": ssh would read it as an option (e.g. -oProxyCommand=...), which runs a command.
+export const checkRepoUrl = (u) => /^(?:(?:https|ssh):\/\/(?:[^@\/-][^@\/]*@|(?![^\/]*@))[A-Za-z0-9[]|git@[A-Za-z0-9][\w.-]*:|file:\/\/\/)/.test(String(u));
 
 // Deterministic hash of a directory: sorted relative paths + file content. Refuses symlinks.
 export function treeHash(dir) {

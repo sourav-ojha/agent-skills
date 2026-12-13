@@ -1,7 +1,7 @@
 ---
 description: Full PR review against the project's own conventions — findings, test-quality check, over-engineering check, and verdict
 argument-hint: "[PR number | URL | blank for current branch] [--repo owner/name]"
-allowed-tools: Bash, Read, Grep, Glob, Skill, ToolSearch, TaskCreate, TaskUpdate
+allowed-tools: Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr checks:*), Bash(gh issue view:*), Bash(gh auth status:*), Bash(git merge-base:*), Bash(git rev-parse:*), Bash(git status:*), Read, Grep, Glob, Skill, ToolSearch, TaskCreate, TaskUpdate
 ---
 
 Invoke the `pr-review` skill and follow it exactly.

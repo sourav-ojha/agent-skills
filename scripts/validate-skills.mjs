@@ -37,8 +37,19 @@ function walk(dir, acc = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     if (e.name === 'node_modules' || e.name === '.git' || e.name === '.DS_Store') continue;
     const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) continue; // never read through a link; findLinks() reports it
     if (e.isDirectory()) walk(p, acc);
     else acc.push(p);
+  }
+  return acc;
+}
+// Symlinks inside a skill: an installed or packaged copy would carry a pointer to a file outside the skill (the installer
+// and the lock refuse them for the same reason), so they are an error, not something to follow.
+function findLinks(dir, acc = []) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) acc.push(p);
+    else if (e.isDirectory()) findLinks(p, acc);
   }
   return acc;
 }
@@ -47,6 +58,7 @@ async function validateSkill(dirName) {
   const dir = path.join(root, dirName);
   const S = (level, msg) => add(dirName, level, msg);
   const skillMd = path.join(dir, 'SKILL.md');
+  for (const l of findLinks(dir)) S('error', `${path.relative(dir, l)}: symlink inside a skill (installing or packaging it would carry a pointer outside the skill)`);
   if (!fs.existsSync(skillMd)) return S('error', 'missing SKILL.md');
   const { splitFrontmatter } = await import(pathToFileURL(path.join(dir, 'core/scripts/lib/fm.mjs')).href).catch(() => import(pathToFileURL(path.join(REPO, 'skills/product-intelligence/core/scripts/lib/fm.mjs')).href));
   const text = fs.readFileSync(skillMd, 'utf8');
@@ -213,6 +225,7 @@ async function validateSkill(dirName) {
 }
 
 if (!fs.existsSync(root)) { console.error(`skills root not found: ${root}`); process.exit(2); }
+for (const e of fs.readdirSync(root, { withFileTypes: true })) if (e.isSymbolicLink()) add(e.name, 'error', `${e.name}: a symlink in the skills folder; a skill must be a real directory`);
 const skills = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
 if (!skills.length) add('-', 'error', 'no skills found');
 for (const s of skills) await validateSkill(s);
@@ -229,6 +242,36 @@ if (root === path.join(REPO, 'skills')) {
     for (const p of ['~/.claude/skills', '.claude/skills', '~/.agents/skills', '.agents/skills', 'npx skills add', '--skill product-intelligence']) {
       if (!t.includes(p)) add('repo', 'error', `docs/installation.md does not mention "${p}"`);
     }
+  }
+}
+
+// --- Slash commands (commands/ next to skills/) ---
+// allowed-tools pre-approves tools with no prompt, and a command's text is a prompt a PR or a fetched page can influence.
+// So a command may pre-approve only an exact allowlist of read-only commands (a denylist misses `Bash(git:*)`, `Bash(*)`, `git branch -D`...).
+// Not on the list on purpose: git diff/log/show (`--output=FILE` writes any file), git symbolic-ref (sets refs), gh api (can POST).
+const READ_ONLY_BASH = new Set(['gh pr view', 'gh pr diff', 'gh pr checks', 'gh issue view', 'gh auth status', 'git merge-base', 'git rev-parse', 'git status']);
+const NEVER_PREAPPROVED = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+export function commandToolErrors(text) {
+  const fm = (String(text).replace(/\r\n?/g, '\n').match(/^---\n([\s\S]*?)\n---/) || [])[1];
+  if (fm === undefined) return [];
+  // the value of allowed-tools in any YAML form: inline, flow list, block list or folded scalar (up to the next top-level key)
+  const m = /^allowed-tools[ \t]*:([\s\S]*?)(?=^[A-Za-z_][\w-]*[ \t]*:|(?![\s\S]))/m.exec(fm);
+  if (!m) return [];
+  const errs = [];
+  for (const t of m[1].match(/[A-Za-z_][\w.-]*(?:\([^)]*\))?/g) || []) {
+    const mm = /^([\w.-]+)(?:\(([^)]*)\))?$/.exec(t);
+    if (mm[1] === 'Bash') {
+      const pat = (mm[2] ?? '').trim();
+      const pre = pat.replace(/\s+/g, ' ').replace(/:\*$/, '');
+      if (!mm[2] || !READ_ONLY_BASH.has(pre) || !/:\*$/.test(pat)) errs.push(`allowed-tools pre-approves ${mm[2] === undefined ? 'bare Bash (every shell command)' : `Bash(${pat})`}; only exact read-only commands may be pre-approved (${[...READ_ONLY_BASH].join(', ')}), as Bash(<command>:*)`);
+    } else if (NEVER_PREAPPROVED.has(mm[1])) errs.push(`allowed-tools pre-approves ${mm[1]}; a command may not pre-approve file writes`);
+  }
+  return errs;
+}
+const cmdDir = path.join(path.dirname(root), 'commands');
+if (path.basename(root) === 'skills' && fs.existsSync(cmdDir)) {
+  for (const f of fs.readdirSync(cmdDir).filter((x) => x.endsWith('.md'))) {
+    for (const e of commandToolErrors(fs.readFileSync(path.join(cmdDir, f), 'utf8'))) add(`commands/${f}`, 'error', e);
   }
 }
 
