@@ -70,7 +70,7 @@ In plain words: "deliver all the ready features and merge each when CI is green"
 3. A PR is opened (pushed without force).
 4. It waits for CI. A failing check gets up to 2 fix rounds (test first), then the feature is blocked.
 5. It squash-merges **the exact commit CI verified** and syncs the base.
-6. Next feature. A feature whose dependency is blocked or skipped is skipped, not built on a missing base. One whose dependency is held for a person waits; merge or release that PR and run `next` again, and the waiting features proceed.
+6. Next feature. A feature whose dependency is blocked or skipped is skipped, not built on a missing base. If you later merge the blocked PR yourself, or fix it and run `deliver retry <ID> --note "what you fixed"` (a feature with a PR, twice at most), the skipped dependents come back in the same run. One whose dependency is held for a person waits; merge or release that PR and run `next` again, and the waiting features proceed.
 
 Order: `depends_on: FEATURE-001, FEATURE-002` in a spec's frontmatter, then by id.
 

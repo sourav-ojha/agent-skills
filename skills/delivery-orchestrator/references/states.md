@@ -20,14 +20,16 @@ queued ──next──► building ──built──► built ──pr──►
 | verified | the verification gate passed for the head commit and `factory/verified` was posted (set by the factory driver) | `merge ID` |
 | verify_failed | the verification gate failed | `fix ID` (shares `max_fix_rounds` with `ci_failed`) or `block ID`; held (`no_progress`) like `ci_failed` |
 | awaiting_human | held: not authorised, T3, CI/ownership files touched, branch protection, no CI evidence | a person acts; a PR they merge is noticed by the next `next`; for CI evidence, `retry ID --checks ...` or `--no-ci` |
-| blocked | could not be delivered; work stashed, base checked out | `skip ID` or fix by hand |
-| merged / skipped | terminal | |
+| blocked | could not be delivered; work stashed, base checked out | `skip ID`, or fix its PR by hand and `retry ID --note "<what was fixed>"` (a PR a person merged is noticed by the next `next`) |
+| merged / skipped | terminal, except that a dependent skipped because a dependency died is revived (see below) | |
 
 
 Stale branches in `next`: when the feature's branch name already exists locally with other commits, `next` stops if an open PR comes from it (merge, close or skip it). With no open PR the old branch is renamed `<branch>-old-<sha7>` (kept, never deleted) and the feature starts clean from the base. If `origin` still holds a branch of that name (a closed PR leaves it), the new branch gets the next free name (`<branch>-2`, up to `-9`) so the push is not rejected; either change is reported in the feature's `note` (`next` and `status --json`).
 
 
 Review gate (`review.required`): `reviewed ID --verdict pass|fail --head SHA [--findings F]` works only in `ci_passed`, for the commit that passed CI. A pass is stored on the feature and `merge` accepts it only while it matches `ci_sha`. A fail needs a findings file (see [review.md](review.md)) and moves the feature `ci_passed` to `fixing` (then `push`, CI, a new review), at most `review.max_rounds` times. The same findings twice in a row, or one round too many, park the feature in `awaiting_human` with `hold_kind: review`; `retry ID` releases it and resets the review rounds. A merge without a matching pass is refused with an error (the state does not change), not held.
+
+Reviving a blocked feature: `retry ID --note "<what was fixed by hand>"` works on a blocked feature that has a PR (a person fixed the branch, resolved the conflict, or similar). It goes back to `pr_open`, CI runs again, and its fix rounds are not reset, so a CI failure that comes back blocks it again at once. At most two revivals per feature (`revivals`); the note is kept as `revive_note`. A blocked feature without a PR cannot be revived: `skip` it or reset. If a person merges the PR of a blocked feature on GitHub, the next `next` or `status` marks it `merged`. In both cases the dependents that were skipped because of it (they carry `skip_dep`) go back to `queued` on the next `next`, chains included; a feature skipped by hand never comes back. Run records already written for the earlier skip stay (a feature can have several records).
 Verification transitions: `ci_passed` → `verified` or `verify_failed`; `verify_failed` → `fixing` or `blocked`; `verified` → `merged`, `pr_open` (stale head), `awaiting_human` or `blocked`.
 
 `merge` accepts `verified`. It accepts `ci_passed` only while `verification.required` is false in the config committed on `origin/<base>` (read at merge time; the copy in the queue file is never used). T3 work merges only with `--merge-t3` or `merge.allow_tier3` **and** a passing verdict for the exact head commit; without a verdict it is held for a person in every mode.

@@ -16,9 +16,9 @@ export const TRANSITIONS = {
   ci_passed: ['merged', 'verified', 'verify_failed', 'pr_open', 'fixing', 'awaiting_human', 'blocked'], // awaiting_human: also a verification budget hold (U48)
   verified: ['merged', 'pr_open', 'awaiting_human', 'blocked'],
   awaiting_human: ['merged', 'skipped', 'pr_open', 'building', 'fixing', 'ci_passed'], // building/fixing/ci_passed: deliver unhold after a budget hold
-  blocked: ['skipped'],
+  blocked: ['skipped', 'pr_open', 'merged'], // pr_open: deliver retry after a hand fix; merged: a person merged its PR
   merged: [],
-  skipped: [],
+  skipped: ['queued'], // queued: only revive() uses it, for a dependent skipped because a dependency died
 };
 export const ACTIVE = ['building', 'built', 'pr_open', 'ci_passed', 'ci_failed', 'fixing', 'verified', 'verify_failed'];
 export const FAILED = ['blocked'];
@@ -115,17 +115,39 @@ export function buildQueue(specs, { only, limit } = {}) {
 // (awaiting_human: not authorised, T3, a hold path, a budget cap) keeps waiting as queued, because the person may merge or release
 // that PR and the feature should then proceed in the same run; `waiting` lists them.
 export function pickNext(q) {
+  revive(q);
   const active = q.features.find((f) => ACTIVE.includes(f.state));
   if (active) return { item: active, resume: true };
   for (const f of q.features) {
     if (f.state !== 'queued') continue;
     const unmerged = f.deps.map((d) => q.features.find((x) => x.id === d)).filter((d) => d && d.state !== 'merged');
     const dead = unmerged.find((d) => ['blocked', 'skipped'].includes(d.state));
-    if (dead) { transition(f, 'skipped', `dependency ${dead.id} is ${dead.state}, not merged`); continue; }
+    if (dead) { transition(f, 'skipped', `dependency ${dead.id} is ${dead.state}, not merged`); f.skip_dep = dead.id; continue; }
     if (unmerged.length) continue; // still queued (it comes first in order) or held for a person: wait
     return { item: f, resume: false };
   }
   return { item: null };
+}
+
+// A dependent skipped because its dependency died (skip_dep) comes back to queued once that dependency is not blocked or skipped any
+// more (a person merged its PR or revived it with `deliver retry`), chains included. A feature skipped by hand has no skip_dep and
+// is never revived. Returns the revived ids.
+export function revive(q) {
+  const out = [];
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const f of q.features) {
+      if (f.state !== 'skipped' || !f.skip_dep) continue;
+      const d = q.features.find((x) => x.id === f.skip_dep);
+      if (!d || ['blocked', 'skipped'].includes(d.state)) continue;
+      const via = f.skip_dep;
+      delete f.skip_dep;
+      transition(f, 'queued', `dependency ${via} is ${d.state}, no longer blocked`);
+      out.push(f.id);
+      changed = true;
+    }
+  }
+  return out;
 }
 
 // Queued features that wait on a person: a dependency is held (awaiting_human) or is itself waiting this way. [{ id, on: [dependency ids] }].
