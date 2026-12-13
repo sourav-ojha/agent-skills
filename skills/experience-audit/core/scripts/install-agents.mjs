@@ -36,17 +36,33 @@ function main() {
   const opt = (k) => { const i = a.indexOf(`--${k}`); return i === -1 ? undefined : a[i + 1]; };
   const scope = opt('scope');
   if (!['user', 'project'].includes(scope)) { console.error('usage: install-agents.mjs --scope user|project [--project-dir DIR] [--config FILE] [--dry-run] [--remove]'); process.exit(1); }
-  const dir = path.join(scope === 'user' ? os.homedir() : path.resolve(opt('project-dir') || '.'), '.claude', 'agents');
+  const projectDir = path.resolve(opt('project-dir') || '.');
+  const dir = path.join(scope === 'user' ? os.homedir() : projectDir, '.claude', 'agents');
   const config = readJson(opt('config') ? path.resolve(opt('config')) : path.join(CORE, 'config.default.json'));
   const roles = readJson(path.join(CORE, 'roles', 'roles.json')).roles;
-  if (!a.includes('--dry-run')) fs.mkdirSync(dir, { recursive: true });
-  for (const role of roles) {
-    const file = path.join(dir, `ea-${role.name}.md`);
-    if (a.includes('--remove')) { if (!a.includes('--dry-run')) fs.rmSync(file, { force: true }); console.log(`remove ${file}`); continue; }
+  const dry = a.includes('--dry-run');
+  // A cloned project could ship .claude (or the agent files) as symlinks pointing elsewhere: never write or delete through one.
+  // User scope only checks the agent files themselves, since ~/.claude is often a deliberate dotfiles link.
+  const isLink = (q) => { try { return fs.lstatSync(q).isSymbolicLink(); } catch { return false; } };
+  const checkRoot = () => {
+    if (scope !== 'project') return;
+    for (let q = dir; q.startsWith(projectDir + path.sep); q = path.dirname(q)) if (isLink(q)) { console.error(`install-agents: refusing ${q}: it is a symbolic link`); process.exit(1); }
+  };
+  const files = roles.map((role) => path.join(dir, `ea-${role.name}.md`));
+  checkRoot();
+  for (const file of files) if (isLink(file)) { console.error(`install-agents: refusing ${file}: it is a symbolic link`); process.exit(1); } // check everything before touching anything
+  if (!dry && !a.includes('--remove')) { fs.mkdirSync(dir, { recursive: true }); checkRoot(); }
+  roles.forEach((role, i) => {
+    const file = files[i];
+    if (a.includes('--remove')) { if (!dry) fs.rmSync(file, { force: true }); console.log(`remove ${file}`); return; }
     const text = renderClaude(role, config);
-    if (!a.includes('--dry-run')) fs.writeFileSync(file, text);
-    console.log(`${a.includes('--dry-run') ? 'would write' : 'wrote'} ${file}`);
-  }
+    if (!dry) {
+      const F = fs.constants, tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, text, { flag: F.O_WRONLY | F.O_CREAT | F.O_EXCL | (F.O_NOFOLLOW || 0) });
+      fs.renameSync(tmp, file);
+    }
+    console.log(`${dry ? 'would write' : 'wrote'} ${file}`);
+  });
 }
 // Compare real paths: the script may be reached through a symlink (a symlinked skills folder, or /var -> /private/var on macOS).
 const isMain = () => { try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } };

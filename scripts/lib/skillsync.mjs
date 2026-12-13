@@ -9,7 +9,27 @@ export const ORIGINS = ['authored', 'imported', 'vendored', 'external'];
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 export const safeRel = (p) => typeof p === 'string' && p.length > 0 && !path.isAbsolute(p) && !p.includes('\\') && !p.split('/').some((s) => s === '..' || s === '');
-export const checkRepoUrl = (u) => /^(https:\/\/|ssh:\/\/|git@[\w.-]+:|file:\/\/\/)/.test(String(u));
+// Parse the URL the way git hands it to ssh/curl, not with one prefix regex: an unusual authority must not slip past a check that
+// reads it differently from git. A host may not start with "-" (ssh would read `-oProxyCommand=...` as an option and run it);
+// the authority may hold at most one "@"; no whitespace, control characters, backslashes or percent escapes anywhere.
+const HOST = /^(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:.]+\])$/;
+export function checkRepoUrl(u) {
+  const s = String(u);
+  if (/[\s\x00-\x1f\x7f\\]/.test(s)) return false;
+  if (/^file:\/\/\/[^?#]/.test(s)) return true;
+  const scp = /^git@([^:/@]+):[^@\s]/.exec(s); // git@host:path
+  if (scp) return HOST.test(scp[1]);
+  const m = /^(?:https|ssh):\/\/([^/?#]*)(?:[/?#]|$)/.exec(s);
+  if (!m) return false;
+  const auth = m[1];
+  if (/%/.test(auth) || auth.split('@').length > 2) return false;
+  const at = auth.lastIndexOf('@');
+  const user = at === -1 ? '' : auth.slice(0, at);
+  if (user.startsWith('-')) return false;
+  const hostPort = auth.slice(at + 1);
+  const host = hostPort.startsWith('[') ? hostPort.replace(/\](?::\d{1,5})?$/, ']') : hostPort.replace(/:\d{1,5}$/, '');
+  return HOST.test(host);
+}
 
 // Deterministic hash of a directory: sorted relative paths + file content. Refuses symlinks.
 export function treeHash(dir) {

@@ -30,7 +30,7 @@ function fetchUpstream(repo, ref) {
   const d = tmp('skills-up-');
   try {
     git(d, 'init', '-q');
-    git(d, '-c', 'protocol.file.allow=always', 'fetch', '-q', '--depth', '1', repo, ref);
+    git(d, '-c', 'protocol.file.allow=always', 'fetch', '-q', '--depth', '1', '--', repo, ref);
     git(d, 'checkout', '-q', '--detach', 'FETCH_HEAD');
   } catch (e) { rm(d); die(`cannot fetch ${ref} from ${repo}: ${(e.stderr || e.message).toString().trim().split('\n')[0]}`); }
   return { dir: d, commit: git(d, 'rev-parse', 'HEAD').trim() };
