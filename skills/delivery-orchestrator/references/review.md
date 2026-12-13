@@ -1,6 +1,6 @@
 # Independent review (review.required)
 
-Used when the config on the base branch sets `review.required: true`. `deliver merge` refuses until a passing verdict is recorded for the exact commit that passed CI. The verdict is recorded by the lead with `deliver reviewed`; this is a tamper-evident gate, not a tamper-proof one (the queue file is writable by whoever runs the loop), so it does not replace branch protection.
+Used when the config on the base branch sets `review.required: true`. `deliver merge` refuses until a passing verdict is recorded for the exact commit that passed CI. The verdict is recorded by the lead with `deliver reviewed`. It stores only the verdict, the commit and the round, not the reviewer's identity or report, and the queue file is writable by whoever runs the loop. So the gate stops a review being skipped by mistake; it does not stop a lead that skips it on purpose. It is not access control and does not replace branch protection. On a repository without server-side protection (for example a private repository on a free plan), add deny rules for the agent: no `gh pr merge` outside `deliver`, no push to the base or protected branches.
 
 ## The reviewer
 

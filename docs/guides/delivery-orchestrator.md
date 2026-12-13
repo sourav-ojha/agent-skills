@@ -74,10 +74,13 @@ In plain words: "deliver all the ready features and merge each when CI is green"
 
 Order: `depends_on: FEATURE-001, FEATURE-002` in a spec's frontmatter, then by id.
 
+## Independent review before merge (optional)
+Set `"review": { "required": true }` in `.product/delivery.json` on the base branch (a sensitive key: loosening it later needs a typed yes). After CI passes, the loop runs a fresh-context reviewer on the PR head ([references/review.md](../../skills/delivery-orchestrator/references/review.md)) and records the verdict with `deliver reviewed`. `deliver merge` refuses without a pass for that exact commit. A fail sends the findings back to the implementer; after `review.max_rounds` (default 2) failed rounds, or the same findings twice, the feature is held for you (`deliver retry` releases it). It guards against a skipped review by mistake, not against an agent that skips it on purpose; the real gate is still branch protection. `factory run` refuses it for now.
+
 ## What it holds for you instead of merging
 - T3 work (auth, data, migrations, public API) unless you pass `--merge-t3`.
 - Any change touching `.github/`, other CI config or `CODEOWNERS`.
-- Anything branch protection or a required review blocks.
+- Anything branch protection or a required human review blocks.
 - All of it if you did not pass `--merge`.
 
 It also stops the whole run on: no verified test check (see above), two blocked features in a row, a base branch that cannot be fast-forwarded.
