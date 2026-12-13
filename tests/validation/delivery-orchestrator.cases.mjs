@@ -509,7 +509,7 @@ test('review gate: merge needs a pass bound to the exact head; a fail goes back 
   fs.writeFileSync(path.join(e.work, 'src/fix.txt'), 'fix\n'); sh(e.work, 'add', '-A'); sh(e.work, 'commit', '-q', '-m', 'fix: review finding');
   assert.equal(e.d('push', 'FEATURE-001').code, 0);
   assert.equal(e.d('ci', 'FEATURE-001', ...FAST).json.result, 'passed');
-  assert.match(e.d('merge', 'FEATURE-001').err, /review is required/, 'the earlier verdict does not cover the new head');
+  assert.match(e.d('merge', 'FEATURE-001').err, /review is required/, 'a fail record never allows a merge');
   assert.equal(e.d('reviewed', 'FEATURE-001', '--verdict', 'pass', '--head', headOf(e)).code, 0);
   const m = e.d('merge', 'FEATURE-001');
   assert.equal(m.code, 0, m.err + m.out);
@@ -558,6 +558,22 @@ test('review gate: the same findings twice, or too many rounds, hold the feature
   assert.equal(r2.code, 2);
   assert.equal(r2.json.state, 'awaiting_human');
   assert.match(r2.json.reason, /still open after 1 review round/);
+});
+
+test('review gate: max_rounds 0 holds at the first fail, and retry releases the hold and starts the review rounds again', () => {
+  const e = setup({ 'FEATURE-001': {} }, { config: REVIEW_CFG({ max_rounds: 0 }) });
+  e.d('init', '--merge', '--note', 'merge them');
+  ship(e, 'FEATURE-001');
+  const h = e.d('reviewed', 'FEATURE-001', '--verdict', 'fail', '--head', headOf(e), '--findings', findingsFile(e, [FIND('a')]));
+  assert.equal(h.code, 2);
+  assert.equal(h.json.hold_kind, 'review');
+  const r = e.d('retry', 'FEATURE-001');
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.equal(r.json.state, 'pr_open');
+  assert.equal(e.d('ci', 'FEATURE-001', ...FAST).json.result, 'passed');
+  const q = JSON.parse(fs.readFileSync(path.join(e.work, '.delivery', 'queue.json'), 'utf8'));
+  assert.equal(q.features[0].review_rounds, 0);
+  assert.deepEqual(q.features[0].review_sigs, []);
 });
 
 test('review gate: off by default; a verdict is refused when the config does not ask for one; findings files stay inside .delivery', () => {

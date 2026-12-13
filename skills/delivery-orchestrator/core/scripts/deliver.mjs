@@ -994,6 +994,7 @@ C.reviewed = () => {
   const ts = new Date().toISOString();
   if (opt.verdict === 'pass') {
     f.review = { verdict: 'pass', head: opt.head, round: f.review_rounds || 0, ts };
+    f.review_sigs = []; // a pass ends the streak: later findings are compared with later findings only
     save(q);
     return emit({ id: f.id, state: f.state, review: 'pass', head: opt.head });
   }
