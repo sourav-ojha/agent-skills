@@ -98,7 +98,8 @@ from your old global folder (`imported`), third-party skills vendored at a pinne
 and tools only referenced (`external`). Which skills were worth porting was decided from real usage (`skill-insights`).
 
 ```bash
-node scripts/skills.mjs bootstrap --scope user      # new machine: install everything into ~/.claude (--dry-run first)
+node scripts/skills.mjs bootstrap --scope user      # new machine: install our own skills into ~/.claude (--dry-run first)
+node scripts/skills.mjs bootstrap --scope user --with-vendored   # also the vendored Superpowers skills (skip them if you run the plugin)
 node scripts/skills.mjs status                      # local edits, missing items, lock problems
 node scripts/skills.mjs check                       # newer upstream versions of vendored skills
 node scripts/skills.mjs update <name> --ref v7.1.0  # show what upstream changed; add --apply to take it
@@ -107,4 +108,5 @@ node scripts/skills.mjs vendor <name> --repo URL --ref TAG --path P --license MI
 
 Bootstrap adopts existing copies that are identical to the repo's, and never overwrites different ones it did not install (`--force` moves them to `.claude/.agent-skills-backup/`, outside the skills folder so they are not loaded twice). Vendored Superpowers skills are
 installed under bare names (`brainstorming`, not `superpowers:brainstorming`; the lock records a transform that rewrites in-text references)
-and do not include the plugin's hooks or agents. If you also keep the Superpowers plugin enabled you will have two copies: pick one.
+and do not include the plugin's hooks or agents. They are **opt-in** (`--with-vendored`) because the Superpowers plugin already provides them and each one adds description text to every session; installing both gives two copies.
+With `npx skills add`, name what you want with `--skill`; do not install the whole repo.

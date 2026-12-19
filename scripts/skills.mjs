@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { MARKER, treeHash, copyTree, readLock, writeLock, lockErrors, safeRel, checkRepoUrl, itemPath, bareName } from './lib/skillsync.mjs';
 
-const BOOL = new Set(['apply', 'force', 'dry-run']);
+const BOOL = new Set(['apply', 'force', 'dry-run', 'with-vendored']);
 const argv = process.argv.slice(2);
 const pos = []; const f = {};
 for (let i = 0; i < argv.length; i++) {
@@ -167,7 +167,10 @@ if (cmd === 'status') {
   const bkRoot = path.join(base, '.agent-skills-backup');
   { const st = lst(bkRoot); if (st && (st.isSymbolicLink() || !st.isDirectory())) problems.push(`${bkRoot} is a symlink or not a directory; refusing`); }
   if (problems.length) { problems.forEach((p) => console.error(`skills: ${p}`)); process.exit(1); }
+  // Vendored third-party skills (Superpowers) duplicate the plugin for anyone who has it, and add description text to every session: opt in with --with-vendored.
+  const skippedVendored = [];
   for (const [n, e] of Object.entries(lock.skills)) {
+    if (e.origin === 'vendored' && !f['with-vendored']) { skippedVendored.push(n); continue; }
     if (e.origin === 'external') { plan.push({ n, hint: e.install || `see ${e.source?.repo || 'upstream'}` }); continue; }
     const src = path.join(root, itemPath(n, e));
     if (!fs.existsSync(src)) { problems.push(`${n}: source missing (${e.path})`); continue; }
@@ -183,6 +186,7 @@ if (cmd === 'status') {
     plan.push({ n, e, src, dest, adopt: same, aside: st && !managed && !same });
   }
   if (problems.length) { problems.forEach((p) => console.error(`skills: ${p}`)); process.exit(1); }
+  if (skippedVendored.length) console.log(`skipped ${skippedVendored.length} vendored skills (opt in with --with-vendored; any copy already installed is left as is): ${skippedVendored.join(', ')}`);
   const stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14);
   const manifest = fs.existsSync(mf) ? JSON.parse(fs.readFileSync(mf, 'utf8')) : {};
   for (const p of plan) {
