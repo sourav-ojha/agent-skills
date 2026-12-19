@@ -11,13 +11,11 @@
 
 Natural language works too: *"deeply review PR #123"*, *"orchestrate a review of this branch"*, *"is this PR ready to merge?"*.
 
-**Which skill do I get?**
+**Which depth do I get?**
 
 `pr-review-orchestrator` (this one) is the **default** for any PR review request. It self-limits on trivial diffs — a docs-only PR dispatches zero agents — so it is safe for small PRs too.
 
-`pr-review` is the lighter single-pass alternative, and now triggers only when you explicitly ask for a *quick*, *light*, *shallow*, or *fast* review, or invoke `/pr-review`.
-
-To force either one, name it: *"use pr-review-orchestrator"* / *"use the pr-review skill"*.
+Ask for a *quick*, *light*, *shallow* or *fast* review, or run `/pr-review`, to get Quick mode: one inline pass, no specialists.
 
 ## Inputs
 

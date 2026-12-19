@@ -10,12 +10,13 @@ import { checkRepoUrl } from '../../scripts/lib/skillsync.mjs';
 const node = (args, opt = {}) => spawnSync('node', args, { encoding: 'utf8', ...opt });
 const validate = (root) => node([path.join(REPO, 'scripts/validate-skills.mjs'), root, '--json']);
 
-// ---- the four agent installers must never write or delete through a symbolic link ------------------------------------------
+// ---- the five agent installers must never write or delete through a symbolic link ------------------------------------------
 const INSTALLERS = [
   { skill: 'product-intelligence', extra: ['--agent', 'claude-code'] },
   { skill: 'growth-strategy', extra: ['--agent', 'claude-code'] },
   { skill: 'experience-audit', extra: [] },
   { skill: 'implementer', extra: [] },
+  { skill: 'pr-review-orchestrator', extra: [] },
 ];
 const run = (skill, extra, proj, ...more) => node([path.join(REPO, 'skills', skill, 'core/scripts/install-agents.mjs'), '--scope', 'project', '--project-dir', proj, ...extra, ...more]);
 

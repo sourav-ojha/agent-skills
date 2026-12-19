@@ -4,7 +4,7 @@ argument-hint: "[PR number | URL | blank for current branch] [--repo owner/name]
 allowed-tools: Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr checks:*), Bash(gh issue view:*), Bash(gh auth status:*), Bash(git merge-base:*), Bash(git rev-parse:*), Bash(git status:*), Read, Grep, Glob, Skill, ToolSearch, TaskCreate, TaskUpdate
 ---
 
-Invoke the `pr-review` skill and follow it exactly.
+Invoke the `pr-review-orchestrator` skill in its Quick mode and follow it exactly.
 
 Target: $ARGUMENTS
 

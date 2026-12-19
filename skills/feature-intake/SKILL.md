@@ -1,6 +1,6 @@
 ---
 name: feature-intake
-description: Turn a rough idea, PRD, bug report, existing plan, experience-audit fix or growth item into an implementation-ready feature spec (.product/features/FEATURE-NNN.md) that the implementer and delivery-orchestrator consume. A deterministic helper owns IDs, validation, readiness checks and hash-bound approval; the agent writes the content from the request and a read-only look at the code. Use when asked to turn this idea/requirement/bug into a feature spec, for intake of something the user already knows they want built, or to write a spec for the implementer; also to approve, reopen, supersede or split such a spec. Never writes application code.
+description: Turn a rough idea, PRD, bug report, plan, experience-audit fix or growth item into an implementation-ready feature spec (.product/features/FEATURE-NNN.md) for the implementer and delivery-orchestrator. A helper owns IDs, validation and hash-bound approval; the agent writes the content. Use when asked to turn this idea/requirement/bug into a feature spec, for intake of something the user already wants built, or to write a spec for the implementer; also to approve, reopen, supersede or split a spec. Never writes application code.
 license: MIT
 compatibility: Needs file read/write and shell. Node.js 20+ for the deterministic helper (core/scripts/fi.mjs). Writes only .product/features/ (and a metadata-only run log in .skill-runs/).
 argument-hint: "[<idea text> | --source <file>] [--title <title>]"

@@ -1,0 +1,23 @@
+{
+  "pr-architecture-reviewer": [
+    "79da1d8d148f3e4f421f02aaee3012bcd82812303148cb0461d00f0cfcac6da6"
+  ],
+  "pr-correctness-tracer": [
+    "9227b46ba800a3f835ac1e739051b63e0f5b8e23001a3618dfa856f62dcab410"
+  ],
+  "pr-data-compat-reviewer": [
+    "065d371025080886b085b508c90cb9b1e7e45c3c1f8ec97d43a4291a35f66006"
+  ],
+  "pr-error-path-reviewer": [
+    "fe48e827c15d229b2ed414fc153596cd68464283df07f98261ad4e3750382ea8"
+  ],
+  "pr-ops-perf-reviewer": [
+    "8f5ec3c2e5994f86a649c8c51a0c1a962af1fa3adf097cae034544f434c4086d"
+  ],
+  "pr-security-reviewer": [
+    "01f130f100a298c9937960ec4cecbce1f939c3c5ff4fff6f9e7a70453ac93bbe"
+  ],
+  "pr-test-quality-reviewer": [
+    "2cae2a1b599fa82ba18035140147bea98a51c21cc69fda0e99866964f4611b23"
+  ]
+}

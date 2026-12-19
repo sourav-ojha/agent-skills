@@ -12,7 +12,7 @@ One guide per skill, or per small family of skills that are used together. Each 
 | Onboard an existing repo onto the factory: draft config, rule-to-gate map, project profile | `project-adopt` | [project-adopt](project-adopt.md) |
 | Deliver every ready spec unattended: PR, CI, squash merge, next | `delivery-orchestrator` | [delivery-orchestrator](delivery-orchestrator.md) |
 | Explore an idea, plan it, execute the plan step by step | `brainstorming` → `writing-plans` → `executing-plans` / `subagent-driven-development` | [build-workflow](build-workflow.md) |
-| Review a PR (quick or deep) or respond to review feedback | `pr-review`, `pr-review-orchestrator`, `requesting-code-review`, `receiving-code-review` | [review-and-quality](review-and-quality.md) |
+| Review a PR (quick or deep) or respond to review feedback | `pr-review-orchestrator`, `requesting-code-review`, `receiving-code-review` | [review-and-quality](review-and-quality.md) |
 | Fix a bug properly, or prove work is really done | `systematic-debugging`, `verification-before-completion` | [review-and-quality](review-and-quality.md) |
 | Hand off a task and not be asked questions | `autonomous` (or `full auto` in product-intelligence) | [autonomy-and-memory](autonomy-and-memory.md) |
 | Capture what a session taught you | `retro` | [autonomy-and-memory](autonomy-and-memory.md) |

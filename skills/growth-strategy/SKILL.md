@@ -1,6 +1,6 @@
 ---
 name: growth-strategy
-description: Build an evidence-backed organic growth strategy for an independent website or software product - technical SEO and analytics audit, keyword and SERP research with CSV export, competitor coverage, community and directory distribution, measurement plan, monetization (for example AdSense) readiness, independent review, and a human-approved 90-day roadmap. Use when asked how to get traffic or users, for SEO or keyword research, content or landing-page plans, distribution channels, or ad readiness. Research and strategy only; never edits code, publishes, posts or signs up.
+description: Evidence-backed organic growth strategy for a website or software product, covering technical SEO and analytics audit, keyword and SERP research, competitor coverage, distribution channels, monetization readiness and a human-approved 90-day roadmap. Use when asked how to get traffic or users, for SEO or keyword research, content or landing-page plans, or ad readiness. Research and strategy only; never edits code or publishes.
 license: MIT
 compatibility: Needs file read access and web search/fetch for research. Node.js 20+ for the helper (core/scripts/gs.mjs). Sub-agents optional; the independent review needs a separate agent or is recorded as self-review.
 argument-hint: "[init | audit | research | plan | review | full | refresh | status]"

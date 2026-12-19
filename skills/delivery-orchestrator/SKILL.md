@@ -1,6 +1,6 @@
 ---
 name: delivery-orchestrator
-description: Work through a queue of approved feature specs unattended, one at a time. For each, implement it with the implementer skill on its own branch, open a pull request, wait for CI, squash-merge when green, sync the base branch, then start the next. Use when asked to deliver, ship or implement all the ready features or specs in a folder autonomously, or to run the pipeline from specs to merged PRs. Stops on failing CI, missing CI, conflicts, risky changes and repeated failures instead of forcing anything.
+description: Work through a queue of approved feature specs unattended. For each, implement with the implementer on its own branch, open a PR, wait for CI, squash-merge when green, sync the base, then start the next. Use when asked to deliver, ship or implement all ready features or specs autonomously. Stops on failing or missing CI, conflicts, risky changes and repeated failures.
 license: MIT
 compatibility: Needs git, the GitHub CLI (gh, logged in), Node.js 20+ and the implementer skill. Merges only what the user authorised in the run.
 argument-hint: "[--features-dir D] [--only FEATURE-001,FEATURE-002] [--limit N] [--merge] [--checks NAME] [--no-ci] [--merge-t3] [--dry-run]"

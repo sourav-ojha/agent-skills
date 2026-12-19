@@ -10,7 +10,7 @@ import { REPO, tmpDir } from './helpers.mjs';
 const SKILLS = fs.readdirSync(path.join(REPO, 'skills')).filter((s) => fs.existsSync(path.join(REPO, 'skills', s, 'core/scripts/install-agents.mjs')));
 
 test('every skill with native agents is covered', () => {
-  assert.deepEqual([...SKILLS].sort(), ['experience-audit', 'growth-strategy', 'implementer', 'product-intelligence']);
+  assert.deepEqual([...SKILLS].sort(), ['experience-audit', 'growth-strategy', 'implementer', 'pr-review-orchestrator', 'product-intelligence']);
 });
 
 for (const skill of SKILLS) {

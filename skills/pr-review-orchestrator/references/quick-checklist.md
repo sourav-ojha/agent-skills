@@ -34,7 +34,7 @@ Per-pass items. Apply what's relevant to the diff — don't mechanically walk ev
 - **Rate limiting** on new expensive or auth-adjacent endpoints
 - **Dependencies** — new package: is it needed, maintained, and the right size for the job?
 
-## Conventions (project-specific — derive in Phase 1)
+## Conventions (project-specific — derive from the project rules in §3a)
 
 - Layering respected (e.g. no business logic in route handlers if the project separates layers)
 - File placement and naming match the project's convention for that file type

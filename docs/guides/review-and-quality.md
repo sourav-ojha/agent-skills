@@ -1,11 +1,10 @@
 # Guide: review and quality
 
-Six skills for reviewing code, responding to review, fixing bugs and proving work is done.
+Five skills for reviewing code, responding to review, fixing bugs and proving work is done.
 
 | Skill | Use it for |
 |---|---|
-| `pr-review` | **Quick** single-pass PR review inline, no sub-agents. Command: `/pr-review [PR | URL]` |
-| `pr-review-orchestrator` | **Deep** multi-agent PR review: establishes the PR's intent, dispatches parallel specialists, runs the project's own build/tests, verifies and de-duplicates findings, gives a verdict. Command: `/deep-pr-review [PR | URL]` |
+| `pr-review-orchestrator` | **Deep** multi-agent PR review (or a quick single pass when you ask for one; command `/pr-review`): establishes the PR's intent, dispatches parallel specialists, runs the project's own build/tests, verifies and de-duplicates findings, gives a verdict. Command: `/deep-pr-review [PR | URL]` |
 | `requesting-code-review` | You (or an agent) asking for a review of your own work: after each task, after a major feature, before merge |
 | `receiving-code-review` | Acting on feedback with rigor: verify before implementing, push back when the feedback is wrong, no performative agreement |
 | `systematic-debugging` | Any bug, failing test or unexpected behaviour: find the root cause before proposing a fix |
@@ -16,7 +15,7 @@ Six skills for reviewing code, responding to review, fixing bugs and proving wor
 | You say | Skill |
 |---|---|
 | "review PR 42", "is this ready to merge" (the default) | `pr-review-orchestrator` |
-| "quick look", "light review", `/pr-review` | `pr-review` |
+| "quick look", "light review", `/pr-review` | `pr-review-orchestrator`, quick mode |
 | "review my changes before I open a PR" | `requesting-code-review` |
 | "here are the review comments, address them" | `receiving-code-review` |
 

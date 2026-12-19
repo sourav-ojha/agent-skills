@@ -1,6 +1,6 @@
 ---
 name: autonomous
-description: Run a task end-to-end with zero questions to the user — resolve every ambiguity from project docs and standard practice, plan in phases, self-review each phase via a fresh-context subagent, audience-review the whole plan at the end, and close with a decision/assumption summary for human review. Use when the user says "/autonomous", "autonomous mode", "don't ask me questions", "I'm not available", "proceed with all recommended", "figure it out yourself", or otherwise delegates a multi-step task with no one available to answer.
+description: Run a task end to end with no questions. Resolve ambiguity from project docs and standard practice, plan in phases, review each phase with a fresh-context subagent, and finish with a decision and assumption summary. Use on /autonomous, "don't ask me questions", "I'm not available", "figure it out yourself", or when a multi-step task is delegated with no one to answer.
 ---
 
 # Autonomous Mode
