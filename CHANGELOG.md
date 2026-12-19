@@ -4,6 +4,13 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Changed (fewer, shorter skills)
+Evidence: `si inventory` over 218 local sessions since 2026-10-01 showed `pr-review-orchestrator` used 73 times in 59 sessions, `pr-review` once and `phased-review` never.
+- **`pr-review` is merged into `pr-review-orchestrator` as Quick mode.** Asking for a quick, light or fast review, or running `/pr-review`, now runs one inline pass with no specialists, using the old per-pass checklist (now `references/quick-checklist.md`). The `/pr-review` command now invokes Quick mode. The separate `pr-review` skill and its duplicate `gh` recipes are gone; `gh-recipes.md` already covered them. `npx skills add ... --skill pr-review` no longer exists: install `pr-review-orchestrator`.
+- **`phased-review` is removed.** Never used in the measured sessions; implementer and delivery-orchestrator cover phase-by-phase delivery with review, and it depended on a plugin command (`pr-review-toolkit:review-pr`).
+- **Ten skill descriptions are shorter** (retro 1015 to 541 characters, project-adopt 790 to 433, and so on; 5964 to about 4200 in total). The descriptions of all installed skills load into every session; trigger phrases were kept. Together with the two removals, about 2,900 fewer description characters per session when everything is installed.
+- Guides updated (`review-and-quality`, `build-workflow`, `README`).
+
 ### Added (pr-review-orchestrator: the seven specialists now ship with the skill)
 - The `pr-*` review agents (`pr-correctness-tracer`, `pr-architecture-reviewer`, `pr-test-quality-reviewer`, `pr-security-reviewer`, `pr-data-compat-reviewer`, `pr-ops-perf-reviewer`, `pr-error-path-reviewer`) lived only in one person's `~/.claude/agents`, so the orchestrator named agents that did not exist on any other machine or project. They are now in `core/specialists/` (one instruction file each plus `specialists.json`).
 - `core/scripts/install-agents.mjs --scope user|project [--dry-run] [--remove] [--force]` renders them as Claude Code agents. It never writes through a symbolic link, upgrades a file identical to an earlier shipped version (`core/specialists/shipped-hashes.json`; a test forces a new hash to be added on every change), leaves any other existing file alone as an edit (conflict, exit 1; `--force` overwrites), never touches a directory or unreadable file, renders everything before writing, and `--remove` deletes only files identical to a shipped version. The output is byte-identical to the agent files already in use, so an existing install reports `unchanged`.

@@ -102,18 +102,6 @@
       "origin": "authored",
       "path": "skills/implementer"
     },
-    "phased-review": {
-      "kind": "skill",
-      "origin": "imported",
-      "path": "skills/phased-review",
-      "note": "copied as-is from the author's global skills; relaxed validation until normalised"
-    },
-    "pr-review": {
-      "kind": "skill",
-      "origin": "imported",
-      "path": "skills/pr-review",
-      "note": "copied as-is from the author's global skills; relaxed validation until normalised"
-    },
     "pr-review-orchestrator": {
       "kind": "skill",
       "origin": "imported",

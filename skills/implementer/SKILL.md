@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Implement an approved feature spec or a raw idea with expert roles (architect, software engineer, QA, reviewer) chosen by size and risk, using test-driven, acceptance-criteria-driven development, a tracked task ledger and parallel work where files do not overlap. Use when asked to build, implement or deliver a feature, fix, or spec (including product-intelligence feature specs). Commits on a feature branch; never pushes unless asked.
+description: Implement an approved feature spec or raw idea with expert roles (architect, engineer, QA, reviewer) chosen by size and risk, using test-first, acceptance-criteria-driven development and a task ledger, in parallel where files do not overlap. Use when asked to build, implement or deliver a feature, fix or spec (including product-intelligence specs). Commits on a feature branch; never pushes unless asked.
 license: MIT
 compatibility: Needs file read/write, shell, git. Node.js 20+ for the ledger helper (core/scripts/impl.mjs). Sub-agents optional with graceful fallback.
 argument-hint: "[<spec path> | <idea>] [--no-tdd] [--pr] [--unattended] [--name <slug>] [--fix-brief <file>]"

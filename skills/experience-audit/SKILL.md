@@ -1,6 +1,6 @@
 ---
 name: experience-audit
-description: Audit a live, running web app in a browser for UX and visual problems, footer and navigation gaps, accessibility and technical SEO, turn each into an evidenced finding (measurement, tool result or element crop) with severity, effort and a root-cause group, let the user approve findings, then write small fix specs for the implementer. Use when asked to review or improve a site's UI, UX, footer, internal linking, SEO or accessibility, or to re-check after fixes. Read-only on the audited app; never edits code.
+description: Audit a live web app in a browser for UX, visual, navigation, accessibility and technical SEO problems. Each finding gets evidence, severity, effort and a root-cause group; after the user approves, write small fix specs for the implementer. Use when asked to review or improve a site's UI, UX, footer, linking, SEO or accessibility, or to re-check after fixes. Read-only on the app; never edits code.
 license: MIT
 compatibility: Needs a browser tool that can load a URL, resize the viewport, evaluate JavaScript and take screenshots, and a reachable app URL (local dev server or staging). Node.js 20+ for the helper (core/scripts/ea.mjs). Sub-agents optional with graceful fallback.
 argument-hint: "[audit [route] | ux | seo | a11y | reaudit | handoff] [widen] [--url <base url>]"

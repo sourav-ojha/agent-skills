@@ -1,6 +1,6 @@
 ---
 name: skill-insights
-description: Analyze how agent skills actually performed from Claude Code or Antigravity CLI (agy) session history, then propose improvements to the skills themselves. Reports per-skill token cost, wall time, tool errors, repeated reads and large outputs, which skills are really used (to prune bloated global skills), and standalone vs combined use. Use when the user wants to improve, audit, compare or clean up skills, asks what skills they use, or brings a run report to review.
+description: Analyze how agent skills performed in Claude Code or Antigravity session history and propose improvements. Reports per-skill token cost, time, tool errors, repeated reads, which skills are really used, and standalone vs combined use. Use when asked to improve, audit or clean up skills, which skills the user really uses, or to review a run report.
 license: MIT
 compatibility: "Needs shell and Node.js 20+ (22.5+ for Antigravity CLI). Read-only: reads the host's session transcripts; writes nothing unless asked."
 argument-hint: "[inventory | report | runs --skill <name> | review <report file>]"

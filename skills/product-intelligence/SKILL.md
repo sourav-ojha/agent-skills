@@ -1,6 +1,6 @@
 ---
 name: product-intelligence
-description: Understand an existing software product from its repository, research its market and competitors with cited evidence, discover and prioritize product opportunities, and produce implementation-ready feature specifications after human approval. Use when asked to analyze or document a product, run competitive or market research, find feature opportunities, prioritize a roadmap, or write feature specs or PRDs for a codebase. Read-only on application code; never implements features.
+description: Understand an existing product from its repository, research its market and competitors with cited evidence, prioritize opportunities, and produce feature specifications after human approval. Use when asked to analyze or document a product, run competitive or market research, find feature opportunities, prioritize a roadmap, or write specs or PRDs for a codebase. Read-only on application code; never implements.
 license: MIT
 compatibility: Needs file read access and, for market research, web search/fetch. Node.js 20+ for the bundled helper (core/scripts/pi.mjs). Sub-agents optional with graceful fallback.
 argument-hint: "[init | research | opportunities | feature <idea> | refresh | handoff | full] [widen] [override] [auto]"
