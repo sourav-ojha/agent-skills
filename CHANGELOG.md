@@ -4,6 +4,10 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Changed (vendored skills are opt-in)
+- `skills.mjs bootstrap` no longer installs the twelve vendored Superpowers skills (`brainstorming`, `writing-plans`, `executing-plans`, `subagent-driven-development`, `test-driven-development` and the rest) by default. They duplicate the Superpowers plugin, were never invoked by name in the measured sessions (only the plugin's `superpowers:*` copies were), and add description text to every session. `--with-vendored` installs them; the run prints what it skipped. A copy already installed is left as is. The skills and their pinned upstream hashes in the repo are unchanged.
+- Limit: `npx skills add sourav-ojha/agent-skills` without `--skill` still offers every skill in the repo; name what you want. The vendored files cannot carry a "hidden" marker because they must stay identical to upstream.
+
 ### Changed (fewer, shorter skills)
 Evidence: `si inventory` over 218 local sessions since 2026-10-01 showed `pr-review-orchestrator` used 73 times in 59 sessions, `pr-review` once and `phased-review` never.
 - **`pr-review` is merged into `pr-review-orchestrator` as Quick mode.** Asking for a quick, light or fast review, or running `/pr-review`, now runs one inline pass with no specialists, using the old per-pass checklist (now `references/quick-checklist.md`). The `/pr-review` command now invokes Quick mode. The separate `pr-review` skill and its duplicate `gh` recipes are gone; `gh-recipes.md` already covered them. `npx skills add ... --skill pr-review` no longer exists: install `pr-review-orchestrator`.
