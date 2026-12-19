@@ -175,7 +175,7 @@ Dispatch **all selected specialists in one message** so they run concurrently. E
 5. Their dimension and explicit scope boundaries ("tests are not yours").
 6. `Read-only. Do not edit, write, stage, or commit anything.`
 
-Specialists — all seven are capability-restricted to read-only tools:
+Specialists. All seven have no Edit or Write tool; they keep Bash to run git and the project's checks, so read-only is also stated in every prompt:
 
 | Dimension | Agent | Dispatch when |
 |---|---|---|
@@ -186,6 +186,8 @@ Specialists — all seven are capability-restricted to read-only tools:
 | Data & compatibility | `pr-data-compat-reviewer` | T4, or T3 with a contract/schema change |
 | Performance & operability | `pr-ops-perf-reviewer` | T4, or any tier where the diff adds a loop with I/O, a list endpoint, an outbound call, or a background job |
 | Error paths / silent failure | `pr-error-path-reviewer` | Any tier ≥ T1 where the diff adds or changes catch blocks, fallbacks, or error handling |
+
+If a specialist is not installed as an agent type (the dispatch fails with an unknown agent), do not skip the dimension: dispatch a general-purpose sub-agent whose instructions are the file `core/specialists/<name>.md`, and say in the report that it ran without the tool restriction. Install them once with `node core/scripts/install-agents.mjs --scope user` (or `--scope project`).
 
 From the installed `pr-review-toolkit` plugin:
 

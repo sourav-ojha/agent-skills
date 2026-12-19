@@ -72,6 +72,16 @@ node .agents/skills/product-intelligence/core/scripts/install-agents.mjs --agent
 
 Files land in `~/.claude/agents/`, `~/.codex/agents/`, `<project>/.claude/agents/` or `<project>/.codex/agents/` (`pi-*.md` / `pi-*.toml`). Add `--dry-run` to preview. Project-scope installs take the model mapping from `.product/config.json` (see [usage](usage.md#configuration)); user-scope installs ignore the current project's config on purpose and use the defaults. Re-run after changing it.
 
+### PR-review specialists
+
+`pr-review-orchestrator` dispatches seven read-only review agents (`pr-*`). Without them it falls back to generic sub-agents. Install them once:
+
+```bash
+node ~/.claude/skills/pr-review-orchestrator/core/scripts/install-agents.mjs --scope user      # or: --scope project --project-dir .
+```
+
+Files land in `~/.claude/agents/` or `<project>/.claude/agents/`. `--dry-run` previews. A file identical to an earlier shipped version is upgraded. Any other existing file is treated as your edit: left alone and reported (exit 1), and `--force` overwrites it. `--remove` deletes only files identical to a shipped version. A directory or unreadable file at the target is never touched. These agents have no Edit or Write tool; Bash stays so they can run git and the project's checks.
+
 ## Verify the install
 
 Start your agent in a project and run:

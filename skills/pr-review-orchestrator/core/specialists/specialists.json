@@ -1,0 +1,67 @@
+{
+  "specialists": [
+    {
+      "name": "pr-architecture-reviewer",
+      "description": "Reviews a code change for responsibility placement, layer boundaries, coupling, duplication, and consistency with the repository's own established patterns. Use during PR review when the change adds or restructures non-trivial code. Requires an intent model and the repo's conventions in the prompt. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    },
+    {
+      "name": "pr-correctness-tracer",
+      "description": "Traces actual execution paths of a code change to determine whether it does what it is intended to do. Use when reviewing a PR/diff and you need to verify functional correctness against a stated intent — not style, not architecture. Requires an intent model in the prompt. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    },
+    {
+      "name": "pr-data-compat-reviewer",
+      "description": "Reviews schema changes, migrations, and contract changes for production safety and backward compatibility — destructive DDL, blocking locks, rollback, nullable/enum transitions, existing-row impact, API/event contract breaks. Use during PR review when the diff touches migrations, schema, public API shapes, or serialized contracts. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    },
+    {
+      "name": "pr-error-path-reviewer",
+      "description": "Hunts silent failures and inadequate error handling in a change — swallowed errors, over-broad catches, unannounced fallbacks, and errors that leave the system in a degraded state without saying so. Use during PR review when the diff adds or changes catch blocks, fallbacks, or failure paths. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    },
+    {
+      "name": "pr-ops-perf-reviewer",
+      "description": "Reviews a change for realistic performance problems and production diagnosability — N+1 queries, unbounded fetches, blocking work in a request path, resource leaks, and whether a failure could actually be understood from logs/errors/metrics. Use during PR review for backend, data-access, or long-running code. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    },
+    {
+      "name": "pr-security-reviewer",
+      "description": "Reviews a code change for exploitable security problems relevant to that change — authorization, tenant/ownership scoping, injection, secrets, unsafe input/file/URL handling, crypto misuse, data exposure. Use during PR review when the change touches a trust boundary. Requires an intent model in the prompt. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    },
+    {
+      "name": "pr-test-quality-reviewer",
+      "description": "Judges whether a change's tests prove meaningful behaviour — coverage of risky paths, assertion strength, and redundancy worth deleting. Use during PR review when the diff changes behaviour. Requires an intent model in the prompt. Read-only.",
+      "capabilities": [
+        "read",
+        "search",
+        "shell-readonly"
+      ]
+    }
+  ]
+}
